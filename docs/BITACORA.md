@@ -120,3 +120,20 @@ Cuando supere ~2000 líneas, archivar en `bitacora/<año>-Q<n>.md` y dejar aquí
 **Pendientes:**
 - Recompilar (`scripts/linux.sh build`) y reiniciar el core cuando no haya oleada.
 - Valorar que `ensureCore` no arranque otro core si el pid de `agetor-core.json` sigue vivo (core lento, no muerto), y que un `SQLITE_BUSY` que dure más de 5 s en un watcher no tumbe el proceso.
+
+## 2026-11-27 — Robustez del core: núcleos duplicados, errores de BD en watchers y «core was unresponsive»
+
+**Contexto:** pendientes del arreglo de `database is locked` (PR #11).
+
+**Decisiones:**
+- [Claude] `ensureCore` (`src/cli/daemon/supervisor.ts`) ya no arranca otro core si el de `agetor-core.json` tiene el pid vivo y el puerto acepta conexiones aunque no responda al probe de 800 ms: espera hasta `BUSY_CORE_WAIT_MS` (30 s) y, si no responde, falla con un error claro. Con `--no-daemon` también espera en vez de decir que no hay core. La comprobación del puerto descarta un pid reciclado.
+- [Claude] El chunk handler del orquestador registra y descarta la línea cuando `saveAndEmit` lanza un `SQLiteError` con el run vivo; antes la excepción salía de un callback de `fs.watch` y mataba el core. Otros errores siguen lanzándose.
+- [Claude] «core was unresponsive»: no se encontró trabajo del core que lo explique. Sobre una copia de la BD (60 tareas, 7 MB de `run_events`), `tasks.list()` tarda unos 3 ms y su JSON unos 6 ms; los escaneos de uso de Claude y Codex, 1–2 ms. «during idle» solo significa que ninguna etiqueta coincidió, y un proceso detenido con SIGSTOP 2.5 s produce el mismo aviso («2.5s during idle») sin ejecutar código. Coincide con el congelamiento de WSL del 27 (5 pipelines con `npm ci`, typecheck y jest con 31 workers cada uno; ApexFit b6fff57). Se añade al aviso el tiempo de CPU del core en ese tramo (`(cpu N.N s)`) para distinguir la próxima vez trabajo propio de un host sin CPU.
+
+**Verificado:** tests nuevos `src/cli/supervisor-busy-core.test.ts` y `src/bun/orchestrator-chunk-db-error.test.ts` (ambos fallan sin el cambio) y el caso nuevo de `event-loop-lag.test.ts`; `bun run typecheck`. Tests afectados que no usan el puerto 4317 ni el home real: 138 de 139 pasan. Falla `manage.test.ts › harness shell-env…` al correr junto con `orchestrator-harness-fixes.test.ts` y otros (fuga de `AGETOR_CLAUDE_BIN=/bin/echo` entre archivos); falla igual en `main` sin estos cambios.
+
+**No verificado:** el binario en uso no se recompiló ni reinició. No se corrió la suite completa.
+
+**Pendientes:**
+- Si un aviso futuro muestra CPU ≈ lag, buscar la ruta HTTP o el watcher responsable y etiquetarlo con `beginLagLabel`.
+- Arreglar la fuga de entorno entre `orchestrator-harness-fixes.test.ts` y `manage.test.ts`.
