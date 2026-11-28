@@ -69,7 +69,18 @@ export const pidFilePath = path.join(DATA_DIR, "agetor.pid");
  *  and authenticate to the running core. See `core-creds.ts`. */
 export const credsFilePath = coreCredsPath(DATA_DIR);
 
+/** How long a statement waits for another connection's lock before failing
+ *  with SQLITE_BUSY ("database is locked"). bun:sqlite leaves SQLite's default
+ *  of 0, so any other process writing to this file at the same instant (a
+ *  second core spawned by the CLI while this one was busy, an external script)
+ *  made the next write throw at once — and a throw from an agent-log watcher
+ *  crashed the core. The wait blocks the main thread, so it is bounded; with a
+ *  single writer it never happens. See docs/architecture/persistence.md. */
+export const SQLITE_BUSY_TIMEOUT_MS = 5_000;
+
 export const db = new Database(path.join(DATA_DIR, "agetor.sqlite"));
+// Before any other pragma: switching to WAL and migrating also take locks.
+db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};`);
 db.exec("PRAGMA journal_mode = WAL;");
 // WAL + NORMAL is SQLite's documented sweet spot for a local single-writer
 // app. WAL already makes every transaction atomic and the database consistent

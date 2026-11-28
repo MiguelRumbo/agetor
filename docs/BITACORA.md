@@ -101,3 +101,22 @@ Cuando supere ~2000 líneas, archivar en `bitacora/<año>-Q<n>.md` y dejar aquí
 ## 2026-11-19 — Sincronización del fork con upstream
 
 - [Codex] Se integró `alamops/agetor@baaf699` sobre el historial del fork para conservar el port de Linux y la telemetría. La migración propia se registra como 093 con alias de `087_run_usage`, y el nuevo selector de proyectos mantiene la opción de escribir una ruta en modo headless.
+
+## 2026-11-27 — `SQLiteError: database is locked` tumbaba el core
+
+**Contexto:** con varios pipelines en paralelo el core se caía con `SQLiteError: database is locked` (`SQLITE_BUSY`, errno 5) desde `saveAndEmit` → `onChunk` → `flushCodexLog`/`flushAntigravityLog` (callback de `fs.watch`), y `daemon.log` mostraba varios `cli-daemon starting … launchedBy=cli, idle=300000` en segundos (19:38–19:40 hora local).
+
+**Causa raíz:**
+- [Claude] `src/bun/db.ts` abría la BD sin `busy_timeout`; bun:sqlite deja el valor por defecto de SQLite, 0. Cualquier otra conexión que tuviera el candado de escritura en ese instante hacía fallar la escritura del core al momento, y como el error salía de un watcher de logs de agente, terminaba el proceso. Reproducido en `db-busy-timeout.test.ts` (sin el cambio: `PRAGMA busy_timeout` = 0 y `SQLITE_BUSY` inmediato).
+- [Claude] La otra conexión eran cores extra: cuando el core oficial se quedaba sin responder más de 800 ms (`probeLiveCore`), el CLI sin `--no-daemon` lo daba por muerto y arrancaba otro daemon (`ensureCore` → `spawnDaemon`), que abre y migra la BD al cargar `db.ts`. Los clientes de ApexFit ya usan `--no-daemon`; el alias `agetor` interactivo no.
+
+**Decisión:**
+- [Claude] `PRAGMA busy_timeout = 5000` (`SQLITE_BUSY_TIMEOUT_MS`), antes de cualquier otro pragma. Con un solo escritor no cambia nada; con contención breve espera en vez de caerse. No se toca el auto-arranque del CLI.
+
+**Verificado:** `bun test src/bun/db-busy-timeout.test.ts` (falla sin el cambio, pasa con él), `bun run typecheck` y la suite `bun test`.
+
+**No verificado:** el binario en uso no se recompiló ni reinició (había una oleada corriendo).
+
+**Pendientes:**
+- Recompilar (`scripts/linux.sh build`) y reiniciar el core cuando no haya oleada.
+- Valorar que `ensureCore` no arranque otro core si el pid de `agetor-core.json` sigue vivo (core lento, no muerto), y que un `SQLITE_BUSY` que dure más de 5 s en un watcher no tumbe el proceso.
