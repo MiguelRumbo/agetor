@@ -61,7 +61,7 @@ describe("event-loop-lag monitor", () => {
     const lines = warnings.filter((w) => w.includes("core was unresponsive"));
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatch(
-      /^\[agetor\] core was unresponsive for \d+\.\ds during attach subagent watcher · task task-1$/,
+      /^\[agetor\] core was unresponsive for \d+\.\ds during attach subagent watcher · task task-1 \(cpu \d+\.\ds\)$/,
     );
   });
 
@@ -107,7 +107,7 @@ describe("event-loop-lag monitor", () => {
     await waitForReports(1);
     expect(reports[0]!.label).toBeNull();
     expect(reports[0]!.ctx).toBeNull();
-    expect(warnings.some((w) => w.endsWith("during idle"))).toBe(true);
+    expect(warnings.some((w) => /during idle \(cpu \d+\.\ds\)$/.test(w))).toBe(true);
   });
 
   test("a short block under the stall bar is not reported", async () => {
@@ -153,6 +153,18 @@ describe("event-loop-lag monitor", () => {
     expect(reports[0]!.label).toBe("long");
     expect(reports[0]!.ctx).toEqual({ taskId: "b" });
     expect(reports[0]!.lagMs).toBe(2005 - 5);
+  });
+
+  test("a stall reports the CPU time the core used, telling its own work from a starved host", async () => {
+    let clock = 0;
+    let cpu = 0;
+    startLagMonitor({ sampleMs: 5, stallMs: 1000, now: () => clock, cpu: () => cpu, force: true });
+    // 3 s late with 0.1 s of CPU: the core ran no code (host starved or frozen).
+    clock += 3005;
+    cpu += 100;
+    await waitForReports(1);
+    expect(reports[0]!.cpuMs).toBe(100);
+    expect(warnings.at(-1)).toBe("[agetor] core was unresponsive for 3.0s during idle (cpu 0.1s)");
   });
 
   test("a disposer is idempotent and removes exactly its own entry", () => {
