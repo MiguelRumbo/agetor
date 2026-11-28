@@ -2,7 +2,12 @@ import { openSync, closeSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AgetorClient, discoverCore, type CoreInfo } from "../api-client.ts";
-import { resolveDataDir } from "../../bun/core-creds.ts";
+import {
+  isPidAlive,
+  portAcceptsConnections,
+  readCoreCreds,
+  resolveDataDir,
+} from "../../bun/core-creds.ts";
 
 /**
  * Owns the lifecycle of the shared Agetor "core" from the CLI's side. The core
@@ -16,12 +21,31 @@ export interface EnsureOptions {
   port?: number;
   /** Fail instead of auto-spawning a daemon when nothing is running. */
   noDaemon?: boolean;
+  /** How long to wait for a live-but-unresponsive core (default `BUSY_CORE_WAIT_MS`). */
+  busyCoreWaitMs?: number;
 }
+
+/** A core whose event loop is blocked (a long sync query, a big log read)
+ *  misses the 800 ms probe while its pid is alive and its port still listens.
+ *  Spawning a second core then put two writers on one database and crashed the
+ *  owner with "database is locked", so the CLI waits this long for it instead. */
+export const BUSY_CORE_WAIT_MS = 30_000;
 
 /** Return a live core, spawning a headless daemon if none is running. */
 export async function ensureCore(opts: EnsureOptions = {}): Promise<CoreInfo> {
   const existing = await discoverCore(opts.dataDir);
   if (existing) return existing;
+  const creds = readCoreCreds(opts.dataDir);
+  // pid alive AND port listening: a busy core, not a dead one (the port check
+  // also rules out a recycled pid).
+  if (creds && isPidAlive(creds.pid) && (await portAcceptsConnections(creds.port))) {
+    const waitMs = opts.busyCoreWaitMs ?? BUSY_CORE_WAIT_MS;
+    const core = await waitForCore(opts.dataDir, waitMs);
+    if (core) return core;
+    throw new Error(
+      `The Agetor core (pid ${creds.pid}) is running but not responding after ${waitMs / 1000}s; not starting a second one. Check its log or restart it.`,
+    );
+  }
   if (opts.noDaemon) {
     throw new Error(
       "No Agetor core is running. Open the app, run `agetor daemon start`, or drop --no-daemon.",
