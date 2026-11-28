@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { SQLiteError } from "bun:sqlite";
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, isAbsolute, join, resolve } from "node:path";
@@ -3460,6 +3461,9 @@ function makeChunkHandler(
   return handler;
 }
 
+/** Test-only: the per-run chunk handler for a run row the test inserted. */
+export const __makeChunkHandlerForTest = makeChunkHandler;
+
 function makeChunkHandlerInner(
   runId: string,
   taskId: string,
@@ -3476,8 +3480,16 @@ function makeChunkHandlerInner(
       // A chunk can still arrive after deleteTask cascade-deleted this run
       // (e.g. claude's boot-timeout stderr lines, 30 s after the spawn), and
       // the insert then fails its run_events foreign key. There is nothing
-      // left to record it on, so drop it; any other failure still throws.
+      // left to record it on, so drop it.
       if (!runs.get(runId)) return;
+      // This handler runs inside agent-log watchers (`fs.watch` callbacks), where
+      // a throw is uncaught and kills the core with every live run. A database
+      // failure (SQLITE_BUSY after the busy timeout, a full disk) loses this one
+      // line; log it and keep the run. Anything else is a bug and still throws.
+      if (err instanceof SQLiteError) {
+        console.error(`[agetor] could not save a ${stream} chunk for run ${runId}, dropped:`, err);
+        return;
+      }
       throw err;
     }
     // Harness-stack limit signal. The structured sentinel is authoritative;

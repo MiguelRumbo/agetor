@@ -51,6 +51,12 @@ export interface LagContext {
 /** One reported stall. `label` is null when no labelled operation overlapped it. */
 export interface LagStall {
   lagMs: number;
+  /** CPU time this process used over the same stretch. Close to `lagMs`: the
+   *  core itself was computing (a query, a parse). Far below it: the core ran
+   *  no code — a synchronous wait (spawnSync, the SQLite busy timeout, a slow
+   *  disk) or the host did not schedule the process at all (an overloaded or
+   *  frozen VM, a suspended laptop). */
+  cpuMs: number;
   label: string | null;
   ctx: LagContext | null;
 }
@@ -97,13 +103,21 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 let sampleMs = DEFAULT_SAMPLE_MS;
 let stallMs = DEFAULT_STALL_MS;
 let nowFn: () => number = defaultNow;
+let cpuFn: () => number = defaultCpu;
 let lastTickAt = 0;
+let lastTickCpu = 0;
 /** Previous tick was a stall — with `lastStallKey`, drives the collapse rule. */
 let lastTickWasStall = false;
 let lastStallKey: string | null = null;
 
 function defaultNow(): number {
   return performance.now();
+}
+
+/** User + system CPU time of this process, in ms. */
+function defaultCpu(): number {
+  const { user, system } = process.cpuUsage();
+  return (user + system) / 1000;
 }
 
 function lagMonitorEnabled(force: boolean | undefined): boolean {
@@ -120,15 +134,23 @@ function lagMonitorEnabled(force: boolean | undefined): boolean {
  * no-op when the monitor is disabled for this environment.
  */
 export function startLagMonitor(
-  opts: { sampleMs?: number; stallMs?: number; now?: () => number; force?: boolean } = {},
+  opts: {
+    sampleMs?: number;
+    stallMs?: number;
+    now?: () => number;
+    cpu?: () => number;
+    force?: boolean;
+  } = {},
 ): void {
   if (running) return;
   if (!lagMonitorEnabled(opts.force)) return;
   sampleMs = opts.sampleMs !== undefined && opts.sampleMs > 0 ? opts.sampleMs : DEFAULT_SAMPLE_MS;
   stallMs = opts.stallMs !== undefined && opts.stallMs > 0 ? opts.stallMs : DEFAULT_STALL_MS;
   nowFn = opts.now ?? defaultNow;
+  cpuFn = opts.cpu ?? defaultCpu;
   running = true;
   lastTickAt = nowFn();
+  lastTickCpu = cpuFn();
   lastTickWasStall = false;
   lastStallKey = null;
   ended = [];
@@ -237,6 +259,9 @@ function tick(): void {
   timer = null;
   if (!running) return;
   const now = nowFn();
+  const cpuNow = cpuFn();
+  const cpuMs = cpuNow - lastTickCpu;
+  lastTickCpu = cpuNow;
   const elapsed = now - lastTickAt;
   const lagMs = elapsed - sampleMs;
   const stalled = lagMs >= stallMs;
@@ -265,11 +290,12 @@ function tick(): void {
 
   const stall: LagStall = {
     lagMs,
+    cpuMs,
     label: culprit?.label ?? null,
     ctx: culprit?.ctx ?? null,
   };
   console.warn(
-    `[agetor] core was unresponsive for ${(lagMs / 1000).toFixed(1)}s during ${stall.label ?? "idle"}`,
+    `[agetor] core was unresponsive for ${(lagMs / 1000).toFixed(1)}s during ${stall.label ?? "idle"} (cpu ${(cpuMs / 1000).toFixed(1)}s)`,
   );
   if (sink) {
     try {
