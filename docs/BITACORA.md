@@ -137,3 +137,13 @@ Cuando supere ~2000 líneas, archivar en `bitacora/<año>-Q<n>.md` y dejar aquí
 **Pendientes:**
 - Si un aviso futuro muestra CPU ≈ lag, buscar la ruta HTTP o el watcher responsable y etiquetarlo con `beginLagLabel`.
 - Arreglar la fuga de entorno entre `orchestrator-harness-fixes.test.ts` y `manage.test.ts`.
+
+## 2026-11-29 — Quitar la sección de JubarteAI del CLAUDE.md
+
+**Contexto:** el `CLAUDE.md` heredado del upstream (commit `1498dda`, alamops) obligaba a cada agente a conectarse al MCP de JubarteAI y a llamar `search_knowledge` en cada turno. En este fork no hay cuenta ni servidor de JubarteAI, y la skill `jubarteai` ya se había dejado de versionar (`8fa8161`), así que la sección solo gastaba contexto y confundía a los agentes.
+
+**Decisión:**
+- [Miguel] Quitar la sección "JubarteAI Agent Identity" del `CLAUDE.md` y la entrada `/.jubarteai` del `.gitignore`. Se mantiene `/.codex/config.toml` ignorado. Las cadenas `jubarteai:` de los tests de `src/` son datos de ejemplo del upstream y se dejan para no divergir.
+- [Miguel] La coordinación entre agentes la cubre Agetor (worktree por tarea, handoffs de pipelines) y la memoria del proyecto, esta bitácora y los ADRs.
+
+**Verificado:** no quedan referencias en `CLAUDE.md` ni en `docs/architecture/`. Los planes viejos de `docs/plans/` citan ids de entradas de JubarteAI (`jubarte e100e031`, …) como historial y se dejan tal cual.
