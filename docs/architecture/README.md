@@ -40,4 +40,4 @@ Code comments cite these docs by path (`docs/architecture/<doc>.md`); `src/bun/c
 | "Things that will trip you up": main thread, event-loop-lag monitor, busy banner, real-watcher seam | [core-responsiveness.md](core-responsiveness.md) |
 | "Things that will trip you up": `POST /refs/pick` and the fake-pick seam | [testing-seams.md](testing-seams.md) |
 
-The rest of the old file (what this is, commands, UI conventions, the remaining traps and the JubarteAI section) is still in `CLAUDE.md`.
+The rest of the old file (what this is, commands, UI conventions and the remaining traps) is still in `CLAUDE.md`.
