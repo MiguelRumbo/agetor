@@ -4,18 +4,22 @@ import type { Harness, HarnessQuota, QuotaMeter } from "../../shared/types.ts";
 import { parseCliVersion } from "../../shared/cli-version.ts";
 import { ANTIGRAVITY_QUOTA_POOLS } from "../../shared/antigravity-quota.ts";
 import { readAccountFileText } from "../no-follow.ts";
+import { readLinuxKeyringSecret } from "./linux-keyring.ts";
 
 /**
  * Antigravity (`agy`) usage provider (docs/architecture/harness-antigravity.md,
  * "Usage"). Reads the Google OAuth token agy keeps in
- * `<HOME>/.gemini/antigravity-cli/antigravity-oauth-token` and calls
- * `retrieveUserQuotaSummary` for each pool's weekly and five-hour windows.
+ * `<HOME>/.gemini/antigravity-cli/antigravity-oauth-token` — or, for the
+ * default unpinned account on Linux, in the D-Bus Secret Service keyring
+ * (`service="gemini"`, `username="antigravity"`, `agy`'s `ChainedAuth`
+ * primary store) — and calls `retrieveUserQuotaSummary` for each pool's
+ * weekly and five-hour windows.
  *
  * The access token lives about an hour and agy refreshes it only while it
  * runs; Agetor does not hold agy's OAuth client, so it never refreshes it.
  * An expired token yields `unavailable` with a hint to run agy. Never throws.
  *
- * Verified with agy 1.5.12: the summary accepts an empty JSON object on the
+ * Verified with agy 1.5.12+: the summary accepts an empty JSON object on the
  * daily Cloud Code host with Antigravity's user-agent.
  */
 
@@ -23,12 +27,19 @@ const FETCH_TIMEOUT_MS = 10_000;
 const TOKEN_MAX_BYTES = 64 * 1024;
 const ENDPOINT = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
 const EXPIRED_REASON = "Antigravity login token expired — run agy once to refresh it";
+const GO_KEYRING_B64_PREFIX = "go-keyring-base64:";
+
+function nonBlank(v: string | null | undefined): string | null {
+  if (typeof v !== "string") return null;
+  const t = v.trim();
+  return t.length > 0 ? t : null;
+}
 
 /** agy has no config-dir env var; an additional account is a HOME override
  *  (`harnessEnv` in agents.ts writes HOME from `harness.home`, and the env
  *  map may overwrite it). */
-export function antigravityTokenPath(harness: Harness): string {
-  const home = harness.env?.HOME || harness.home || os.homedir();
+export function antigravityTokenPath(harness: Harness, defaultHome = os.homedir()): string {
+  const home = nonBlank(harness.env?.HOME) ?? nonBlank(harness.home) ?? defaultHome;
   return path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
 }
 
@@ -39,10 +50,12 @@ function parseExpiry(v: unknown): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
-export function readAntigravityToken(harness: Harness): { accessToken: string; expiresAtMs: number | null } | null {
+function parseAntigravityTokenPayload(raw: string): { accessToken: string; expiresAtMs: number | null } | null {
   try {
-    // Agent-writable file under HOME: no-follow read (no-follow.ts).
-    const parsed = JSON.parse(readAccountFileText(antigravityTokenPath(harness), TOKEN_MAX_BYTES)) as {
+    const jsonText = raw.startsWith(GO_KEYRING_B64_PREFIX)
+      ? Buffer.from(raw.slice(GO_KEYRING_B64_PREFIX.length), "base64").toString("utf8")
+      : raw;
+    const parsed = JSON.parse(jsonText) as {
       token?: { access_token?: unknown; expiry?: unknown };
     };
     const t = parsed?.token;
@@ -51,6 +64,36 @@ export function readAntigravityToken(harness: Harness): { accessToken: string; e
   } catch {
     return null;
   }
+}
+
+export function readAntigravityToken(
+  harness: Harness,
+  defaultHome = os.homedir(),
+): { accessToken: string; expiresAtMs: number | null } | null {
+  try {
+    // Agent-writable file under HOME: no-follow read (no-follow.ts).
+    return parseAntigravityTokenPayload(readAccountFileText(antigravityTokenPath(harness, defaultHome), TOKEN_MAX_BYTES));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the OAuth token for `harness`: first from the on-disk token file,
+ * then — for the main unpinned account only — from Linux's Secret Service
+ * keyring (`service="gemini"`, `username="antigravity"`). An alias with a
+ * custom `HOME` never falls back to the shared keyring so it cannot leak the
+ * main account's quota numbers.
+ */
+export async function resolveAntigravityToken(
+  harness: Harness,
+  defaultHome = os.homedir(),
+): Promise<{ accessToken: string; expiresAtMs: number | null } | null> {
+  const fromFile = readAntigravityToken(harness, defaultHome);
+  if (fromFile) return fromFile;
+  if (nonBlank(harness.home) || nonBlank(harness.env?.HOME)) return null;
+  const keyringRaw = await readLinuxKeyringSecret("gemini", "antigravity");
+  return keyringRaw ? parseAntigravityTokenPayload(keyringRaw) : null;
 }
 
 /** Only reported buckets become meters. The UI can show missing windows explicitly. */
@@ -93,7 +136,7 @@ export function parseAntigravityQuotaSummary(body: unknown): QuotaMeter[] {
 export async function fetchAntigravityQuota(harness: Harness, cliVersion?: string | null): Promise<HarnessQuota> {
   const fetchedAtMs = Date.now();
   const base = { harnessId: harness.id, kind: harness.kind, planType: null, source: "api" as const, fetchedAtMs };
-  const token = readAntigravityToken(harness);
+  const token = await resolveAntigravityToken(harness);
   if (!token) {
     return { ...base, status: "unavailable", meters: [], reason: "No Antigravity login found (run agy and sign in)" };
   }

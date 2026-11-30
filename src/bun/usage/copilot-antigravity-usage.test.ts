@@ -10,6 +10,7 @@ import {
   fetchAntigravityQuota,
   parseAntigravityQuotaSummary,
   readAntigravityToken,
+  resolveAntigravityToken,
 } from "./antigravity-usage.ts";
 import { fetchCopilotQuota, parseCopilotUsage, readCopilotToken, resolveCopilotToken } from "./copilot-usage.ts";
 import { __setLinuxKeyringReaderForTest } from "./linux-keyring.ts";
@@ -217,5 +218,33 @@ describe("antigravity token", () => {
     const home = mkdtempSync(path.join(tmpdir(), "agetor-agy-"));
     expect(readAntigravityToken(harness("antigravity", home))).toBeNull();
     expect((await fetchAntigravityQuota(harness("antigravity", home))).status).toBe("unavailable");
+  });
+
+  test("falls back to Linux keyring (gemini/antigravity) including go-keyring-base64 for the main account only", async () => {
+    const emptyDefaultHome = mkdtempSync(path.join(tmpdir(), "agetor-agy-main-"));
+    const payload = JSON.stringify({
+      token: { access_token: "ya29.keyring", expiry: "2099-01-01T00:00:00.123456789Z" },
+    });
+    const seen: Array<[string, string]> = [];
+    __setLinuxKeyringReaderForTest(async (service, username) => {
+      seen.push([service, username]);
+      if (service === "gemini" && username === "antigravity") {
+        return `go-keyring-base64:${Buffer.from(payload, "utf8").toString("base64")}`;
+      }
+      return null;
+    });
+
+    expect(await resolveAntigravityToken(harness("antigravity", null), emptyDefaultHome)).toEqual({
+      accessToken: "ya29.keyring",
+      expiresAtMs: Date.parse("2099-01-01T00:00:00.123Z"),
+    });
+    expect(seen).toEqual([["gemini", "antigravity"]]);
+
+    // REGRESSION (cross-account leak): an alias with a pinned HOME must NEVER fall back to the shared keyring.
+    seen.length = 0;
+    const aliasHome = mkdtempSync(path.join(tmpdir(), "agetor-agy-alias-"));
+    expect(await resolveAntigravityToken(harness("antigravity", aliasHome), emptyDefaultHome)).toBeNull();
+    expect(await resolveAntigravityToken(harness("antigravity", null, { HOME: aliasHome }), emptyDefaultHome)).toBeNull();
+    expect(seen).toEqual([]);
   });
 });
