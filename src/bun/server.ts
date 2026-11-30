@@ -112,6 +112,7 @@ import {
   type TmuxSource,
 } from "./tmux-resolution.ts";
 import { buildTmuxAttachCommand } from "./tmux-attach.ts";
+import { launchLinuxHarnessTerminal, resolveLinuxTerminalArgv } from "./linux-terminal.ts";
 import { awaitTerminalLaunch, terminalLaunchErrorMessage } from "./terminal-launch.ts";
 import {
   dismissAskModalForMessage,
@@ -6002,6 +6003,27 @@ export function startApiServer(
                 { status: 502, headers: corsHeaders(req) },
               );
             }
+          }
+          if (process.platform === "linux") {
+            const argv = resolveLinuxTerminalArgv(buildHarnessTerminalCommand(harness));
+            if (!argv) {
+              return json(
+                {
+                  error:
+                    "No graphical Linux terminal found (DISPLAY/WAYLAND_DISPLAY or terminal emulator missing). " +
+                    `In your own terminal run: agetor harness shell ${harness.id}`,
+                },
+                { status: 501, headers: corsHeaders(req) },
+              );
+            }
+            const launched = await launchLinuxHarnessTerminal(argv);
+            if (!launched.ok) {
+              return json(
+                { error: `${launched.error} In your own terminal run: agetor harness shell ${harness.id}` },
+                { status: 502, headers: corsHeaders(req) },
+              );
+            }
+            return json({ ok: true }, { headers: corsHeaders(req) });
           }
           if (process.platform !== "darwin") {
             return json(

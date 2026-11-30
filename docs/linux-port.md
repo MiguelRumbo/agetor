@@ -94,13 +94,28 @@ scripts/linux.sh stop      # los agentes en tmux siguen vivos; el próximo start
 
 **Arreglo:** fuera de macOS, la cuenta principal usa `<HOME>/.claude` como raíz (el `HOME` del env map si lo hay; si no, el del usuario). En macOS no cambia nada. Verificado con una llamada real: `source: api` y datos al momento.
 
+### Cuotas de Copilot y Antigravity sin datos (`src/bun/usage/linux-keyring.ts`, `copilot-usage.ts`, `antigravity-usage.ts`)
+
+**Síntoma:** los medidores de cuota de GitHub Copilot y Antigravity (`agy`) aparecían siempre como `unavailable` (*"No Copilot login found…"* / *"No Antigravity login found…"*), aunque ambos CLIs tuvieran sesión iniciada.
+
+**Causa raíz:** en escritorios Linux con Secret Service (`org.freedesktop.secrets`), `copilot` guarda el token OAuth en el keyring (`service="copilot-cli"`, `username="https://github.com:<login>"`) dejando `config.json` sin `authTokens`, y `agy` guarda su payload JSON en el keyring (`service="gemini"`, `username="antigravity"`) sin escribir `~/.gemini/antigravity-cli/antigravity-oauth-token`. Además, `copilot-usage.ts` no consultaba `COPILOT_GITHUB_TOKEN`/`GH_TOKEN`/`GITHUB_TOKEN`.
+
+**Arreglo:** `linux-keyring.ts` lee ítems ya desbloqueados de `org.freedesktop.secrets` por D-Bus (`python3` + `gi.repository.Gio`, con respaldo `secret-tool`) sin pedir desbloqueo interactivo ni bloquear el poller. `copilot-usage.ts` resuelve tokens de entorno, `config.json` y el keyring acotado al `<login>` del `config.json` de ese harness; `antigravity-usage.ts` consulta el keyring solo para la cuenta principal sin `HOME` propio.
+
+### Botón «Open terminal» de un harness en Linux nativo (`src/bun/linux-terminal.ts`, `src/bun/server.ts`)
+
+**Síntoma:** pulsar el icono de terminal de un harness en Ajustes → Harnesses fallaba con 501 (*"Opening a terminal from the UI is only available on macOS…"*).
+
+**Causa raíz:** `POST /harnesses/:id/open-terminal` solo contemplaba `osascript` + `Terminal.app` en macOS y `wt.exe` bajo WSL. Además, en Ubuntu 24.10+ `/usr/bin/x-terminal-emulator` enlaza directo a `ptyxis`, que rechaza `-e` y requiere `--new-window --`.
+
+**Arreglo:** `linux-terminal.ts` detecta sesión gráfica (`DISPLAY` / `WAYLAND_DISPLAY`) y elige `$TERMINAL`, `xdg-terminal-exec`, `x-terminal-emulator` (resolviendo su symlink real) o un emulador conocido (`ptyxis`, `gnome-terminal`, `kgx`, `konsole`, `kitty`, `alacritty`, `wezterm`, `ghostty`, `xfce4-terminal`, `xterm`, …) con los flags de cada uno, ejecutando el CLI del harness seguido de un shell de login interactivo. Sin sesión gráfica mantiene el 501 con `agetor harness shell <id>`.
+
 ## Problemas conocidos en Linux (sin arreglar)
 
 | Qué | Dónde | Efecto | Prioridad |
 |---|---|---|---|
 | Notificaciones del SO | `src/bun/headless-notifications.ts:271` | El core headless no notifica fuera de macOS | Baja |
 | "Mostrar en el explorador" | `revealPath` solo existe en el escritorio (`src/bun/index.ts`) | La ruta responde 501 en headless | Baja |
-| Botón «Open terminal» de un harness (`/harnesses/:id/open-terminal`) | `osascript` + Terminal.app en macOS | En **WSL** abre Windows Terminal (`wt.exe wsl.exe -d $WSL_DISTRO_NAME`) con el CLI del harness. En Linux nativo responde 501 con el comando `agetor harness shell <id>` | Baja |
 | Abrir terminal externa / `open-tmux` | `osascript` + Terminal.app en `src/bun/server.ts` | No disponible. Alternativa: `artifacts/agetor-linux-x64 attach <id>` desde tu terminal | Baja |
 | Arrastrar archivos con ruta real | `src/bun/drag-pasteboard.ts` (AppKit) | Devuelve `[]`. Usar los botones Files/Folder o `@ruta` | Baja |
 | Actualizaciones | `/updates/status` → 501 en headless | Se actualiza con `git pull` + `scripts/linux.sh build` | n/a |
