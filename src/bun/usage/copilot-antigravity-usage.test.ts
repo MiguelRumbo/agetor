@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,7 +11,12 @@ import {
   parseAntigravityQuotaSummary,
   readAntigravityToken,
 } from "./antigravity-usage.ts";
-import { fetchCopilotQuota, parseCopilotUsage, readCopilotToken } from "./copilot-usage.ts";
+import { fetchCopilotQuota, parseCopilotUsage, readCopilotToken, resolveCopilotToken } from "./copilot-usage.ts";
+import { __setLinuxKeyringReaderForTest } from "./linux-keyring.ts";
+
+afterEach(() => {
+  __setLinuxKeyringReaderForTest(null);
+});
 
 function harness(kind: Harness["kind"], home: string | null, env: Record<string, string> = {}): Harness {
   return { id: `${kind}-t`, kind, label: kind, isBuiltin: false, home, bin: null, env, enabled: true } as Harness;
@@ -65,6 +70,59 @@ describe("readCopilotToken", () => {
     expect(readCopilotToken(harness("copilot", dir))).toBeNull();
     const q = await fetchCopilotQuota(harness("copilot", dir));
     expect(q.status).toBe("unavailable");
+  });
+
+  test("honors COPILOT_GITHUB_TOKEN > GH_TOKEN > GITHUB_TOKEN, skips classic ghp_, and isolates pinned accounts", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "agetor-copilot-"));
+    writeFileSync(
+      path.join(dir, "config.json"),
+      `{"lastLoggedInUser":{"host":"https://github.com","login":"a"},"authTokens":{"https://github.com:a":{"token":"from-file"}}}`,
+    );
+    expect(
+      readCopilotToken(
+        harness("copilot", dir, {
+          COPILOT_GITHUB_TOKEN: "gho_top",
+          GH_TOKEN: "gho_mid",
+          GITHUB_TOKEN: "gho_low",
+        }),
+      ),
+    ).toBe("gho_top");
+    expect(
+      readCopilotToken(
+        harness("copilot", dir, {
+          GH_TOKEN: "ghp_classic_rejected",
+          GITHUB_TOKEN: "github_pat_fine",
+        }),
+      ),
+    ).toBe("github_pat_fine");
+    // Pinned account (home !== null) ignores ambient processEnv tokens; built-in (home === null) inherits them.
+    expect(readCopilotToken(harness("copilot", dir), { GH_TOKEN: "gho_ambient" })).toBe("from-file");
+    expect(readCopilotToken(harness("copilot", null), { GH_TOKEN: "gho_ambient" })).toBe("gho_ambient");
+  });
+
+  test("falls back to Linux keyring scoped to the config.json github.com login when authTokens is absent", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "agetor-copilot-"));
+    writeFileSync(
+      path.join(dir, "config.json"),
+      `{"lastLoggedInUser":{"host":"https://github.com","login":"alice"},"loggedInUsers":[{"host":"https://github.com","login":"alice"}]}`,
+    );
+    const seen: Array<[string, string]> = [];
+    __setLinuxKeyringReaderForTest(async (service, username) => {
+      seen.push([service, username]);
+      if (service === "copilot-cli" && username === "https://github.com:alice:github") return "gho_keyring_twin";
+      return null;
+    });
+    expect(await resolveCopilotToken(harness("copilot", dir))).toBe("gho_keyring_twin");
+    expect(seen).toEqual([
+      ["copilot-cli", "https://github.com:alice"],
+      ["copilot-cli", "https://github.com:alice:github"],
+    ]);
+
+    // Unconfigured alias directory has no login in config.json → never queries the keyring.
+    seen.length = 0;
+    const emptyDir = mkdtempSync(path.join(tmpdir(), "agetor-copilot-empty-"));
+    expect(await resolveCopilotToken(harness("copilot", emptyDir))).toBeNull();
+    expect(seen).toEqual([]);
   });
 });
 
