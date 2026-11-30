@@ -147,3 +147,21 @@ Cuando supere ~2000 líneas, archivar en `bitacora/<año>-Q<n>.md` y dejar aquí
 - [Miguel] La coordinación entre agentes la cubre Agetor (worktree por tarea, handoffs de pipelines) y la memoria del proyecto, esta bitácora y los ADRs.
 
 **Verificado:** no quedan referencias en `CLAUDE.md` ni en `docs/architecture/`. Los planes viejos de `docs/plans/` citan ids de entradas de JubarteAI (`jubarte e100e031`, …) como historial y se dejan tal cual.
+
+## 2026-11-29 — Cuotas de Copilot/Antigravity desde keyring y apertura de terminal en Linux
+
+**Contexto:** los medidores de cuota de GitHub Copilot y Antigravity (`agy`) aparecían siempre sin login (`unavailable`) en Linux, y el botón «Open in Terminal» de un harness en Ajustes fallaba con 501.
+
+**Causa raíz:**
+- [Antigravity] En escritorios Linux con Secret Service (`org.freedesktop.secrets`), `copilot` guarda `lastLoggedInUser`/`loggedInUsers` en `$COPILOT_HOME/config.json` pero almacena el token OAuth en el keyring (`service="copilot-cli"`, `username="https://github.com:<login>"` o `:github`) sin escribir `authTokens`. `agy` hace lo mismo mediante `ChainedAuth` (`service="gemini"`, `username="antigravity"`, payload JSON compatible con `go-keyring-base64:`), sin crear `~/.gemini/antigravity-cli/antigravity-oauth-token`. Además, `secret-tool` no viene instalado por defecto en Ubuntu/GNOME, mientras que `python3-gi` (`gi.repository.Gio`) sí.
+- [Antigravity] `POST /harnesses/:id/open-terminal` solo tenía ramas para `darwin` (`osascript`) y WSL (`wt.exe`). En Ubuntu 24.10+ `/usr/bin/x-terminal-emulator` enlaza directo a `/usr/bin/ptyxis`, que rechaza `-e` y exige `--new-window --`.
+
+**Decisiones:**
+- [Antigravity→MiguelRumbo] Añadir `src/bun/usage/linux-keyring.ts` para leer únicamente ítems ya desbloqueados de `org.freedesktop.secrets` por D-Bus (`python3` + `gi.repository.Gio`, con respaldo `secret-tool`), timeout de 3 s y cooldown ante fallos del bus, sin llamar nunca a `Unlock` para no abrir diálogos ni bloquear el poller. → `docs/architecture/harness-copilot.md`, `docs/architecture/harness-antigravity.md`.
+- [Antigravity→MiguelRumbo] En `copilot-usage.ts`, resolver tokens de entorno (`COPILOT_GITHUB_TOKEN` > `GH_TOKEN` > `GITHUB_TOKEN`, descartando `ghp_`), `config.json` y el keyring acotado al `<login>` de `github.com` registrado en el `config.json` de ese harness. En `antigravity-usage.ts`, consultar el keyring solo para la cuenta principal sin `HOME` propio para evitar fugas entre cuentas.
+- [Antigravity→MiguelRumbo] Añadir `src/bun/linux-terminal.ts` y conectarlo en `POST /harnesses/:id/open-terminal` cuando haya `DISPLAY` o `WAYLAND_DISPLAY`, respetando `$TERMINAL`, `xdg-terminal-exec`, `x-terminal-emulator` (resolviendo su symlink real) y los flags de cada emulador (`ptyxis`, `gnome-terminal`, `kgx`, `konsole`, `kitty`, `alacritty`, `wezterm`, `ghostty`, `xfce4-terminal`, `xterm`, …). → `docs/linux-port.md`.
+- [MiguelRumbo] No detener ni recompilar el `agetor` actualmente en ejecución; dejar el PR listo para compilar y probar manualmente antes de aprobarlo.
+
+**Verificado:** `bun run typecheck`; tests nuevos y afectados en `src/bun/usage/linux-keyring.test.ts`, `src/bun/usage/copilot-antigravity-usage.test.ts`, `src/bun/usage/poller.test.ts`, `src/bun/orchestrator-antigravity-quota.test.ts`, `src/bun/linux-terminal.test.ts`, `src/bun/terminal-launch.test.ts`, `src/bun/core-spawn-allowlist.test.ts`, `src/bun/claudemd-citations.test.ts` y `src/bun/route-policy.test.ts`.
+
+**No verificado:** recompilación (`scripts/linux.sh build`) y prueba interactiva contra el core en ejecución (pendiente de prueba manual por Miguel antes de aprobar el PR).
