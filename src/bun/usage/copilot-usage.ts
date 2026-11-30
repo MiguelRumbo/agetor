@@ -2,14 +2,16 @@ import path from "node:path";
 import type { Harness, HarnessQuota, QuotaMeter } from "../../shared/types.ts";
 import { copilotHome } from "../copilot-home.ts";
 import { readAccountFileText } from "../no-follow.ts";
+import { readLinuxKeyringSecret } from "./linux-keyring.ts";
 
 /**
  * GitHub Copilot usage provider (docs/architecture/harness-copilot.md,
- * "Usage"). Reads the GitHub OAuth token the Copilot CLI stores in
- * `$COPILOT_HOME/config.json` (`authTokens`, plaintext on Linux; macOS keeps
- * it in the keychain, which this provider does not read) and asks GitHub's
- * undocumented `copilot_internal/user` endpoint — the same one the Copilot
- * IDE extensions use — for the account's `quota_snapshots`.
+ * "Usage"). Resolves the account's GitHub token following Copilot CLI's own
+ * precedence — environment tokens (`COPILOT_GITHUB_TOKEN` > `GH_TOKEN` >
+ * `GITHUB_TOKEN`, skipping classic `ghp_` PATs), `$COPILOT_HOME/config.json`
+ * `authTokens`, and on Linux the Secret Service keyring (`service="copilot-cli"`,
+ * keyed `<host>:<login>` from that harness's `config.json`) — then asks
+ * GitHub's undocumented `copilot_internal/user` endpoint for `quota_snapshots`.
  *
  * Only metered quotas become meters: on paid plans `chat` and `completions`
  * report `unlimited: true` and are skipped, so the usual result is a single
@@ -19,6 +21,7 @@ import { readAccountFileText } from "../no-follow.ts";
 const FETCH_TIMEOUT_MS = 10_000;
 const CONFIG_MAX_BYTES = 1024 * 1024;
 const GITHUB_HOST = "https://github.com";
+const ENV_TOKEN_KEYS = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] as const;
 
 /** Copilot writes `config.json` as JSONC with a `//` comment header. */
 function parseJsonc(text: string): unknown {
@@ -30,33 +33,120 @@ function parseJsonc(text: string): unknown {
   );
 }
 
-/**
- * The OAuth token of the account copilot last logged in with. `authTokens`
- * is keyed `<host>:<login>` (plus a `<host>:<login>:github` twin); only
- * github.com accounts are supported. Returns null when there is no usable
- * token (not logged in, keychain storage, GHE host, unreadable file).
- */
-export function readCopilotToken(harness: Harness): string | null {
+function nonBlank(v: string | null | undefined): string | null {
+  if (typeof v !== "string") return null;
+  const t = v.trim();
+  return t.length > 0 ? t : null;
+}
+
+/** Copilot CLI accepts OAuth and fine-grained tokens via env, but rejects classic `ghp_` PATs. */
+function usableEnvToken(v: string | undefined): string | null {
+  const t = nonBlank(v);
+  if (!t || t.startsWith("ghp_")) return null;
+  return t;
+}
+
+/** Read env-supplied Copilot token for `harness`, isolating pinned accounts from ambient `processEnv`. */
+function readCopilotEnvToken(
+  harness: Harness,
+  processEnv: Record<string, string | undefined> = process.env,
+): string | null {
+  const hEnv = harness.env ?? {};
+  for (const key of ENV_TOKEN_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(hEnv, key)) {
+      const tok = usableEnvToken(hEnv[key]);
+      if (tok) return tok;
+    }
+  }
+  const pinned = Boolean(nonBlank(harness.home) || nonBlank(hEnv.COPILOT_HOME));
+  if (pinned) return null;
+  for (const key of ENV_TOKEN_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(hEnv, key)) continue;
+    const tok = usableEnvToken(processEnv[key]);
+    if (tok) return tok;
+  }
+  return null;
+}
+
+interface ParsedCopilotConfig {
+  fileToken: string | null;
+  githubLogins: string[];
+}
+
+function readCopilotConfig(harness: Harness): ParsedCopilotConfig {
   try {
     const file = path.join(copilotHome({ harnessHome: harness.home, harnessEnv: harness.env }), "config.json");
     // COPILOT_HOME is agent-writable: no-follow read (no-follow.ts).
     const cfg = parseJsonc(readAccountFileText(file, CONFIG_MAX_BYTES)) as Record<string, unknown>;
-    const tokens = cfg?.authTokens as Record<string, { token?: unknown }> | undefined;
-    if (!tokens || typeof tokens !== "object") return null;
-    const last = cfg.lastLoggedInUser as { host?: unknown; login?: unknown } | undefined;
+    const last = cfg?.lastLoggedInUser as { host?: unknown; login?: unknown } | undefined;
     const host = typeof last?.host === "string" ? last.host : GITHUB_HOST;
-    if (host !== GITHUB_HOST) return null;
-    const keys = Object.keys(tokens).filter((k) => k.startsWith(`${host}:`));
-    const login = typeof last?.login === "string" ? last.login : null;
-    const key =
-      (login && keys.find((k) => k === `${host}:${login}`)) ??
-      (login && keys.find((k) => k.startsWith(`${host}:${login}:`))) ??
-      keys[0];
-    const token = key ? tokens[key]?.token : null;
-    return typeof token === "string" && token ? token : null;
+    if (host !== GITHUB_HOST) return { fileToken: null, githubLogins: [] };
+
+    const logins: string[] = [];
+    const lastLogin = nonBlank(typeof last?.login === "string" ? last.login : null);
+    if (lastLogin) logins.push(lastLogin);
+    if (Array.isArray(cfg?.loggedInUsers)) {
+      for (const entry of cfg.loggedInUsers) {
+        const u = entry as { host?: unknown; login?: unknown } | null;
+        const uHost = typeof u?.host === "string" ? u.host : GITHUB_HOST;
+        const uLogin = nonBlank(typeof u?.login === "string" ? u.login : null);
+        if (uHost === GITHUB_HOST && uLogin && !logins.includes(uLogin)) logins.push(uLogin);
+      }
+    }
+
+    const tokens = cfg?.authTokens as Record<string, { token?: unknown }> | undefined;
+    let fileToken: string | null = null;
+    if (tokens && typeof tokens === "object") {
+      const keys = Object.keys(tokens).filter((k) => k.startsWith(`${host}:`));
+      const key =
+        (lastLogin && keys.find((k) => k === `${host}:${lastLogin}`)) ??
+        (lastLogin && keys.find((k) => k.startsWith(`${host}:${lastLogin}:`))) ??
+        keys[0];
+      const raw = key ? tokens[key]?.token : null;
+      if (typeof raw === "string" && raw) fileToken = raw;
+    }
+
+    return { fileToken, githubLogins: logins };
   } catch {
-    return null;
+    return { fileToken: null, githubLogins: [] };
   }
+}
+
+/**
+ * Synchronous token lookup from env vars and `$COPILOT_HOME/config.json`
+ * (`authTokens`, keyed `<host>:<login>` plus a `<host>:<login>:github` twin;
+ * only github.com accounts are supported). Returns null when neither source
+ * holds a usable token (e.g. keyring storage, GHE host, not logged in).
+ */
+export function readCopilotToken(
+  harness: Harness,
+  processEnv: Record<string, string | undefined> = process.env,
+): string | null {
+  return readCopilotEnvToken(harness, processEnv) ?? readCopilotConfig(harness).fileToken;
+}
+
+/**
+ * Full async token resolution for `fetchCopilotQuota`: checks env vars and
+ * `config.json` first, then on Linux falls back to the Secret Service keyring
+ * (`service="copilot-cli"`) scoped strictly to the `github.com` login(s)
+ * recorded in THIS harness's own `config.json` so an unauthenticated alias
+ * never leaks another account's quota.
+ */
+export async function resolveCopilotToken(
+  harness: Harness,
+  processEnv: Record<string, string | undefined> = process.env,
+): Promise<string | null> {
+  const envToken = readCopilotEnvToken(harness, processEnv);
+  if (envToken) return envToken;
+  const { fileToken, githubLogins } = readCopilotConfig(harness);
+  if (fileToken) return fileToken;
+  for (const login of githubLogins) {
+    const direct = await readLinuxKeyringSecret("copilot-cli", `${GITHUB_HOST}:${login}`);
+    if (direct) return direct.trim() || null;
+    const twin = await readLinuxKeyringSecret("copilot-cli", `${GITHUB_HOST}:${login}:github`);
+    if (twin) return twin.trim() || null;
+  }
+  return null;
 }
 
 /** `YYYY-MM-DD` (the account's monthly reset day) → epoch ms at UTC midnight. */
@@ -101,14 +191,14 @@ export function parseCopilotUsage(body: unknown): QuotaMeter[] {
 export async function fetchCopilotQuota(harness: Harness): Promise<HarnessQuota> {
   const fetchedAtMs = Date.now();
   const base = { harnessId: harness.id, kind: harness.kind, source: "api" as const, fetchedAtMs };
-  const token = readCopilotToken(harness);
+  const token = await resolveCopilotToken(harness);
   if (!token) {
     return {
       ...base,
       planType: null,
       status: "unavailable",
       meters: [],
-      reason: "No Copilot login found in config.json (run `copilot` and /login)",
+      reason: "No Copilot login found (run `copilot` and /login)",
     };
   }
   const controller = new AbortController();

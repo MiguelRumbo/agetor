@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -10,8 +10,14 @@ import {
   fetchAntigravityQuota,
   parseAntigravityQuotaSummary,
   readAntigravityToken,
+  resolveAntigravityToken,
 } from "./antigravity-usage.ts";
-import { fetchCopilotQuota, parseCopilotUsage, readCopilotToken } from "./copilot-usage.ts";
+import { fetchCopilotQuota, parseCopilotUsage, readCopilotToken, resolveCopilotToken } from "./copilot-usage.ts";
+import { __setLinuxKeyringReaderForTest } from "./linux-keyring.ts";
+
+afterEach(() => {
+  __setLinuxKeyringReaderForTest(null);
+});
 
 function harness(kind: Harness["kind"], home: string | null, env: Record<string, string> = {}): Harness {
   return { id: `${kind}-t`, kind, label: kind, isBuiltin: false, home, bin: null, env, enabled: true } as Harness;
@@ -65,6 +71,59 @@ describe("readCopilotToken", () => {
     expect(readCopilotToken(harness("copilot", dir))).toBeNull();
     const q = await fetchCopilotQuota(harness("copilot", dir));
     expect(q.status).toBe("unavailable");
+  });
+
+  test("honors COPILOT_GITHUB_TOKEN > GH_TOKEN > GITHUB_TOKEN, skips classic ghp_, and isolates pinned accounts", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "agetor-copilot-"));
+    writeFileSync(
+      path.join(dir, "config.json"),
+      `{"lastLoggedInUser":{"host":"https://github.com","login":"a"},"authTokens":{"https://github.com:a":{"token":"from-file"}}}`,
+    );
+    expect(
+      readCopilotToken(
+        harness("copilot", dir, {
+          COPILOT_GITHUB_TOKEN: "gho_top",
+          GH_TOKEN: "gho_mid",
+          GITHUB_TOKEN: "gho_low",
+        }),
+      ),
+    ).toBe("gho_top");
+    expect(
+      readCopilotToken(
+        harness("copilot", dir, {
+          GH_TOKEN: "ghp_classic_rejected",
+          GITHUB_TOKEN: "github_pat_fine",
+        }),
+      ),
+    ).toBe("github_pat_fine");
+    // Pinned account (home !== null) ignores ambient processEnv tokens; built-in (home === null) inherits them.
+    expect(readCopilotToken(harness("copilot", dir), { GH_TOKEN: "gho_ambient" })).toBe("from-file");
+    expect(readCopilotToken(harness("copilot", null), { GH_TOKEN: "gho_ambient" })).toBe("gho_ambient");
+  });
+
+  test("falls back to Linux keyring scoped to the config.json github.com login when authTokens is absent", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "agetor-copilot-"));
+    writeFileSync(
+      path.join(dir, "config.json"),
+      `{"lastLoggedInUser":{"host":"https://github.com","login":"alice"},"loggedInUsers":[{"host":"https://github.com","login":"alice"}]}`,
+    );
+    const seen: Array<[string, string]> = [];
+    __setLinuxKeyringReaderForTest(async (service, username) => {
+      seen.push([service, username]);
+      if (service === "copilot-cli" && username === "https://github.com:alice:github") return "gho_keyring_twin";
+      return null;
+    });
+    expect(await resolveCopilotToken(harness("copilot", dir))).toBe("gho_keyring_twin");
+    expect(seen).toEqual([
+      ["copilot-cli", "https://github.com:alice"],
+      ["copilot-cli", "https://github.com:alice:github"],
+    ]);
+
+    // Unconfigured alias directory has no login in config.json → never queries the keyring.
+    seen.length = 0;
+    const emptyDir = mkdtempSync(path.join(tmpdir(), "agetor-copilot-empty-"));
+    expect(await resolveCopilotToken(harness("copilot", emptyDir))).toBeNull();
+    expect(seen).toEqual([]);
   });
 });
 
@@ -159,5 +218,33 @@ describe("antigravity token", () => {
     const home = mkdtempSync(path.join(tmpdir(), "agetor-agy-"));
     expect(readAntigravityToken(harness("antigravity", home))).toBeNull();
     expect((await fetchAntigravityQuota(harness("antigravity", home))).status).toBe("unavailable");
+  });
+
+  test("falls back to Linux keyring (gemini/antigravity) including go-keyring-base64 for the main account only", async () => {
+    const emptyDefaultHome = mkdtempSync(path.join(tmpdir(), "agetor-agy-main-"));
+    const payload = JSON.stringify({
+      token: { access_token: "ya29.keyring", expiry: "2099-01-01T00:00:00.123456789Z" },
+    });
+    const seen: Array<[string, string]> = [];
+    __setLinuxKeyringReaderForTest(async (service, username) => {
+      seen.push([service, username]);
+      if (service === "gemini" && username === "antigravity") {
+        return `go-keyring-base64:${Buffer.from(payload, "utf8").toString("base64")}`;
+      }
+      return null;
+    });
+
+    expect(await resolveAntigravityToken(harness("antigravity", null), emptyDefaultHome)).toEqual({
+      accessToken: "ya29.keyring",
+      expiresAtMs: Date.parse("2099-01-01T00:00:00.123Z"),
+    });
+    expect(seen).toEqual([["gemini", "antigravity"]]);
+
+    // REGRESSION (cross-account leak): an alias with a pinned HOME must NEVER fall back to the shared keyring.
+    seen.length = 0;
+    const aliasHome = mkdtempSync(path.join(tmpdir(), "agetor-agy-alias-"));
+    expect(await resolveAntigravityToken(harness("antigravity", aliasHome), emptyDefaultHome)).toBeNull();
+    expect(await resolveAntigravityToken(harness("antigravity", null, { HOME: aliasHome }), emptyDefaultHome)).toBeNull();
+    expect(seen).toEqual([]);
   });
 });
