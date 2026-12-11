@@ -106,8 +106,12 @@ test("settlement records provider telemetry and exposes it through the CLI and S
     fixture("claude-subagent.jsonl", path.join(project, claude.claudeSessionId!, "subagents", "agent-fixture.jsonl"));
     fixture("claude-subagent.meta.json", path.join(project, claude.claudeSessionId!, "subagents", "agent-fixture.meta.json"));
     fixture("codex.jsonl", path.join(root, "sessions", "2026", "01", "01", `rollout-fixture-${codex.codexSessionId}.jsonl`));
-    // Antigravity runs over ACP since the upstream sync and writes no log the
-    // collector can read yet: its run gets a row with null counters.
+    // Antigravity runs over ACP: the driver notes each turn's `session/prompt`
+    // usage, and a run with two replies records their sum.
+    const { noteAntigravityTurnUsage } = await import("./antigravity-turn-usage.ts");
+    const agyUsage = { inputTokens: 100, cachedReadTokens: 40, cachedWriteTokens: 0, outputTokens: 30, thoughtTokens: 10, totalTokens: 170 };
+    noteAntigravityTurnUsage(agy.id, agyUsage);
+    noteAntigravityTurnUsage(agy.id, agyUsage);
     const expected = new Set([claude.id, codex.id, agy.id, missing.id]);
     for (const id of expected) {
       await asyncDb.runs.update(id, { status: "succeeded", endedAt: Date.parse("2026-01-01T00:00:20Z"), exitCode: 0 });
@@ -143,13 +147,13 @@ test("settlement records provider telemetry and exposes it through the CLI and S
       { model: "codex-example", input: 70, cacheRead: 25, output: 20, reasoning: 5 },
     ]);
     expect(runUsage.listForRun(agy.id)).toMatchObject([
-      { input: null, output: null, reasoning: null },
+      { input: 200, cacheWrite: 0, cacheRead: 80, output: 60, reasoning: 20 },
     ]);
     expect(runUsage.listForRun(missing.id)).toMatchObject([
       { input: null, output: null, reasoning: null },
     ]);
     expect(runUsage.summaryForRun(codex.id)?.total).toBe(90);
-    expect(runUsage.summaryForRun(agy.id)?.total).toBeNull();
+    expect(runUsage.summaryForRun(agy.id)?.total).toBe(340);
 
     const cli = async (...args: string[]) => {
       // The CLI discovers this in-process server through the normal credential file.

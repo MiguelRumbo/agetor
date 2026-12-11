@@ -7,11 +7,14 @@ import { join } from "node:path";
 process.env.AGETOR_DATA_DIR = mkdtempSync(join(tmpdir(), "agetor-i18n-"));
 const { rmTestDataDir } = await import("./test-data-dir.ts");
 const { preferences } = await import("./db.ts");
-const { ct, coreLocale, refreshCoreLocale } = await import("./i18n.ts");
+const { ct, coreLocale, refreshCoreLocale, setCoreLocale } = await import("./i18n.ts");
 const { esCore } = await import("./i18n-es.ts");
 
 afterAll(() => {
   preferences.set("locale", "en");
+  // El idioma vive también en memoria: sin esto, los demás archivos del mismo
+  // proceso de `bun test` verían los errores del core en español.
+  setCoreLocale("en");
   rmTestDataDir(process.env.AGETOR_DATA_DIR!);
 });
 

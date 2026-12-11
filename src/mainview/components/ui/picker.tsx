@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 import { IDENTIFIER_INPUT_PROPS } from "@/lib/identifier-input";
 import { isTypeAheadKey, navigate, typeAhead } from "@/lib/listbox-nav";
 import { naturalPopoverHeight, placePopover, type PopoverPlacement } from "@/lib/popover-position";
+import { t } from "@/lib/i18n";
 
 export interface PickerItem {
   value: string;
@@ -376,11 +377,11 @@ export function Picker({
             aria-expanded
             aria-controls={listboxId}
             aria-activedescendant={active >= 0 ? optionId(active) : undefined}
-            aria-label={ariaLabel ? `Search ${ariaLabel}` : "Search"}
+            aria-label={ariaLabel ? t("Search {label}", { label: ariaLabel }) : t("Search")}
             data-testid={parts ? `${parts}-search` : undefined}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search…"
+            placeholder={t("Search…")}
             {...IDENTIFIER_INPUT_PROPS}
             className="h-9 w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
           />

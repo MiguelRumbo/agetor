@@ -67,6 +67,7 @@ import {
 import { PILL_ATTR } from "../../lib/dictation/escape-layer.ts";
 import { isMacPlatform } from "../../lib/platform.ts";
 import { cn } from "@/lib/utils";
+import { t } from "@/lib/i18n";
 
 // ---------------------------------------------------------------------------
 // The prop
@@ -332,16 +333,16 @@ export function DictationMic({ fieldRef, options, placement, className }: Dictat
   };
 
   const cmd = isMacPlatform() ? "Cmd+D" : "Ctrl+D";
-  const label = stopMode ? "Stop dictation" : transcribing ? "Transcribing" : "Dictate";
+  const label = stopMode ? t("Stop dictation") : transcribing ? t("Transcribing") : t("Dictate");
   const title = otherBusy
-    ? "Dictation is already running in another field"
+    ? t("Dictation is already running in another field")
     : stopMode
-      ? "Stop dictation (Escape cancels)"
+      ? t("Stop dictation (Escape cancels)")
       : transcribing
         ? escapeCancels
-          ? "Transcribing (Escape cancels)"
-          : "Transcribing"
-        : `Dictate (${cmd})`;
+          ? t("Transcribing (Escape cancels)")
+          : t("Transcribing")
+        : t("Dictate ({shortcut})", { shortcut: cmd });
   const left = recording ? countdownSeconds(rec.seconds) : null;
   const warn = left !== null;
   const Icon = transcribing ? Loader2 : stopMode ? Square : Mic;
@@ -364,7 +365,7 @@ export function DictationMic({ fieldRef, options, placement, className }: Dictat
       {mine ? (
         transcribing || starting ? (
           <span className="text-muted-foreground" data-testid="dictation-status">
-            {transcribing ? "Transcribing…" : "Starting…"}
+            {transcribing ? t("Transcribing…") : t("Starting…")}
           </span>
         ) : (
           <>
@@ -379,7 +380,7 @@ export function DictationMic({ fieldRef, options, placement, className }: Dictat
               {formatClock(warn ? left : rec.seconds)}
             </span>
             {/* Announced once, when the last minute begins, not every second. */}
-            <span className="sr-only" aria-live="polite">{warn ? "One minute left" : "Recording"}</span>
+            <span className="sr-only" aria-live="polite">{warn ? t("One minute left") : t("Recording")}</span>
           </>
         )
       ) : null}

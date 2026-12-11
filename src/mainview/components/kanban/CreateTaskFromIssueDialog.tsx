@@ -479,7 +479,7 @@ export function CreateTaskFromIssueDialog({ open, onClose, context, onCreated, o
             reason={footerReason}
             error={submitError}
             cancel={{ label: t("Cancel"), onClick: onClose, disabled: submitting, testId: "launch-cancel" }}
-            primary={{ label: "Run task", onClick: () => void submit(), disabled: !canSubmit, testId: "issue-task-submit", busy: submitting }}
+            primary={{ label: t("Run task"), onClick: () => void submit(), disabled: !canSubmit, testId: "issue-task-submit", busy: submitting }}
           />
         </DialogFooter>
       </div>

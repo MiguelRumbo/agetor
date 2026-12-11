@@ -13,6 +13,7 @@ import { HarnessesButton } from "./HarnessesButton";
 import { HarnessesPanel } from "./HarnessesPanel";
 import { useAppBarFit } from "./use-app-bar-fit";
 import { useBarClock } from "./use-bar-clock";
+import { t } from "@/lib/i18n";
 
 export interface AppBarProps {
   agents: AgentStatus[];
@@ -233,7 +234,7 @@ export const AppBar = memo(function AppBar(p: AppBarProps) {
               variant="ghost"
               size="icon"
               className={cn(ICON_BOX, "electrobun-webkit-app-region-no-drag")}
-              aria-label="Minimize"
+              aria-label={t("Minimize")}
               onClick={() => void api.minimizeWindow().catch(() => {})}
             >
               <Minus className="size-4" aria-hidden="true" />
@@ -242,7 +243,7 @@ export const AppBar = memo(function AppBar(p: AppBarProps) {
               variant="ghost"
               size="icon"
               className={cn(ICON_BOX, "electrobun-webkit-app-region-no-drag")}
-              aria-label={maximized ? "Restore" : "Maximize"}
+              aria-label={maximized ? t("Restore") : t("Maximize")}
               onClick={toggleZoom}
             >
               {maximized
@@ -253,7 +254,7 @@ export const AppBar = memo(function AppBar(p: AppBarProps) {
               variant="ghost"
               size="icon"
               className={cn(ICON_BOX, "electrobun-webkit-app-region-no-drag hover:bg-danger hover:text-danger-foreground")}
-              aria-label="Close"
+              aria-label={t("Close")}
               onClick={() => void api.closeWindow().catch(() => {})}
             >
               <X className="size-4" aria-hidden="true" />

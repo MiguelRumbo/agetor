@@ -8,6 +8,7 @@ import type { FailoverTask, StackUnit } from "@/lib/harness-bar";
 import { AccountUsageRow } from "./AccountUsageRow";
 import { BarMeter } from "./BarMeter";
 import { StatusDot } from "./StatusDot";
+import { t } from "@/lib/i18n";
 
 export interface PanelActions {
   onRefreshUsage: (harnessId: string) => Promise<void>;
@@ -64,7 +65,7 @@ export function StackSection({ unit, now, onRefreshUsage, onOpenHarnessSettings,
           <h3 className="min-w-0 truncate text-sm font-semibold">{stack.label}</h3>
           <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-info/40 bg-info/10 px-1.5 py-0.5 text-[11px] leading-none text-info">
             <Layers className="size-3" aria-hidden="true" />
-            Stack
+            {t("Stack")}
           </span>
           <span className="ml-auto flex shrink-0 items-center gap-1">
             {unit.members.map((m) => (
@@ -76,14 +77,14 @@ export function StackSection({ unit, now, onRefreshUsage, onOpenHarnessSettings,
           <span>{unit.kindLabel}</span>
           {unit.usableCount === 0 ? (
             <span className="text-warning">
-              all out{unit.blockedUntil !== null ? ` · resets ${formatResetClock(unit.blockedUntil, now)}` : ""}
+              {t("all out")}{unit.blockedUntil !== null ? ` · ${t("resets {time}", { time: formatResetClock(unit.blockedUntil, now) })}` : ""}
             </span>
           ) : (
             unit.headroomPercent !== null && (
-              <span className="inline-flex items-center gap-1.5" title={unit.headroomSource ? `Best account: ${unit.headroomSource}` : undefined}>
+              <span className="inline-flex items-center gap-1.5" title={unit.headroomSource ? t("Best account: {name}", { name: unit.headroomSource }) : undefined}>
                 <BarMeter usedPercent={unit.headroomPercent} stale={unit.stale} />
                 <span className="tabular-nums">{Math.round(unit.headroomPercent)}%</span>
-                {unit.stale && <span>stale</span>}
+                {unit.stale && <span>{t("stale")}</span>}
               </span>
             )
           )}
@@ -105,16 +106,16 @@ export function StackSection({ unit, now, onRefreshUsage, onOpenHarnessSettings,
         {refreshable.length > 0 && (
           <Button type="button" variant="ghost" size="sm" className="h-7 gap-1 px-2" disabled={refreshing} onClick={() => void refreshAll()}>
             <RefreshCw className={cn("size-3", refreshing && "animate-spin")} aria-hidden="true" />
-            Refresh usage
+            {t("Refresh usage")}
           </Button>
         )}
         <Button type="button" variant="ghost" size="sm" className="h-7 gap-1 px-2" onClick={onOpenHarnessSettings}>
           <Settings2 className="size-3" aria-hidden="true" />
-          Manage stack…
+          {t("Manage stack…")}
         </Button>
         <Button type="button" variant="ghost" size="sm" className="h-7 gap-1 px-2" onClick={() => onOpenStackHistory(stack.id)}>
           <History className="size-3" aria-hidden="true" />
-          Swap history
+          {t("Swap history")}
         </Button>
       </div>
     </section>

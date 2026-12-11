@@ -9,6 +9,7 @@ import { sentFileBasename } from "../../../shared/sent-files.ts";
 import { AgentIcon } from "./AgentIcon";
 import { CardChip, CardStat } from "./CardChip";
 import { StackBadge } from "./StackBadge";
+import { t } from "@/lib/i18n";
 
 /**
  * The line under the title that says who is doing the work: agent (or the
@@ -74,12 +75,12 @@ export function TaskCardStatus({ task, stacks, limitStates }: { task: Task; stac
       className="flex flex-wrap items-center gap-x-2.5 gap-y-1 empty:hidden [[data-part=identity]+&]:-mt-1"
     >
       {subagents > 0 && (
-        <CardStat icon={Bot} title={`${subagents} background task${subagents > 1 ? "s" : ""} running`}>
+        <CardStat icon={Bot} title={subagents > 1 ? t("{count} background tasks running", { count: subagents }) : t("1 background task running")}>
           {subagents}
         </CardStat>
       )}
       {task.openTerminalCount > 0 && (
-        <CardStat icon={Terminal} title={`${task.openTerminalCount} open terminal${task.openTerminalCount > 1 ? "s" : ""}`}>
+        <CardStat icon={Terminal} title={task.openTerminalCount > 1 ? t("{count} open terminals", { count: task.openTerminalCount }) : t("1 open terminal")}>
           {task.openTerminalCount}
         </CardStat>
       )}
@@ -87,7 +88,7 @@ export function TaskCardStatus({ task, stacks, limitStates }: { task: Task; stac
         <CardStat
           icon={ListTodo}
           className={cn(todo.completed === todo.total && "text-success")}
-          title={`${todo.completed} of ${todo.total} tasks done`}
+          title={t("{done} of {total} tasks done", { done: todo.completed, total: todo.total })}
         >
           {todo.completed}/{todo.total}
         </CardStat>
@@ -96,7 +97,7 @@ export function TaskCardStatus({ task, stacks, limitStates }: { task: Task; stac
         <CardStat
           icon={Paperclip}
           data-testid="sent-files-badge"
-          title={`${sent.length} file${sent.length === 1 ? "" : "s"} sent · ${[...sent]
+          title={`${sent.length === 1 ? t("1 file sent") : t("{count} files sent", { count: sent.length })} · ${[...sent]
             .sort((a, b) => b.sentAt - a.sentAt)
             .slice(0, 5)
             .map((f) => sentFileBasename(f.path))

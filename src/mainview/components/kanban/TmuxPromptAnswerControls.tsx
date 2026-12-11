@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cleanPromptPane } from "@/lib/prompt-noise";
 import { checkOAuthCodeInput, OAUTH_CODE_INPUT_MAX_LEN } from "@/lib/tmux-prompt";
+import { t } from "@/lib/i18n";
 
 /**
  * The card for a `tmux_prompt` that is not a menu: an Enter-only screen
@@ -99,7 +100,7 @@ export function TmuxPromptAnswerControls({
       <div className="mb-2 flex items-center justify-between">
         <span className="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-warning">
           {isCode ? <KeyRound className="size-3.5" aria-hidden /> : <CornerDownLeft className="size-3.5" aria-hidden />}
-          {isCode ? "Claude is waiting for a sign-in code" : "Claude is waiting for Enter"}
+          {isCode ? t("Claude is waiting for a sign-in code") : t("Claude is waiting for Enter")}
         </span>
       </div>
       <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border/40 bg-muted/40 p-2 font-mono text-[11px] leading-snug">
@@ -107,7 +108,7 @@ export function TmuxPromptAnswerControls({
       </pre>
       {req.held === true && (
         <p className="mt-2 text-[11px] text-warning" data-testid="tmux-prompt-held-hint">
-          Claude didn’t take the first keypress — choose again.
+          {t("Claude didn’t take the first keypress — choose again.")}
         </p>
       )}
       {isCode ? (
@@ -122,8 +123,8 @@ export function TmuxPromptAnswerControls({
             type="text"
             value={code}
             onChange={(e) => setCode(e.target.value)}
-            placeholder="Paste the code from your browser"
-            aria-label="Sign-in code"
+            placeholder={t("Paste the code from your browser")}
+            aria-label={t("Sign-in code")}
             data-testid="tmux-prompt-code-input"
             autoComplete="off"
             autoCorrect="off"
@@ -134,7 +135,7 @@ export function TmuxPromptAnswerControls({
             className="h-8 font-mono text-xs"
           />
           <Button type="submit" size="sm" disabled={busy || !check?.ok} data-testid="tmux-prompt-code-submit">
-            {busy ? "Sending…" : "Submit code"}
+            {busy ? t("Sending…") : t("Submit code")}
           </Button>
         </form>
       ) : (
@@ -146,7 +147,7 @@ export function TmuxPromptAnswerControls({
             disabled={opening || busy}
           >
             <Terminal className="mr-1 size-3.5" aria-hidden />
-            {opening ? "Opening…" : "Open in Terminal"}
+            {opening ? t("Opening…") : t("Open in Terminal")}
           </Button>
           <Button
             onClick={() => void post({ enter: true })}
@@ -154,7 +155,7 @@ export function TmuxPromptAnswerControls({
             disabled={busy}
             data-testid="tmux-prompt-continue"
           >
-            {busy ? "Sending…" : "Continue (press Enter)"}
+            {busy ? t("Sending…") : t("Continue (press Enter)")}
           </Button>
         </div>
       )}

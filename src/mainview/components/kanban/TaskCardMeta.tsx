@@ -5,6 +5,7 @@ import { repositoryCountLabel } from "@/lib/multi-repo-ui";
 import type { Task } from "../../../shared/types.ts";
 import { isMultiRepoTask } from "../../../shared/multi-repo.ts";
 import { CardChip } from "./CardChip";
+import { t } from "@/lib/i18n";
 
 /** Last path segment of a working directory: the repo's name on the card. */
 function repoNameOf(workdir: string): string {
@@ -65,7 +66,7 @@ export function TaskCardMeta({ task, homeDir }: { task: Task; homeDir: string })
           data-testid="task-card-branch-drift"
           title={driftTitle(task.branch)}
         >
-          {task.branchSource === "existing" ? "not on PR head" : "drifted"}
+          {task.branchSource === "existing" ? t("not on PR head") : t("drifted")}
         </CardChip>
       )}
     </div>

@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
 import { cn } from "@/lib/utils";
 import { isMacPlatform } from "@/lib/platform";
+import { t } from "@/lib/i18n";
 
 export interface LaunchFooterAction {
   label: string;
@@ -88,7 +89,7 @@ export function LaunchFooter({
           {primary.busy ? (
             <>
               <Loader2 aria-hidden className="size-4 animate-spin" />
-              Running…
+              {t("Running…")}
             </>
           ) : (
             <>

@@ -52,7 +52,6 @@ export { SESSION_ID_COLUMNS, TOOL_RESULT_TRIM_SQL, clampWindowByBytes, isHiddenC
 export type { AppendedEvent, ForwardResumeResult, SessionIdColumn, TaskEventRow } from "./db-core/runs.ts";
 export type { SavedPromptInsertInput, SavedPromptPatch } from "./db-core/saved-prompts.ts";
 export { OPENCODE_CHILD_SOURCE_PREFIX } from "./db-core/subagents.ts";
-export { SQLITE_BUSY_TIMEOUT_MS } from "./db-core/connection.ts";
 export type { CursorAskOutcome, OpencodeWatchTombstone, StoredCursorAsk } from "./db-core/subagents.ts";
 export { parsePipelineRunState } from "./db-core/task-parsers.ts";
 export { dataDir, pidFilePath, credsFilePath } from "./db-path.ts";

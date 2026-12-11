@@ -96,6 +96,8 @@ scripts/linux.sh stop      # los agentes en tmux siguen vivos; el próximo start
 
 ### Cuotas de Copilot y Antigravity sin datos (`src/bun/usage/linux-keyring.ts`, `copilot-usage.ts`, `antigravity-usage.ts`)
 
+> **Desde la sincronización de 2026-12:** Antigravity ya no lee el token ni el keyring. Su uso sale de `agy usage --json` (lector del upstream), así que la parte de Antigravity de esta entrada ya no aplica. La de Copilot sigue igual.
+
 **Síntoma:** los medidores de cuota de GitHub Copilot y Antigravity (`agy`) aparecían siempre como `unavailable` (*"No Copilot login found…"* / *"No Antigravity login found…"*), aunque ambos CLIs tuvieran sesión iniciada.
 
 **Causa raíz:** en escritorios Linux con Secret Service (`org.freedesktop.secrets`), `copilot` guarda el token OAuth en el keyring (`service="copilot-cli"`, `username="https://github.com:<login>"`) dejando `config.json` sin `authTokens`, y `agy` guarda su payload JSON en el keyring (`service="gemini"`, `username="antigravity"`) sin escribir `~/.gemini/antigravity-cli/antigravity-oauth-token`. Además, `copilot-usage.ts` no consultaba `COPILOT_GITHUB_TOKEN`/`GH_TOKEN`/`GITHUB_TOKEN`.

@@ -10,6 +10,7 @@ import {
   type LaunchSectionId,
   type LaunchSurface,
 } from "@/lib/panel-collapse";
+import { t } from "@/lib/i18n";
 
 /** A persisted boolean (`"1"`/`"0"` in localStorage), read synchronously in the
  *  lazy initializer so the section never paints in the wrong state and snaps.
@@ -61,7 +62,7 @@ export function MoreOptions({
     <Disclosure
       open={open}
       onOpenChange={setOpen}
-      label="More options"
+      label={t("More options")}
       note={notes.length ? notes.join(" · ") : undefined}
       noteTone={tone}
       testId={`launch-more-${section}`}

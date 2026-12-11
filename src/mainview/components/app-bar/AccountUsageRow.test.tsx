@@ -129,3 +129,36 @@ describe("AccountUsageRow content", () => {
     expect(markup).toContain("&lt;img");
   });
 });
+
+describe("AccountUsageRow Antigravity pools (fork)", () => {
+  test("groups the windows by pool, shows what is left, and keeps an unknown bucket", () => {
+    const markup = html({
+      kind: "antigravity",
+      quota: quota({
+        kind: "antigravity",
+        planType: null,
+        meters: [
+          { id: "gemini-weekly", label: "Weekly", usedPercent: 30, resetsAtMs: null, scope: "Gemini Models" },
+          { id: "3p-5h", label: "Five hours", usedPercent: 100, resetsAtMs: NOW + HOUR, scope: "Claude and GPT models" },
+          { id: "new-bucket", label: "Monthly", usedPercent: 10, resetsAtMs: null },
+        ],
+      }),
+    });
+    expect(markup).toContain('data-testid="antigravity-pool-gemini"');
+    expect(markup).toContain('data-testid="antigravity-pool-3p"');
+    expect(markup).toContain("Claude / GPT-OSS");
+    expect(markup).toContain("70% remaining");
+    expect(markup).toContain("0% remaining");
+    expect(markup).toContain("Monthly");
+    expect(markup).toContain(">10%<");
+  });
+
+  test("a pool with no reported window is left out", () => {
+    const markup = html({
+      kind: "antigravity",
+      quota: quota({ kind: "antigravity", meters: [{ id: "gemini-5h", label: "Five hours", usedPercent: 0, resetsAtMs: null }] }),
+    });
+    expect(markup).toContain('data-testid="antigravity-pool-gemini"');
+    expect(markup).not.toContain('data-testid="antigravity-pool-3p"');
+  });
+});

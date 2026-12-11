@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { migrate } from "./migrate.ts";
 import { migrations } from "./migrations/index.ts";
 import { dataDir, pidFilePath, credsFilePath, resolveDbPath } from "./db-path.ts";
-import { applyConnectionPragmas, SHORT_BUSY_TIMEOUT_MS, SQLITE_BUSY_TIMEOUT_MS } from "./db-core/connection.ts";
+import { applyConnectionPragmas, SHORT_BUSY_TIMEOUT_MS } from "./db-core/connection.ts";
 import { buildDbModules } from "./db-core/modules.ts";
 import type { TaskDecorationDeps } from "./db-core/tasks.ts";
 // Interactions live in-memory in `interactions.ts`. The import creates a
@@ -29,12 +29,8 @@ import { countTerminals, terminalCountsByTask } from "./terminals.ts";
 // guard) live in `db-path.ts`; the connection pragmas in `db-core/connection.ts`.
 export { dataDir, pidFilePath, credsFilePath };
 
-// Fork (MiguelRumbo): the 5 s wait is a named constant in db-core/connection.ts,
-// re-exported here for `db-busy-timeout.test.ts`. See docs/sync-upstream-pendientes.md.
-export { SQLITE_BUSY_TIMEOUT_MS };
-
 export const db = new Database(resolveDbPath());
-applyConnectionPragmas(db, SQLITE_BUSY_TIMEOUT_MS);
+applyConnectionPragmas(db);
 
 const applied = migrate(db, migrations);
 if (applied.length) console.log(`[agetor] applied migrations: ${applied.join(", ")}`);

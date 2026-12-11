@@ -8,6 +8,7 @@ import {
   antigravitySignInClass,
   type AntigravitySignInClass,
 } from "../../../shared/antigravity-gate.ts";
+import { t } from "@/lib/i18n";
 
 /**
  * The sign-in picker of an Antigravity harness (docs/architecture/harness-antigravity.md).
@@ -20,7 +21,7 @@ import {
 export function AntigravityTermsLink() {
   return (
     <ExternalLink href={ANTIGRAVITY_TERMS_URL} data-testid="antigravity-terms-link">
-      Antigravity terms
+      {t("Antigravity terms")}
     </ExternalLink>
   );
 }
@@ -77,7 +78,7 @@ export function AntigravitySignInField({
     return (
       <div className="space-y-1" data-testid="antigravity-sign-in-note">
         <p className="text-2xs leading-snug text-muted-foreground">
-          Uses your own Google login. Add an account with its own home to use an API key or Gemini Enterprise.{" "}
+          {t("Uses your own Google login. Add an account with its own home to use an API key or Gemini Enterprise.")}{" "}
           <AntigravityTermsLink />
         </p>
       </div>
@@ -89,9 +90,9 @@ export function AntigravitySignInField({
   return (
     <div className="space-y-2" data-testid="antigravity-sign-in">
       <Field>
-        <FieldLabel>How this account signs in</FieldLabel>
+        <FieldLabel>{t("How this account signs in")}</FieldLabel>
         <SegmentedControl
-          aria-label="How this account signs in"
+          aria-label={t("How this account signs in")}
           testId="antigravity-sign-in-choice"
           value={choice}
           disabled={disabled}
@@ -99,13 +100,13 @@ export function AntigravitySignInField({
           onChange={(v) => onEnvChange(applySignIn(env, v as AntigravitySignInClass, v === "api-key" ? apiKey : ""))}
         />
         <FieldDescription>
-          {keyMissing ? "Enter a key: without one this account signs in with the Google login." : SIGN_IN_DESCRIPTION[choice]}{" "}
+          {keyMissing ? t("Enter a key: without one this account signs in with the Google login.") : SIGN_IN_DESCRIPTION[choice]}{" "}
           <AntigravityTermsLink />
         </FieldDescription>
       </Field>
       {choice === "api-key" && (
         <Field controlId={keyId}>
-          <FieldLabel>Gemini API key</FieldLabel>
+          <FieldLabel>{t("Gemini API key")}</FieldLabel>
           <Input
             id={keyId}
             type="password"

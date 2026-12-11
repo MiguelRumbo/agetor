@@ -7,7 +7,6 @@ import { fetchClaudeQuota } from "./claude-usage.ts";
 import { fetchCodexQuota } from "./codex-usage.ts";
 import { fetchCursorQuota } from "./cursor-usage.ts";
 import { fetchCopilotQuota } from "./copilot-usage.ts";
-import { peekCachedCliVersion } from "../agent-status.ts";
 
 /**
  * Per-harness usage poller (docs/plans/harness-usage-tracker.md, §3 "Refresh:
@@ -51,7 +50,7 @@ export const USAGE_PROVIDERS: Partial<Record<AgentKind, UsageProvider>> &
   codex: fetchCodexQuota,
   cursor: fetchCursorQuota,
   copilot: fetchCopilotQuota,
-  antigravity: (harness) => fetchAntigravityQuota(harness, peekCachedCliVersion(harness)),
+  antigravity: fetchAntigravityQuota,
 };
 
 // ── Test seam ────────────────────────────────────────────────────────────

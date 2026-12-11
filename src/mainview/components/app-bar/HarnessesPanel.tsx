@@ -7,6 +7,7 @@ import type { HarnessBarModel } from "@/lib/harness-bar";
 import { AccountUsageRow } from "./AccountUsageRow";
 import { FailoverTaskRow, StackSection, type PanelActions } from "./StackSection";
 import { USAGE_ON_DEMAND_KINDS } from "../../../shared/types.ts";
+import { t } from "@/lib/i18n";
 
 export interface HarnessesPanelBodyProps extends PanelActions {
   model: HarnessBarModel;
@@ -44,9 +45,9 @@ export function HarnessesPanelBody({
     <>
       {empty && (
         <div className="space-y-2 px-3 py-4 text-sm">
-          <p className="text-muted-foreground">No harnesses enabled</p>
+          <p className="text-muted-foreground">{t("No harnesses enabled")}</p>
           <Button type="button" variant="outline" size="sm" onClick={manage}>
-            Open Settings → Harnesses
+            {t("Open Settings → Harnesses")}
           </Button>
         </div>
       )}
@@ -62,8 +63,8 @@ export function HarnessesPanelBody({
         />
       ))}
       {model.otherFailoverTasks.length > 0 && (
-        <section aria-label="Other failover activity" className="border-t border-border/60 px-1 py-2">
-          <h3 className="px-2 pb-1 text-xs font-semibold text-muted-foreground">Other failover activity</h3>
+        <section aria-label={t("Other failover activity")} className="border-t border-border/60 px-1 py-2">
+          <h3 className="px-2 pb-1 text-xs font-semibold text-muted-foreground">{t("Other failover activity")}</h3>
           {model.otherFailoverTasks.map((t) => (
             <FailoverTaskRow key={t.taskId} task={t} onOpen={openTask} />
           ))}
@@ -71,11 +72,11 @@ export function HarnessesPanelBody({
       )}
       {model.accounts.length > 0 && (
         <section
-          aria-label={model.stacks.length > 0 ? "Other accounts" : "Accounts"}
+          aria-label={model.stacks.length > 0 ? t("Other accounts") : t("Accounts")}
           className={model.stacks.length > 0 ? "border-t border-border/60" : undefined}
         >
           {model.stacks.length > 0 && (
-            <h3 className="px-3 pb-0 pt-2 text-xs font-semibold text-muted-foreground">Other accounts</h3>
+            <h3 className="px-3 pb-0 pt-2 text-xs font-semibold text-muted-foreground">{t("Other accounts")}</h3>
           )}
           <div className="divide-y divide-border/60">
             {model.accounts.map((a) => (
@@ -227,7 +228,7 @@ export function HarnessesPanel({ open, anchor, panelId, onClose, ...body }: Harn
       ref={panelRef}
       id={panelId}
       role="dialog"
-      aria-label="Harnesses"
+      aria-label={t("Harnesses")}
       data-testid="harnesses-panel"
       data-popover-open=""
       data-popover-keys="escape-only"

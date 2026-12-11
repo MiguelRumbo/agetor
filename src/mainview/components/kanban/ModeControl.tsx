@@ -5,6 +5,7 @@ import { Picker, type PickerItem } from "@/components/ui/picker";
 import { CODE_MODE_TOOLTIP, planModeTooltip } from "@/lib/launch-copy";
 import { modeForPrimary } from "@/lib/launch-state";
 import type { AgentKind, AgentOption } from "../../../shared/types.ts";
+import { t } from "@/lib/i18n";
 
 /**
  * Code | Plan: the one decision a launch always makes about autonomy, as a
@@ -34,7 +35,7 @@ export function ModeControl({
     <div data-testid="launch-mode" data-value={primary} data-mode={mode} data-kind={kind}>
       <SegmentedControl
         aria-labelledby={labelledBy}
-        aria-label={labelledBy ? undefined : "Mode"}
+        aria-label={labelledBy ? undefined : t("Mode")}
         value={primary}
         disabled={disabled}
         onChange={(v) => {
@@ -42,8 +43,8 @@ export function ModeControl({
           if (next !== null) onModeChange(next);
         }}
         items={[
-          { value: "code", label: "Code", title: CODE_MODE_TOOLTIP, testId: "launch-mode-code", icon: <Code2 className="size-3.5" /> },
-          { value: "plan", label: "Plan", title: planModeTooltip(kind), testId: "launch-mode-plan", icon: <ClipboardList className="size-3.5" /> },
+          { value: "code", label: t("Code"), title: CODE_MODE_TOOLTIP, testId: "launch-mode-code", icon: <Code2 className="size-3.5" /> },
+          { value: "plan", label: t("Plan"), title: planModeTooltip(kind), testId: "launch-mode-plan", icon: <ClipboardList className="size-3.5" /> },
         ]}
       />
     </div>
@@ -78,13 +79,13 @@ export function ModeVariantPicker({
       testId="launch-mode-variant-picker"
       id={id}
       aria-describedby={describedBy}
-      aria-label="Approvals"
+      aria-label={t("Approvals")}
       labelId={labelId}
       value={variants.some((v) => v.id === mode) ? mode : null}
       onChange={onModeChange}
       items={items}
       disabled={disabled}
-      placeholder="Plan"
+      placeholder={t("Plan")}
     />
   );
 }

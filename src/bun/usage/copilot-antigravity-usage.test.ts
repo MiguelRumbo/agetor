@@ -2,16 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import summary from "../fixtures/antigravity-quota/summary.json" with { type: "json" };
 import { harnessQuotaLooksExhausted, harnessQuotaResetAt, HARNESS_QUOTA_STALE_MS } from "../../shared/harness-limits.ts";
-import type { Harness, HarnessQuota } from "../../shared/types.ts";
-import {
-  antigravityTokenPath,
-  fetchAntigravityQuota,
-  parseAntigravityQuotaSummary,
-  readAntigravityToken,
-  resolveAntigravityToken,
-} from "./antigravity-usage.ts";
+import type { Harness, HarnessQuota, QuotaMeter } from "../../shared/types.ts";
 import { fetchCopilotQuota, parseCopilotUsage, readCopilotToken, resolveCopilotToken } from "./copilot-usage.ts";
 import { __setLinuxKeyringReaderForTest } from "./linux-keyring.ts";
 
@@ -128,123 +120,46 @@ describe("readCopilotToken", () => {
 });
 
 describe("Antigravity quota windows", () => {
+  // Meters as `agy usage --json` reports them through `antigravity-usage.ts`
+  // (bucket ids `gemini-*` and `3p-*`); the turn gate matches the pool by id.
   const now = Date.parse("2026-01-01T00:00:00Z");
-  const quota = (gemini: number, thirdParty: number): HarnessQuota => {
-    const body = structuredClone(summary);
-    for (const group of body.groups) {
-      for (const bucket of group.buckets) {
-        bucket.remainingFraction = bucket.bucketId.startsWith("gemini") ? gemini : thirdParty;
-      }
-    }
-    return {
-      harnessId: "agy", kind: "antigravity", status: "ok", source: "api", planType: null,
-      reason: null, fetchedAtMs: now, meters: parseAntigravityQuotaSummary(body),
-    };
-  };
+  const weekly = Date.parse("2026-01-08T00:00:00Z");
+  const fiveHours = Date.parse("2026-01-01T05:00:00Z");
+  const meters = (gemini: number, thirdParty: number): QuotaMeter[] => [
+    { id: "gemini-weekly", label: "Weekly", scope: "Gemini Models", usedPercent: gemini, resetsAtMs: weekly },
+    { id: "gemini-5h", label: "Session (5h)", scope: "Gemini Models", usedPercent: gemini, resetsAtMs: fiveHours },
+    { id: "3p-weekly", label: "Weekly", scope: "Claude and GPT models", usedPercent: thirdParty, resetsAtMs: weekly },
+    { id: "3p-5h", label: "Session (5h)", scope: "Claude and GPT models", usedPercent: thirdParty, resetsAtMs: fiveHours },
+  ];
+  const quota = (gemini: number, thirdParty: number): HarnessQuota => ({
+    harnessId: "agy", kind: "antigravity", status: "ok", source: "api", planType: null,
+    reason: null, fetchedAtMs: now, meters: meters(gemini, thirdParty),
+  });
   const blocked = (snapshot: HarnessQuota, model: string, at = now) =>
     harnessQuotaLooksExhausted(snapshot, at, HARNESS_QUOTA_STALE_MS, model);
 
-  test("equal windows keep four distinct meters and the provider model names", () => {
-    const meters = quota(1, 1).meters;
-    expect(meters.map((meter) => meter.id)).toEqual(["gemini-weekly", "gemini-5h", "3p-weekly", "3p-5h"]);
-    expect(meters[0]).toMatchObject({ scope: "Gemini", scopeModels: "Gemini 3.8 Flash", usedPercent: 0 });
-    expect(meters[2]).toMatchObject({ scope: "Claude / GPT-OSS", scopeModels: "Claude Sonnet 4.6, Claude Opus 4.6, GPT-OSS 120B" });
-  });
-
   test("an exhausted pool blocks only its models and uses its latest exhausted reset", () => {
-    const geminiFull = quota(0, 1);
+    const geminiFull = quota(100, 0);
     expect(blocked(geminiFull, "gemini-3.8-flash-high")).toBe(true);
     expect(blocked(geminiFull, "claude-sonnet-4-6")).toBe(false);
-    expect(blocked(quota(1, 0), "gemini-3.8-flash-high")).toBe(false);
-    expect(blocked(quota(1, 0), "claude-opus-4-6")).toBe(true);
-    expect(blocked(quota(1, 0), "gpt-oss-120b-medium")).toBe(true);
+    expect(blocked(quota(0, 100), "gemini-3.8-flash-high")).toBe(false);
+    expect(blocked(quota(0, 100), "claude-opus-4-6")).toBe(true);
+    expect(blocked(quota(0, 100), "gpt-oss-120b-medium")).toBe(true);
     expect(blocked(geminiFull, "unknown-model")).toBe(false);
-    expect(harnessQuotaResetAt(geminiFull, now, HARNESS_QUOTA_STALE_MS, "gemini-3.8-flash-high"))
-      .toBe(Date.parse("2026-01-08T00:00:00Z"));
+    expect(harnessQuotaResetAt(geminiFull, now, HARNESS_QUOTA_STALE_MS, "gemini-3.8-flash-high")).toBe(weekly);
   });
 
   test("a full window without a reset does not promise availability at another window's reset", () => {
-    const snapshot = quota(0, 1);
+    const snapshot = quota(100, 0);
     snapshot.meters[1]!.resetsAtMs = null;
     expect(blocked(snapshot, "gemini-3.8-flash-high")).toBe(true);
     expect(harnessQuotaResetAt(snapshot, now, HARNESS_QUOTA_STALE_MS, "gemini-3.8-flash-high")).toBeNull();
   });
 
   test("headroom, stale snapshots and unreported windows stay out of the block decision", () => {
-    expect(blocked(quota(0.001, 1), "gemini-3.8-flash-high")).toBe(false);
-    expect(blocked(quota(0, 1), "gemini-3.8-flash-high", now + HARNESS_QUOTA_STALE_MS + 1)).toBe(false);
-    const partial = { ...quota(0, 1), meters: quota(0, 1).meters.filter((meter) => meter.scope !== "Gemini") };
+    expect(blocked(quota(99, 0), "gemini-3.8-flash-high")).toBe(false);
+    expect(blocked(quota(100, 0), "gemini-3.8-flash-high", now + HARNESS_QUOTA_STALE_MS + 1)).toBe(false);
+    const partial = { ...quota(100, 0), meters: quota(100, 0).meters.filter((meter) => !meter.id.startsWith("gemini")) };
     expect(blocked(partial, "gemini-3.8-flash-high")).toBe(false);
-    expect(parseAntigravityQuotaSummary(null)).toEqual([]);
-    expect(parseAntigravityQuotaSummary({ groups: [{ buckets: [
-      { bucketId: "gemini-5h", remainingFraction: -1 },
-      { bucketId: "other-weekly", remainingFraction: 0 },
-    ] }] })).toEqual([]);
-  });
-});
-
-describe("antigravity token", () => {
-  function plant(home: string, token: object) {
-    const p = antigravityTokenPath(harness("antigravity", home));
-    mkdirSync(path.dirname(p), { recursive: true });
-    writeFileSync(p, JSON.stringify(token));
-  }
-
-  test("HOME resolution: env HOME, then harness.home", () => {
-    expect(antigravityTokenPath(harness("antigravity", "/h"))).toBe("/h/.gemini/antigravity-cli/antigravity-oauth-token");
-    expect(antigravityTokenPath(harness("antigravity", "/h", { HOME: "/e" }))).toBe(
-      "/e/.gemini/antigravity-cli/antigravity-oauth-token",
-    );
-  });
-
-  test("reads the Go nanosecond expiry", () => {
-    const home = mkdtempSync(path.join(tmpdir(), "agetor-agy-"));
-    plant(home, { token: { access_token: "x", expiry: "2026-11-15T14:26:45.19185088-06:00" } });
-    expect(readAntigravityToken(harness("antigravity", home))).toEqual({
-      accessToken: "x",
-      expiresAtMs: Date.parse("2026-11-15T20:26:45.191Z"),
-    });
-  });
-
-  test("an expired token is unavailable without touching the network", async () => {
-    const home = mkdtempSync(path.join(tmpdir(), "agetor-agy-"));
-    plant(home, { token: { access_token: "x", expiry: "2020-01-01T00:00:00Z" } });
-    const q = await fetchAntigravityQuota(harness("antigravity", home));
-    expect(q.status).toBe("unavailable");
-    expect(q.reason).toContain("run agy");
-  });
-
-  test("no token file → unavailable", async () => {
-    const home = mkdtempSync(path.join(tmpdir(), "agetor-agy-"));
-    expect(readAntigravityToken(harness("antigravity", home))).toBeNull();
-    expect((await fetchAntigravityQuota(harness("antigravity", home))).status).toBe("unavailable");
-  });
-
-  test("falls back to Linux keyring (gemini/antigravity) including go-keyring-base64 for the main account only", async () => {
-    const emptyDefaultHome = mkdtempSync(path.join(tmpdir(), "agetor-agy-main-"));
-    const payload = JSON.stringify({
-      token: { access_token: "ya29.keyring", expiry: "2099-01-01T00:00:00.123456789Z" },
-    });
-    const seen: Array<[string, string]> = [];
-    __setLinuxKeyringReaderForTest(async (service, username) => {
-      seen.push([service, username]);
-      if (service === "gemini" && username === "antigravity") {
-        return `go-keyring-base64:${Buffer.from(payload, "utf8").toString("base64")}`;
-      }
-      return null;
-    });
-
-    expect(await resolveAntigravityToken(harness("antigravity", null), emptyDefaultHome)).toEqual({
-      accessToken: "ya29.keyring",
-      expiresAtMs: Date.parse("2099-01-01T00:00:00.123Z"),
-    });
-    expect(seen).toEqual([["gemini", "antigravity"]]);
-
-    // REGRESSION (cross-account leak): an alias with a pinned HOME must NEVER fall back to the shared keyring.
-    seen.length = 0;
-    const aliasHome = mkdtempSync(path.join(tmpdir(), "agetor-agy-alias-"));
-    expect(await resolveAntigravityToken(harness("antigravity", aliasHome), emptyDefaultHome)).toBeNull();
-    expect(await resolveAntigravityToken(harness("antigravity", null, { HOME: aliasHome }), emptyDefaultHome)).toBeNull();
-    expect(seen).toEqual([]);
   });
 });

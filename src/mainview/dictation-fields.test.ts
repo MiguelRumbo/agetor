@@ -896,7 +896,7 @@ describe("dictation field guard: it fails on a broken tree", () => {
   });
 
   test("a mic inside a picker or filter file", () => {
-    const vs = analyze(mutate("ui/picker.tsx", (s) => addAttr(s, "input", 'placeholder="Search…"', 'dictate="search"')));
+    const vs = analyze(mutate("ui/picker.tsx", (s) => addAttr(s, "input", 'placeholder={t("Search…")}', 'dictate="search"')));
     expect(vs.some((v) => v.rule === "forbidden-file" && v.where === "ui/picker.tsx")).toBe(true);
     expect(vs.some((v) => v.rule === "inventory" && v.where === "ui/picker.tsx")).toBe(true);
   });

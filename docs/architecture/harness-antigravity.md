@@ -118,20 +118,19 @@ Proven live (agy 1.5.22 on a signed-in Google AI Pro account, 2026-12-02; shapes
 
 `AGETOR_ANTIGRAVITY_BIN` and `AGETOR_ANTIGRAVITY_DRIVER=fake` (with `FAKE_ANTIGRAVITY_PERMISSION_PROMPT_MARKER`, which raises one permission card through the same registration path as the real driver and blocks until the card is answered). An additional-account harness isolates via a full `HOME` override (cursor/fx-style). Install is `brew install --cask antigravity-cli`; upgrade is `agy update`; the version probe is `agy --version`. Antigravity is not a harness-stack kind and has no attach affordance (no tmux session). Migrations 064/065/066/094/098 are all kind-joined on `harnesses.kind`, because ids like `gemini-4-argon-*` are shared with Cursor.
 
-## Usage in this fork (pending decision)
+## Fork notes (MiguelRumbo)
 
-> **Fork (MiguelRumbo).** Upstream reads Antigravity usage only through `agy usage --json`, on demand, and never calls a Google endpoint (see above). This fork still keeps its own provider active, which calls the Cloud Code quota endpoint directly. Upstream's `agy` reader is kept unwired as `src/bun/usage/antigravity-usage-cli.ts`, and `USAGE_ON_DEMAND_KINDS` is empty. Which one to keep is listed in [docs/sync-upstream-pendientes.md](../sync-upstream-pendientes.md). The fork's description, as it stood before the sync:
+> Since the 2026-12 upstream sync the fork uses upstream's `agy usage --json` reader as its only usage source: the fork's own provider (Cloud Code endpoint, OAuth token file, Linux keyring fallback) is gone. Three fork additions sit on top of it.
 
-
-The topbar tracker (`src/bun/usage/antigravity-usage.ts`) reads the quota summary used by `agy /usage` from the daily Cloud Code host (`POST v1internal:retrieveUserQuotaSummary`, body `{}`, user-agent `antigravity/cli` with the cached CLI version when available). The response was verified with agy 1.5.12. Stable bucket IDs identify a pool and a window.
+**Quota gate by pool.** The bucket ids `agy` reports are stable and name a pool and a window (`src/shared/antigravity-quota.ts`):
 
 | Pool | Weekly | Five hours |
 | --- | --- | --- |
 | Gemini | `gemini-weekly` | `gemini-5h` |
 | Claude / GPT-OSS | `3p-weekly` | `3p-5h` |
 
-The popover shows each window's remaining quota and reset. It displays model names when the provider returns them and marks omitted windows as unavailable. Equal values and reset times leave the windows separate.
+Start, idle follow-ups and queued resumes check the last snapshot for the selected account and the model's pool (`antigravityQuotaPool`, matched by meter id in `harness-limits.ts`). A window at 100 % used blocks the turn for that pool; with both windows full, the refusal names the later reset only when both resets are known. Missing, stale (older than `HARNESS_QUOTA_STALE_MS`) or unrecognized data lets the turn run. A queued message the gate refuses goes back to the backlog. Because the reader runs on demand, the gate sees what the last Refresh, panel open or turn settle read.
 
-Start, idle follow-ups and queued resumes consider the fresh quota snapshot for the selected account and model family. A reported empty window blocks the turn for its pool. When both windows are exhausted, the refusal reports the latest known reset only if both reset times are known. Missing, stale or unrecognized data allows the turn. Queued messages refused by the quota check return to the backlog. Antigravity runs use the selected account; harness stacks currently support Claude Code and Codex.
+**Pool view.** In the Harnesses panel, `AccountUsageRow` groups an antigravity account's meters by pool and shows what is left of each window. A bucket id that fits no pool still shows in the generic form.
 
-The provider reads agy's login from `<HOME>/.gemini/antigravity-cli/antigravity-oauth-token` through `readAccountFileText`, and — for the unpinned main account on Linux when that file is absent — falls back to the unlocked D-Bus Secret Service keyring entry (`service="gemini"`, `username="antigravity"`, `src/bun/usage/linux-keyring.ts`, including `zalando/go-keyring`'s `go-keyring-base64:` encoding) that `agy`'s `ChainedAuth` uses as its primary store. HOME follows the harness environment override, configured home, then the process default; a harness with a pinned `HOME` never falls back to the shared keyring. An expired token or a 401 gives a hint to run agy to refresh the login.
+**Token telemetry from ACP.** Each `session/prompt` reply carries `usage` (input, cached read and write, output, thought, total). `antigravity-acp.ts` hands it to `antigravity-turn-usage.ts`, an in-memory sum per run, and `usage-telemetry.ts` turns it into the run's samples when the run settles ([run-usage.md](run-usage.md)).

@@ -40,6 +40,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { getDictationFieldOptions } from "./DictationMic.tsx";
 import { DictationSetup } from "./DictationSetup.tsx";
+import { t } from "@/lib/i18n";
 
 /** `getTarget` for the shortcut: the focused field's options, or null when the field never registered (no chord then). */
 export function dictationTargetFor(
@@ -84,8 +85,8 @@ function NoticeCard({ notice }: { notice: DictationNotice }): React.ReactElement
       ) : null}
       <button
         type="button"
-        aria-label="Dismiss"
-        title="Dismiss"
+        aria-label={t("Dismiss")}
+        title={t("Dismiss")}
         data-testid="dictation-notice-dismiss"
         onClick={() => dismissNotice(notice.id)}
         className="-mr-1 flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"

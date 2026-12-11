@@ -2813,20 +2813,15 @@ export const USAGE_CRIT_PERCENT = 90;
  *  this list, so the two can't drift). The webview uses it to decide whether
  *  a chip without a snapshot should say "enable the harness / refresh" vs
   *  "usage tracking isn't supported for this kind yet" (gemini/grok).
- *  Fork (MiguelRumbo): copilot and antigravity are read with the fork's own
- *  providers (`copilot-usage.ts`, and `antigravity-usage.ts`, which reads the
- *  token from the Linux keyring). Upstream reads antigravity only through
- *  `agy usage --json`; that reader is kept in `antigravity-usage-cli.ts` and
- *  the choice is pending (`docs/sync-upstream-pendientes.md`). */
+ *  Fork (MiguelRumbo): copilot is read with the fork's own provider
+ *  (`copilot-usage.ts`); antigravity with upstream's `agy usage --json` reader. */
 export const USAGE_SUPPORTED_KINDS = ["claude-code", "codex", "cursor", "copilot", "antigravity"] as const satisfies readonly AgentKind[];
 
 /** Usage-supported kinds the background sweep (`pollAllUsage`) skips: their
  *  usage is read only on demand (a Refresh, the Harnesses panel opening, a
  *  turn settling), because each read spawns the harness's own CLI.
- *  Fork: empty while the fork's antigravity provider (an HTTP read, not a CLI
- *  spawn) stays active; upstream puts "antigravity" here. Pending in
- *  `docs/sync-upstream-pendientes.md`. */
-export const USAGE_ON_DEMAND_KINDS: ReadonlySet<AgentKind> = new Set<AgentKind>([]);
+ */
+export const USAGE_ON_DEMAND_KINDS: ReadonlySet<AgentKind> = new Set<AgentKind>(["antigravity"]);
 
 /**
  * A git worktree materialized on disk under `dataDir/worktrees/`, as surfaced

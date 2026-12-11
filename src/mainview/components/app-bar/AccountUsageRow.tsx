@@ -4,7 +4,9 @@ import { AgentIcon } from "@/components/kanban/AgentIcon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { clampPercent, formatResetsIn, formatUpdatedAgo, tierColorVar, warnTier } from "@/lib/usage";
-import type { AgentKind, HarnessQuota } from "../../../shared/types.ts";
+import type { AgentKind, HarnessQuota, QuotaMeter } from "../../../shared/types.ts";
+import { ANTIGRAVITY_QUOTA_POOLS } from "../../../shared/antigravity-quota.ts";
+import { t } from "@/lib/i18n";
 import type { CooldownChip } from "@/lib/stack-editor";
 import { StatusDot } from "./StatusDot";
 
@@ -84,7 +86,7 @@ export function AccountUsageRow(p: AccountUsageRowProps) {
       </div>
       {p.runningTasks > 0 && (
         <div className="mt-1 text-muted-foreground">
-          {p.runningTasks} running task{p.runningTasks === 1 ? "" : "s"}
+          {p.runningTasks === 1 ? t("1 running task") : t("{count} running tasks", { count: p.runningTasks })}
         </div>
       )}
       {p.detail && <div className="mt-1 break-words text-muted-foreground">{p.detail}</div>}
@@ -108,42 +110,25 @@ export function AccountUsageRow(p: AccountUsageRowProps) {
       {q === null ? (
         <div className="mt-2 text-muted-foreground">
           {p.usageSupported
-            ? "No usage data yet — the first poll runs shortly, or refresh now."
-            : "Usage tracking isn't supported for this harness yet."}
+            ? t("No usage data yet — the first poll runs shortly, or refresh now.")
+            : t("Usage tracking isn't supported for this harness yet.")}
         </div>
       ) : q.meters.length === 0 ? (
         <div className="mt-2 break-words text-muted-foreground">{q.reason ?? "No usage data"}</div>
       ) : (
         <div className="mt-2 space-y-2">
-          {q.meters.map((m) => {
-            const fill = FILL_CLASS[tierColorVar(warnTier(m.usedPercent))];
-            const resets = formatResetsIn(m.resetsAtMs, p.now);
-            return (
-              <div key={m.id}>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="min-w-0 truncate">
-                    {m.label}
-                    {m.scope && <span className="text-muted-foreground"> · {m.scope}</span>}
-                  </span>
-                  <span className="shrink-0 tabular-nums text-muted-foreground">{Math.round(m.usedPercent)}%</span>
-                </div>
-                <div
-                  className={cn("mt-1 h-1.5 w-full overflow-hidden rounded-full bg-muted", p.stale && "opacity-60")}
-                  aria-hidden="true"
-                >
-                  <div className={cn("h-full rounded-full", fill)} style={{ width: `${clampPercent(m.usedPercent)}%` }} />
-                </div>
-                {resets && <div className="mt-0.5 text-muted-foreground">{resets}</div>}
-              </div>
-            );
-          })}
+          {p.kind === "antigravity" ? (
+            <AntigravityPools meters={q.meters} stale={p.stale} now={p.now} />
+          ) : (
+            q.meters.map((m) => <MeterBar key={m.id} meter={m} stale={p.stale} now={p.now} />)
+          )}
         </div>
       )}
 
       {(q !== null || canRefresh) && (
         <div className="mt-2 flex items-center justify-between gap-2">
           <span className={cn("text-muted-foreground", p.stale && "opacity-70")}>
-            {q !== null ? `${p.stale ? "stale · " : ""}${formatUpdatedAgo(q.fetchedAtMs, p.now)}` : ""}
+            {q !== null ? `${p.stale ? `${t("stale")} · ` : ""}${formatUpdatedAgo(q.fetchedAtMs, p.now)}` : ""}
           </span>
           {canRefresh && (
             <Button
@@ -152,7 +137,7 @@ export function AccountUsageRow(p: AccountUsageRowProps) {
               size="icon"
               className="size-6"
               disabled={refreshing}
-              aria-label="Refresh usage"
+              aria-label={t("Refresh usage")}
               onClick={() => void refresh()}
             >
               <RefreshCw className={cn("size-3", refreshing && "animate-spin")} />
@@ -161,5 +146,69 @@ export function AccountUsageRow(p: AccountUsageRowProps) {
         </div>
       )}
     </div>
+  );
+}
+
+/** One meter: its label, a bar and the reset line. `remaining` shows what is
+ *  left instead of what is used (the Antigravity pools read that way). */
+function MeterBar({ meter: m, label, remaining = false, stale, now }: {
+  meter: QuotaMeter;
+  label?: string;
+  remaining?: boolean;
+  stale: boolean;
+  now: number;
+}) {
+  const fill = FILL_CLASS[tierColorVar(warnTier(m.usedPercent))];
+  const used = clampPercent(m.usedPercent);
+  const resets = formatResetsIn(m.resetsAtMs, now);
+  return (
+    <div>
+      <div className="flex items-center justify-between gap-2">
+        <span className="min-w-0 truncate">
+          {label ?? m.label}
+          {label === undefined && m.scope && <span className="text-muted-foreground"> · {m.scope}</span>}
+        </span>
+        <span className="shrink-0 tabular-nums text-muted-foreground">
+          {remaining ? t("{percent}% remaining", { percent: Math.round(100 - used) }) : `${Math.round(m.usedPercent)}%`}
+        </span>
+      </div>
+      <div className={cn("mt-1 h-1.5 w-full overflow-hidden rounded-full bg-muted", stale && "opacity-60")} aria-hidden="true">
+        <div className={cn("h-full rounded-full", fill)} style={{ width: `${remaining ? 100 - used : used}%` }} />
+      </div>
+      {resets && <div className="mt-0.5 text-muted-foreground">{resets}</div>}
+    </div>
+  );
+}
+
+/**
+ * Fork (MiguelRumbo): Antigravity's meters grouped by quota pool
+ * (`ANTIGRAVITY_QUOTA_POOLS`, matched by meter id), each window showing what
+ * is left, as the turn gate reads them. A meter that fits no pool (a bucket id
+ * `agy` adds later) still shows, in the generic form, after the pools.
+ */
+function AntigravityPools({ meters, stale, now }: { meters: QuotaMeter[]; stale: boolean; now: number }) {
+  const byId = new Map(meters.map((m) => [m.id, m]));
+  const pooled = new Set<string>(ANTIGRAVITY_QUOTA_POOLS.flatMap((pool) => pool.windows.map((w) => w.id)));
+  return (
+    <>
+      {ANTIGRAVITY_QUOTA_POOLS.map((pool) => {
+        const windows = pool.windows.flatMap((w) => {
+          const m = byId.get(w.id);
+          return m ? [{ w, m }] : [];
+        });
+        if (windows.length === 0) return null;
+        return (
+          <section key={pool.id} data-testid={`antigravity-pool-${pool.id}`} className="space-y-1.5">
+            <div className="font-medium">{pool.label}</div>
+            {windows.map(({ w, m }) => (
+              <MeterBar key={m.id} meter={m} label={t(w.label)} remaining stale={stale} now={now} />
+            ))}
+          </section>
+        );
+      })}
+      {meters.filter((m) => !pooled.has(m.id)).map((m) => (
+        <MeterBar key={m.id} meter={m} stale={stale} now={now} />
+      ))}
+    </>
   );
 }

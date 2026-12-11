@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { usePhoneTerminal } from "@/lib/phone-terminal";
 import { Button } from "@/components/ui/button";
+import { t } from "@/lib/i18n";
 
 export interface PhoneAttachedBannerViewProps {
   taskTitle: string;
@@ -27,11 +28,11 @@ export function PhoneAttachedBannerView({ taskTitle, deviceName, busy, onDetach 
       <span className="flex min-w-0 items-center gap-1.5">
         <Smartphone className="size-3 shrink-0" aria-hidden />
         <span className="truncate">
-          Phone attached to <span className="font-medium">{taskTitle}</span> · <span data-testid="phone-attached-device">{deviceName}</span>
+          {t("Phone attached to")} <span className="font-medium">{taskTitle}</span> · <span data-testid="phone-attached-device">{deviceName}</span>
         </span>
       </span>
       <Button size="sm" variant="outline" className="h-6 shrink-0 px-2 text-xs" data-testid="phone-attached-detach" disabled={busy} onClick={onDetach}>
-        Detach
+        {t("Detach")}
       </Button>
     </div>
   );

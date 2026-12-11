@@ -317,7 +317,7 @@ export function ResolveConflictsDialog({ open, onClose, context, onCreated, onMa
             reason={footerReason}
             error={submitError}
             cancel={{ label: t("Cancel"), onClick: onClose, disabled: submitting, testId: "launch-cancel" }}
-            primary={{ label: "Run task", onClick: () => void submit(), disabled: !canSubmit, testId: "resolve-conflicts-submit", busy: submitting }}
+            primary={{ label: t("Run task"), onClick: () => void submit(), disabled: !canSubmit, testId: "resolve-conflicts-submit", busy: submitting }}
           />
         </DialogFooter>
       </div>

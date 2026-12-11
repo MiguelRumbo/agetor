@@ -1,6 +1,7 @@
 import { createReadStream } from "node:fs";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
+import { antigravityTurnUsage } from "./antigravity-turn-usage.ts";
 import { agentProfiles, harnesses, runUsage, runs, subagents } from "./db-async.ts";
 import { claudeConfigDirFor, codexHomeFor } from "./harness-config-root.ts";
 import { isPlainDirBelow, openReadNoFollow, readTextNoFollow } from "./no-follow.ts";
@@ -256,11 +257,17 @@ export async function collectRunUsage(runId: string): Promise<RunUsage[]> {
     case "codex":
       samples = await codexUsage(run, codexHomeFor(harness), end);
       break;
-    // Fork (MiguelRumbo): the fork read Antigravity token counts from the
-    // `agy -p` log. Upstream now drives Antigravity over ACP and writes no such
-    // log, so an Antigravity run records a row with null counters until the
-    // collector reads the ACP turn's `usage` instead
-    // (docs/sync-upstream-pendientes.md).
+    case "antigravity": {
+      // Fork (MiguelRumbo): counts from each turn's `session/prompt` reply,
+      // noted by the ACP driver (antigravity-turn-usage.ts).
+      const u = antigravityTurnUsage(run.id);
+      if (u) {
+        const { total, ...counts } = u;
+        const providerTotal = total ?? counters.reduce((sum, key) => sum + (counts[key] ?? 0), 0);
+        samples = [{ ...counts, providerTotal, model: null, subagentPersona: null }];
+      }
+      break;
+    }
   }
   if (!samples.length) samples.push({ ...empty, model: null, subagentPersona: null });
   // A terminal collection scheduled while a pause scan was reading will run next.

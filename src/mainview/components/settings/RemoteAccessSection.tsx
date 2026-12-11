@@ -17,6 +17,7 @@ import {
   subscribeRemoteSwitch,
 } from "@/lib/remote-access-store";
 import { subscribeBackgroundStatus } from "@/lib/background";
+import { t } from "@/lib/i18n";
 
 const POLL_MS = 10_000;
 const LOG_PAGE = 20;
@@ -48,16 +49,16 @@ export function RemoteAccessView(p: RemoteAccessViewProps) {
   return (
     <section className="space-y-3" data-testid="remote-access-section">
       <div className="space-y-0.5">
-        <div className="text-xs text-muted-foreground">Remote access</div>
+        <div className="text-xs text-muted-foreground">{t("Remote access")}</div>
         <div
           data-testid="remote-access-switch-state"
           data-enabled={p.status.enabled ? "true" : "false"}
           className="text-2xs text-muted-foreground"
         >
-          {p.status.enabled ? "On. Phones you paired can reach this Mac." : "Off. Turn it on from Agetor › Remote Access…"}
+          {p.status.enabled ? t("On. Phones you paired can reach this Mac.") : t("Off. Turn it on from Agetor › Remote Access…")}
         </div>
         <div data-testid="remote-access-relay" className="text-2xs text-muted-foreground">
-          {p.status.relay.url ? `Relay: ${p.status.relay.url} (${p.status.relay.state})` : "No relay configured"}
+          {p.status.relay.url ? t("Relay: {url} ({state})", { url: p.status.relay.url, state: p.status.relay.state }) : t("No relay configured")}
         </div>
         {p.status.bindWarning && (
           <p data-testid="remote-access-bind-warning" className="text-2xs text-warning" role="alert">
@@ -67,7 +68,7 @@ export function RemoteAccessView(p: RemoteAccessViewProps) {
       </div>
 
       <Field controlId="remote-mac-name">
-        <FieldLabel>This Mac's name</FieldLabel>
+        <FieldLabel>{t("This Mac's name")}</FieldLabel>
         <div className="flex items-center gap-2">
           <Input
             id="remote-mac-name"
@@ -78,17 +79,17 @@ export function RemoteAccessView(p: RemoteAccessViewProps) {
             onChange={(e) => p.onNameChange(e.target.value)}
           />
           <Button size="sm" variant="outline" data-testid="remote-mac-name-save" disabled={p.busy || nameProblem !== null || !nameDirty} onClick={p.onNameSave}>
-            Save
+            {t("Save")}
           </Button>
         </div>
         <FieldDescription>{nameProblem ?? "Phones show this name for your Mac."}</FieldDescription>
       </Field>
 
       <div className="space-y-1">
-        <div className="text-xs text-muted-foreground">Paired phones</div>
+        <div className="text-xs text-muted-foreground">{t("Paired phones")}</div>
         {rows.length === 0 ? (
           <p data-testid="remote-devices-empty" className="text-2xs text-muted-foreground">
-            No phones are paired. Pair a phone from the menu bar: Agetor › Pair a Phone…
+            {t("No phones are paired. Pair a phone from the menu bar: Agetor › Pair a Phone…")}
           </p>
         ) : (
           <ul className="space-y-1" data-testid="remote-devices">
@@ -99,7 +100,7 @@ export function RemoteAccessView(p: RemoteAccessViewProps) {
                   <div className="truncate text-xs text-foreground" data-testid="remote-device-name">{r.name}</div>
                   <div className="text-2xs text-muted-foreground">
                     {r.platform} · {r.level} · {r.lastSeen}
-                    {r.online ? " · connected now" : ""}
+                    {r.online ? ` · ${t("connected now")}` : ""}
                   </div>
                   {r.notTrusted && (
                     <div className="text-2xs text-danger" data-testid="remote-device-not-trusted">{r.notTrusted}</div>
@@ -107,7 +108,7 @@ export function RemoteAccessView(p: RemoteAccessViewProps) {
                 </div>
                 {r.canRevoke && (
                   <Button size="sm" variant="outline" data-testid={`remote-device-revoke-${r.id}`} disabled={p.busy} onClick={() => p.onRevoke(r.id, r.name)}>
-                    Revoke
+                    {t("Revoke")}
                   </Button>
                 )}
               </li>
@@ -116,15 +117,15 @@ export function RemoteAccessView(p: RemoteAccessViewProps) {
         )}
         {rows.some((r) => r.canRevoke) && (
           <Button size="sm" variant="outline" data-testid="remote-revoke-all" disabled={p.busy} onClick={p.onRevokeAll}>
-            Revoke all
+            {t("Revoke all")}
           </Button>
         )}
       </div>
 
       <div className="space-y-1">
-        <div className="text-xs text-muted-foreground">Activity</div>
+        <div className="text-xs text-muted-foreground">{t("Activity")}</div>
         {p.log === null ? (
-          <p className="text-2xs text-muted-foreground">Loading…</p>
+          <p className="text-2xs text-muted-foreground">{t("Loading…")}</p>
         ) : (
           <>
             <p
@@ -133,7 +134,7 @@ export function RemoteAccessView(p: RemoteAccessViewProps) {
               className={p.log.chain.ok ? "text-2xs text-muted-foreground" : "text-2xs text-danger"}
               role="status"
             >
-              {p.log.chain.ok ? "The log is intact." : `The log was altered at entry ${p.log.chain.firstBadSeq}.`}
+              {p.log.chain.ok ? t("The log is intact.") : t("The log was altered at entry {seq}.", { seq: String(p.log.chain.firstBadSeq) })}
             </p>
             <ul className="space-y-0.5" data-testid="remote-log">
               {p.log.rows.map((r) => {
@@ -141,14 +142,14 @@ export function RemoteAccessView(p: RemoteAccessViewProps) {
                 return (
                   <li key={r.seq} data-testid={`remote-log-row-${r.seq}`} className="text-2xs text-muted-foreground">
                     <span className="text-foreground">{v.text}</span> · {v.when}
-                    {v.outcomeUnknown && <span className="text-warning" data-testid="remote-log-unknown"> · outcome unknown (the Mac stopped before it finished)</span>}
+                    {v.outcomeUnknown && <span className="text-warning" data-testid="remote-log-unknown"> {t("· outcome unknown (the Mac stopped before it finished)")}</span>}
                   </li>
                 );
               })}
             </ul>
             {p.log.nextBeforeSeq !== null && (
               <Button size="sm" variant="outline" data-testid="remote-log-more" disabled={p.busy} onClick={p.onMoreLog}>
-                Show older
+                {t("Show older")}
               </Button>
             )}
           </>
@@ -156,7 +157,7 @@ export function RemoteAccessView(p: RemoteAccessViewProps) {
       </div>
 
       <p data-testid="remote-pair-hint" className="text-2xs text-muted-foreground">
-        Pair a phone from the menu bar: Agetor › Pair a Phone…. Pairing happens in a native window, never from here.
+        {t("Pair a phone from the menu bar: Agetor › Pair a Phone…. Pairing happens in a native window, never from here.")}
       </p>
       {p.error && (
         <p data-testid="remote-access-error" className="text-2xs text-danger" role="alert">

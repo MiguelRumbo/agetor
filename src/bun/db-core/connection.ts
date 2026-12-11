@@ -12,12 +12,7 @@ export const DB_MMAP_SIZE_BYTES = 256 * 1024 * 1024;
  *  until clean shutdown or manual Compact. */
 export const DB_JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024;
 
-/** How long a statement waits for another connection's lock before failing
- *  with SQLITE_BUSY ("database is locked"). Fork (MiguelRumbo): named so that
- *  `db-busy-timeout.test.ts` can check it; db.ts and db-async.ts re-export it. */
-export const SQLITE_BUSY_TIMEOUT_MS = 5_000;
-
-export function applyConnectionPragmas(conn: Database, busyTimeoutMs = SQLITE_BUSY_TIMEOUT_MS): void {
+export function applyConnectionPragmas(conn: Database, busyTimeoutMs = 5000): void {
   conn.exec("PRAGMA journal_mode = WAL;");
   // WAL + NORMAL is SQLite's documented sweet spot for a local single-writer
   // app. WAL already makes every transaction atomic and the database consistent

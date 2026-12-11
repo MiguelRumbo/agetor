@@ -37,6 +37,7 @@
  * `invoke_subagent`, the tier) is recorded in
  * docs/plans/antigravity-acp-compliance-spike/results/VERDICTS.md.
  */
+import { noteAntigravityTurnUsage } from "./antigravity-turn-usage.ts";
 import { lstatSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import path from "node:path";
@@ -1341,6 +1342,8 @@ export function spawnAntigravityViaAcp(opts: AntigravityAcpLaunch): AntigravityS
   function onPromptReply(entry: PromptEntry, result: unknown): void {
     if (settled) return;
     entry.state = "answered";
+    // Fork (MiguelRumbo): the reply's token counts feed run usage telemetry.
+    if (isRecord(result)) noteAntigravityTurnUsage(opts.runId, result.usage);
     const stop = isRecord(result) ? asString(result.stopReason) : undefined;
     const stopped = killed || userCancelled;
     const superseded = stop === "end_turn" && !(isRecord(result) && result.usage !== undefined);

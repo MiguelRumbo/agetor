@@ -9,7 +9,7 @@ import { rmTestDataDir } from "./test-data-dir.ts";
 const dataDir = mkdtempSync(path.join(tmpdir(), "agetor-chunk-db-error-"));
 process.env.AGETOR_DATA_DIR = dataDir;
 
-const { db, dataDir: dbDir, tasks, runs, SQLITE_BUSY_TIMEOUT_MS } = await import("./db.ts");
+const { db, dataDir: dbDir, tasks, runs } = await import("./db.ts");
 const orch = await import("./orchestrator.ts");
 
 afterAll(() => rmTestDataDir(dataDir));
@@ -72,7 +72,7 @@ test("a database error while saving a chunk is logged, not thrown", async () => 
     expect(logged()).toBe(true);
   } finally {
     warnSpy.mockRestore();
-    db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
+    db.exec("PRAGMA busy_timeout = 5000"); // applyConnectionPragmas' default
   }
   expect(await holder.exited).toBe(0);
 

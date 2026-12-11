@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { awaitingLabel } from "@/lib/awaiting";
 import { cardActions, taskActionFlags, type CardAction } from "@/lib/task-card-actions";
 import type { Task } from "../../../shared/types.ts";
+import { t } from "@/lib/i18n";
 
 interface Props {
   task: Task;
@@ -44,14 +45,14 @@ export function TaskCardActions({ task, menuOpen, onStart, onCancel, onOpen, onO
       case "review-gate":
         // A pending human gate is a decision, not a failure: Review is primary.
         return (
-          <Button key={action} size="sm" className={BTN} data-testid="task-card-pipeline-review" onClick={() => onReviewPipeline(task)} title="Open the human review gate">
-            <UserCheck className="size-3.5" /> Review
+          <Button key={action} size="sm" className={BTN} data-testid="task-card-pipeline-review" onClick={() => onReviewPipeline(task)} title={t("Open the human review gate")}>
+            <UserCheck className="size-3.5" /> {t("Review")}
           </Button>
         );
       case "open":
         return (
-          <Button key={action} size="sm" variant="secondary" className={BTN} onClick={() => onOpen(task)} title={task.pipelineId ? "Open the pipeline run" : undefined}>
-            <FolderOpen className="size-3.5" /> Open
+          <Button key={action} size="sm" variant="secondary" className={BTN} onClick={() => onOpen(task)} title={task.pipelineId ? t("Open the pipeline run") : undefined}>
+            <FolderOpen className="size-3.5" /> {t("Open")}
           </Button>
         );
       case "answer":
@@ -61,29 +62,29 @@ export function TaskCardActions({ task, menuOpen, onStart, onCancel, onOpen, onO
             size="sm"
             className={`${BTN} bg-warning-solid text-warning-solid-foreground hover:bg-warning-solid/90`}
             onClick={() => onOpenAttention(task)}
-            title={pendingCount > 0 ? "Open run panel to answer" : "Agent is waiting on you — open the run panel"}
+            title={pendingCount > 0 ? t("Open run panel to answer") : t("Agent is waiting on you — open the run panel")}
           >
             <MessageCircleQuestion className="size-3.5" />
-            {awaitingLabel(pendingCount)}
+            {pendingCount > 1 ? t("Answer ({count})", { count: pendingCount }) : t(awaitingLabel(pendingCount))}
             {!shareRow && <ArrowRight className="size-3.5" />}
           </Button>
         );
       case "stop":
         return (
           <Button key={action} size="sm" className={`${BTN} bg-danger text-danger-foreground hover:bg-danger/90`} onClick={() => onCancel(task)}>
-            <Square className="size-3.5" /> Stop
+            <Square className="size-3.5" /> {t("Stop")}
           </Button>
         );
       case "run":
         return (
           <Button key={action} size="sm" className={BTN} onClick={() => onStart(task)}>
-            <Play className="size-3.5" /> Run
+            <Play className="size-3.5" /> {t("Run")}
           </Button>
         );
       case "mark-done":
         return (
-          <Button key={action} size="sm" variant="outline" className={`${BTN} bg-transparent`} onClick={() => onMarkDone(task)} title="Mark this task as done">
-            <CheckCircle2 className="size-3.5" /> Done
+          <Button key={action} size="sm" variant="outline" className={`${BTN} bg-transparent`} onClick={() => onMarkDone(task)} title={t("Mark this task as done")}>
+            <CheckCircle2 className="size-3.5" /> {t("Done")}
           </Button>
         );
     }
@@ -98,10 +99,10 @@ export function TaskCardActions({ task, menuOpen, onStart, onCancel, onOpen, onO
           size="icon"
           variant="outline"
           className="ml-auto h-7 w-7 shrink-0 bg-transparent"
-          aria-label="More actions"
+          aria-label={t("More actions")}
           aria-haspopup="menu"
           aria-expanded={menuOpen}
-          title="More actions"
+          title={t("More actions")}
           data-testid="task-card-more"
           // A press on ⋯ while its menu is open closes the menu (the menu's
           // own outside-press handler, on mousedown), and the click that

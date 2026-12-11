@@ -13,6 +13,8 @@ Regla que se siguió: **ninguna funcionalidad del fork se borró ni se reemplaz�
 
 ## Decisiones pendientes (funciones parecidas, iguales o combinables)
 
+El 2026-12-11 se aplicaron las propuestas 1, 2, 3, 4, 10 y 11; cada punto lo dice en su línea **Hecho**. Los puntos 5 a 9 y 12 no pedían cambios.
+
 ### 1. Uso (cuota) de Antigravity: proveedor del fork o lector `agy` del upstream
 
 - **Archivos:** `src/bun/usage/antigravity-usage.ts` (fork, activo), `src/bun/usage/antigravity-usage-cli.ts` (upstream, conservado sin conectar), `src/shared/types.ts` (`USAGE_ON_DEMAND_KINDS`).
@@ -21,6 +23,7 @@ Regla que se siguió: **ninguna funcionalidad del fork se borró ni se reemplaz�
 - **Estado en la rama:** sigue activo el proveedor del fork. `USAGE_ON_DEMAND_KINDS` está vacío (el upstream tiene `antigravity`). El orquestador del upstream sigue pidiendo una lectura de uso al terminar cada turno de Antigravity (`refreshOne`, con el mínimo de frescura del sondeo), y ahora esa lectura pasa por el proveedor del fork. El nombre del plan que da la sesión ACP («Google AI Pro») solo lo usa el lector `agy`, así que no se ve.
 - **Pruebas que fallan a propósito por esto (10):** 4 de `antigravity-no-usage-checks.test.ts`, 2 de `usage/poller.test.ts`, 3 de `components/app-bar/HarnessesPanel.test.tsx` (el panel ya no pide lecturas bajo demanda) y 1 de `orchestrator-antigravity-acp.test.ts` (el plan tras el turno).
 - **Propuesta:** pasar al lector `agy` del upstream. Es la vía que respeta los términos de Google y no pide el token. Bastaría con cambiar el proveedor en `poller.ts`, poner `antigravity` en `USAGE_ON_DEMAND_KINDS` y adaptar el bloqueo por pools del orquestador (punto 2) al formato de medidores de `agy usage`. Las 10 pruebas pasarían a verde.
+- **Hecho (2026-12-11):** el uso de Antigravity sale solo de `agy usage --json` y bajo demanda (`USAGE_ON_DEMAND_KINDS` = `antigravity`). Se borraron el proveedor del fork, `antigravity-usage-cli.ts` y su fixture; `linux-keyring.ts` se queda porque lo usa Copilot. Las 10 pruebas pasan.
 
 ### 2. Bloqueo de turnos de Antigravity por cuota agotada
 
@@ -28,6 +31,7 @@ Regla que se siguió: **ninguna funcionalidad del fork se borró ni se reemplaz�
 - **Fork:** antes de iniciar un turno mira la última foto de cuota del harness y lo rechaza si el pool del modelo está agotado. Se conservó y se pasó a `async` (ahora lee la base de datos por el worker).
 - **Upstream:** no tiene bloqueo por cuota para Antigravity (no está en `HARNESS_STACK_KINDS`).
 - **Propuesta:** mantenerlo, pero si se adopta el punto 1, comprobar que los ids de medidor que devuelve `agy usage --json` coinciden con `ANTIGRAVITY_QUOTA_POOLS`. Con lectura bajo demanda la foto puede estar más vieja, y `HARNESS_QUOTA_STALE_MS` ya deja pasar el turno en ese caso.
+- **Hecho (2026-12-11):** los ids de `agy usage --json` (`gemini-weekly`, `gemini-5h`, `3p-weekly`, `3p-5h`) coinciden con `ANTIGRAVITY_QUOTA_POOLS`, así que el bloqueo funciona sin cambios. Sus pruebas se reescribieron sobre medidores con ese formato.
 
 ### 3. Telemetría de tokens de Antigravity
 
@@ -36,6 +40,7 @@ Regla que se siguió: **ninguna funcionalidad del fork se borró ni se reemplaz�
 - **Upstream:** ese driver ya no existe. Con ACP no hay log en disco. La respuesta de `session/prompt` trae un campo `usage`.
 - **Estado en la rama:** una ejecución de Antigravity guarda una fila con contadores nulos, como cuando falta el log. La prueba `usage-telemetry.test.ts` se ajustó a eso.
 - **Propuesta:** que el driver ACP (`antigravity-acp.ts`) entregue el `usage` del turno y que la telemetría lo guarde. Es trabajo nuevo, no una sincronización.
+- **Hecho (2026-12-11):** `antigravity-acp.ts` entrega el `usage` de cada respuesta de `session/prompt` a `antigravity-turn-usage.ts` (suma en memoria por ejecución) y `usage-telemetry.ts` lo guarda al terminar. Si el core se reinicia a mitad de una ejecución, se pierden los tokens de esa ejecución.
 
 ### 4. Tiempo de espera de SQLite (`busy_timeout`)
 
@@ -44,6 +49,7 @@ Regla que se siguió: **ninguna funcionalidad del fork se borró ni se reemplaz�
 - **Upstream:** pone los mismos 5 s en toda conexión, y en producción la única conexión es la del worker. El `db.ts` del hilo principal baja a 100 ms tras migrar.
 - **Estado en la rama:** la constante del fork (`SQLITE_BUSY_TIMEOUT_MS`, la usa `db-busy-timeout.test.ts`) se movió a `db-core/connection.ts` como valor por defecto de `applyConnectionPragmas`; `db.ts` y `db-async.ts` la reexportan.
 - **Propuesta:** quitar la constante y su prueba cuando convenga, porque el upstream ya cubre el caso.
+- **Hecho (2026-12-11):** se quitó la constante del fork y `db-busy-timeout.test.ts`; `db.ts` y `db-core/connection.ts` quedan como en el upstream (más el `runUsage` del fork).
 
 ### 5. Error de base de datos al guardar un trozo de salida
 
@@ -88,6 +94,7 @@ Regla que se siguió: **ninguna funcionalidad del fork se borró ni se reemplaz�
 - **Upstream:** borró el popover al estrenar la barra superior. Ahora cada medidor sale en `components/app-bar/AccountUsageRow.tsx` como «etiqueta · alcance» con su porcentaje usado.
 - **Estado en la rama:** se aceptó el borrado (el archivo ya no tiene dónde montarse). Los medidores de Copilot y Antigravity siguen llegando y se ven en la fila genérica.
 - **Propuesta:** si quieres la vista por pools, llevar `UsageWindow` a `AccountUsageRow` para `kind === "antigravity"`.
+- **Hecho (2026-12-11):** `AccountUsageRow` agrupa los medidores de Antigravity por pool (Gemini, Claude / GPT-OSS) y muestra el «% disponible» de cada ventana. Un medidor que no encaja en ningún pool se ve en el formato genérico.
 
 ### 11. Traducción de la interfaz
 
@@ -95,6 +102,7 @@ Regla que se siguió: **ninguna funcionalidad del fork se borró ni se reemplaz�
 - **Upstream:** rediseñó muchos componentes (`TaskCard` se dividió en `TaskCardActions`, `TaskCardMeta` y `TaskCardStatus`; formulario de lanzamiento con `WorkspaceSection` y `LaunchFooter`; Ajustes con `SettingsGroup`; barra superior nueva).
 - **Estado en la rama:** en los 33 archivos con conflicto se tomó la estructura del upstream y se volvió a envolver con `t()` cada texto que el fork ya traducía. Los textos de componentes nuevos del upstream siguen en inglés. Algunas claves de `es.ts` ya no se usan.
 - **Propuesta:** otra pasada de traducción sobre los componentes nuevos (`components/app-bar/`, `TaskCard*`, `WorkspaceSection`, `LaunchFooter`, dictado, Companion) y limpiar las claves sin uso.
+- **Hecho (2026-12-11):** 144 textos nuevos traducidos (barra superior, dictado, tarjeta de tarea, lanzamiento, acceso remoto, comportamiento de harnesses, Antigravity) y 18 claves sin uso quitadas de `es.ts`. Quedan en inglés los textos que arman funciones de `lib/` (estados de dispositivos y registro de acceso remoto, títulos de desvío de rama).
 
 ### 12. Idioma del core (`ct()`)
 
@@ -123,6 +131,7 @@ Regla que se siguió: **ninguna funcionalidad del fork se borró ni se reemplaz�
   - **Fallos del merge, corregidos:** `dictation-fields.test.ts` (3, buscaban textos sin `t()`), `db-async.test.ts` (faltaba reexportar `SQLITE_BUSY_TIMEOUT_MS`), `db-import-guard.test.ts` (`i18n.ts` importaba `db.ts`, punto 12) y `task-revs-triggers.test.ts` (no contaba las migraciones 100 y 101).
   - **Fallos a propósito por el punto 1:** los 10 que se listan allí.
   - **Fallos que también da el upstream en este mismo entorno** (root, variables `AWS_*` puestas, sin el ayudante de macOS): `task-dir-fs`, `core-file-read`, `files-preview-endpoint`, `harness-stacks`, `harness-mirror`, `harness-session-transfer`, `harness-file-transfer`, `orchestrator-ops-worker`, `worktree-multi-repo-safety`, `db-rpc-worker`, `bundle-endpoint`, `tar-read`, `ref-tree`, `fake-serve`, `orchestrator-harness-swap`, `orchestrator-pipeline-mcp` y las pruebas de `remote/` (`session`, `gateway`, `link-gating`, `pairing`, `idempotency`, `handoff`). Con el mismo número de fallos en los dos, o menos en la rama (`caller-fs`: 0 contra 21 del upstream, por el arreglo del fork).
+- **Tras aplicar las propuestas (2026-12-11):** `typecheck`, `vite build` y `build:cli` sin errores. Suite completa: 17 878 pruebas pasan y fallan 94, todas en los archivos de la lista del upstream de arriba. Los 10 fallos del punto 1 pasan. Un fallo nuevo (`issue-thread-endpoint`, error en español cuando corre en el mismo lote que `i18n.test.ts`) se arregló: la prueba ahora devuelve el idioma del core a inglés al terminar.
 - No se probó: la app de escritorio (Electrobun) ni nada de macOS o Windows, ni los harnesses reales (solo los stubs de las pruebas).
 
 ## Cómo quitar la sincronización

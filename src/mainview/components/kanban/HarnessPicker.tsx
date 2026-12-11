@@ -6,6 +6,7 @@ import type { StatusTone } from "@/lib/launch-state";
 import type { AgentStatus, Harness, HarnessStack } from "../../../shared/types.ts";
 import { AgentIcon } from "./AgentIcon";
 import { StackPositionChip } from "./StackBadge";
+import { t } from "@/lib/i18n";
 
 const TONE_CLASS: Record<StatusTone, string> = {
   ok: "bg-success-solid",
@@ -104,7 +105,7 @@ export function HarnessPicker({
       testId="launch-harness-picker"
       id={id}
       aria-describedby={describedBy}
-      aria-label="Harness"
+      aria-label={t("Harness")}
       labelId={labelId}
       value={value}
       onChange={onChange}

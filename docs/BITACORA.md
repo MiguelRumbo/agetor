@@ -187,3 +187,23 @@ Cuando supere ~2000 líneas, archivar en `bitacora/<año>-Q<n>.md` y dejar aquí
 
 **Descartado:**
 - Rebase sobre el upstream: reescribiría la historia del fork; se siguió el merge de la sincronización anterior (`d9394e57`).
+
+## 2026-12-11 — Propuestas de la sincronización aplicadas
+
+**Contexto:** tras revisar `docs/sync-upstream-pendientes.md`, se pidió implementar sus propuestas en la misma rama (`chore/sync-upstream-2026-12`), sin PR.
+
+**Hecho:**
+- uso de Antigravity solo por `agy usage --json`, bajo demanda; fuera el proveedor que llamaba al endpoint de Google (puntos 1 y 2).
+- tokens de Antigravity desde el `usage` de ACP (`antigravity-turn-usage.ts`) (punto 3).
+- `busy_timeout`: se queda el del upstream; fuera la constante del fork y su prueba (punto 4).
+- vista por pools de Antigravity en `AccountUsageRow` (punto 10).
+- 144 textos nuevos traducidos y 18 claves sin uso quitadas de `es.ts` (punto 11).
+- docs: `harness-antigravity.md`, `run-usage.md`, `persistence.md`, `linux-port.md` y el documento de pendientes.
+
+**Decisiones:**
+- [MiguelRumbo] Implementar las propuestas del documento de pendientes en la misma rama.
+- [Claude] Los tokens de Antigravity se suman en memoria por ejecución, sin tabla nueva: un reinicio del core a mitad de una ejecución pierde los de esa ejecución.
+- [Claude] Dejar en inglés los textos que arman funciones de `lib/` (acceso remoto, desvío de rama); la pasada fue sobre componentes.
+
+**Descartado:**
+- Guardar el `usage` de cada turno en `run_events`: cambiaría el contrato de eventos persistidos para un dato que ya llega al cerrar la ejecución.

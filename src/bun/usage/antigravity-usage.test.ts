@@ -13,12 +13,12 @@ import type { Harness } from "../../shared/types.ts";
 // through the status module it takes the CLI version from.
 process.env.AGETOR_DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-agy-usage-"));
 
-let usage: typeof import("./antigravity-usage-cli.ts");
+let usage: typeof import("./antigravity-usage.ts");
 let dataDir: string;
 let prevApiToken: string | undefined;
 
 if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
-  usage = await import("./antigravity-usage-cli.ts");
+  usage = await import("./antigravity-usage.ts");
   ({ dataDir } = await import("../db-path.ts"));
   // So the "never reaches a child" assertion below has something to leak.
   prevApiToken = process.env.AGETOR_API_TOKEN;

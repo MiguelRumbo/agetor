@@ -11,6 +11,7 @@ import {
   FX_AUTO_RESUME_MAX_DELAY_SEC,
   FX_AUTO_RESUME_MIN_DELAY_SEC,
 } from "../../../shared/types.ts";
+import { t } from "@/lib/i18n";
 
 /**
  * One chain per preference key, shared by every mounted copy of the page: a
@@ -125,67 +126,64 @@ export function HarnessBehaviourSection({
   };
 
   return (
-    <section className="space-y-4" data-testid="harness-behaviour-section" aria-label="Harness behaviour">
-      <h3 className="text-xs font-medium text-muted-foreground">Behaviour</h3>
+    <section className="space-y-4" data-testid="harness-behaviour-section" aria-label={t("Harness behaviour")}>
+      <h3 className="text-xs font-medium text-muted-foreground">{t("Behaviour")}</h3>
 
       <div className="space-y-3 rounded-md border p-3" data-testid="harness-behaviour-claude">
         <h4 className="text-xs font-medium">Claude Code</h4>
 
         <div className="space-y-1">
-          <label htmlFor="claude-tmux-source" className="text-xs text-muted-foreground">tmux for Claude Code</label>
+          <label htmlFor="claude-tmux-source" className="text-xs text-muted-foreground">{t("tmux for Claude Code")}</label>
           <Select
             id="claude-tmux-source"
             value={tmuxSource}
             onChange={(e) => onPickTmuxSource(e.target.value as "system" | "bundled")}
           >
-            <option value="system">System tmux (from PATH)</option>
+            <option value="system">{t("System tmux (from PATH)")}</option>
             <option value="bundled" disabled={!bundledTmuxAvailable}>
               {bundledTmuxAvailable
-                ? "Bundled tmux (shipped with Agetor)"
-                : "Bundled tmux — not available in this build"}
+                ? t("Bundled tmux (shipped with Agetor)")
+                : t("Bundled tmux — not available in this build")}
             </option>
           </Select>
           <p className="text-[11px] text-muted-foreground">
-            Claude Code runs through a tmux session per task. Switch to the bundled
-            binary if you don't want to install tmux system-wide.
+            {t("Claude Code runs through a tmux session per task. Switch to the bundled binary if you don't want to install tmux system-wide.")}
           </p>
         </div>
 
         <div className="space-y-1">
           <div className="flex items-center justify-between gap-4">
             <label htmlFor="claude-auto-trust" className="text-xs text-muted-foreground">
-              Auto-trust a task's repositories
+              {t("Auto-trust a task's repositories")}
             </label>
             <Switch
               id="claude-auto-trust"
               data-testid="claude-auto-trust"
               checked={autoTrust}
               onCheckedChange={setAutoTrust}
-              aria-label="Auto-trust a task's repositories"
+              aria-label={t("Auto-trust a task's repositories")}
             />
           </div>
           <p className="text-[11px] text-muted-foreground">
-            When a task spans several repositories, Claude Code asks you to trust each checkout every time it starts or
-            resumes. With this on, Agetor answers "Yes, add it" for the checkouts it created for the task, for that
-            session only. Turn it off to be asked each time.
+            {t("When a task spans several repositories, Claude Code asks you to trust each checkout every time it starts or resumes. With this on, Agetor answers \"Yes, add it\" for the checkouts it created for the task, for that session only. Turn it off to be asked each time.")}
           </p>
         </div>
 
         <div className="space-y-1">
           <div className="flex items-center justify-between gap-4">
             <label htmlFor="claude-sessions-launch-scan" className="text-xs text-muted-foreground">
-              Look for Claude Code and OpenCode sessions on launch
+              {t("Look for Claude Code and OpenCode sessions on launch")}
             </label>
             <Switch
               id="claude-sessions-launch-scan"
               data-testid="claude-sessions-launch-scan"
               checked={launchScan}
               onCheckedChange={setLaunchScan}
-              aria-label="Look for Claude Code and OpenCode sessions on launch"
+              aria-label={t("Look for Claude Code and OpenCode sessions on launch")}
             />
           </div>
           <p className="text-[11px] text-muted-foreground">
-            On startup, notice Claude Code and OpenCode sessions that were started outside Agetor so you can import them.
+            {t("On startup, notice Claude Code and OpenCode sessions that were started outside Agetor so you can import them.")}
           </p>
         </div>
       </div>
@@ -195,22 +193,22 @@ export function HarnessBehaviourSection({
         <div className="space-y-1">
           <div className="flex items-center justify-between gap-4">
             <label htmlFor="fx-auto-resume" className="text-xs text-muted-foreground">
-              Auto-resume fx after a rate limit
+              {t("Auto-resume fx after a rate limit")}
             </label>
             <Switch
               id="fx-auto-resume"
               data-testid="settings-fx-auto-resume"
               checked={fxAutoResume.enabled}
               onCheckedChange={(enabled) => onFxAutoResumeChange({ ...fxAutoResume, enabled })}
-              aria-label="Auto-resume fx after a rate limit"
+              aria-label={t("Auto-resume fx after a rate limit")}
             />
           </div>
           <p className="text-[11px] text-muted-foreground">
-            When fx pauses after repeated Gateway 429s, Agetor resumes the response automatically, up to {FX_AUTO_RESUME_MAX} times per pause.
+            {t("When fx pauses after repeated Gateway 429s, Agetor resumes the response automatically, up to {max} times per pause.", { max: FX_AUTO_RESUME_MAX })}
           </p>
           <div className="flex items-center justify-between gap-4 pt-1">
             <label htmlFor="fx-auto-resume-delay" className="text-xs text-muted-foreground">
-              Auto-resume delay (seconds)
+              {t("Auto-resume delay (seconds)")}
             </label>
             <Input
               id="fx-auto-resume-delay"

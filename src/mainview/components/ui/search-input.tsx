@@ -10,6 +10,7 @@ import {
   useDictationField,
   type DictateProp,
 } from "../dictation/DictationMic.tsx";
+import { t } from "@/lib/i18n";
 
 export interface SearchInputProps
   extends Omit<React.InputHTMLAttributes<HTMLInputElement>, "value" | "onChange" | "type"> {
@@ -109,8 +110,8 @@ const SearchInputView = React.forwardRef<HTMLInputElement, SearchInputViewProps>
           <button
             type="button"
             data-testid={testId ? `${testId}-clear` : undefined}
-            aria-label="Clear search"
-            title="Clear search"
+            aria-label={t("Clear search")}
+            title={t("Clear search")}
             onClick={() => {
               onValueChange("");
               innerRef.current?.focus();

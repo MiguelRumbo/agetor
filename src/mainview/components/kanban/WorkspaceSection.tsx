@@ -4,6 +4,7 @@ import { WorktreeOptions, type WorktreeOptionsState } from "./WorktreeOptions";
 import { projectDisplayName, projectRowLabels, type RepoSelection } from "@/lib/repo-selection";
 import { workspaceSummary } from "@/lib/launch-summary";
 import type { LaunchSurface } from "@/lib/panel-collapse";
+import { t } from "@/lib/i18n";
 
 /**
  * The Workspace section of a launch form: Projects, the per-project Branch rows,
@@ -42,7 +43,7 @@ export function WorkspaceSection(props: WorkspaceSectionProps) {
       branch: "",
     });
     return (
-      <LaunchSection id="workspace" surface={surface} title="Workspace" summary={summary}>
+      <LaunchSection id="workspace" surface={surface} title={t("Workspace")} summary={summary}>
         <WorktreeOptions locked={locked} />
       </LaunchSection>
     );
@@ -72,8 +73,8 @@ function LiveWorkspaceSection({
     <LaunchSection
       id="workspace"
       surface={surface}
-      title="Workspace"
-      summary={invalid ? "Branch name is invalid" : summary}
+      title={t("Workspace")}
+      summary={invalid ? t("Branch name is invalid") : summary}
       tone={invalid ? "danger" : "default"}
     >
       <WorktreeOptions

@@ -6,6 +6,7 @@ import { formatResetClock } from "@/lib/stack-badge";
 import type { HarnessBarButton } from "@/lib/harness-bar";
 import { BarMeter } from "./BarMeter";
 import { StatusDot } from "./StatusDot";
+import { t } from "@/lib/i18n";
 
 interface Props {
   button: HarnessBarButton;
@@ -65,7 +66,7 @@ export function HarnessesButton({ button, hide, open, panelId, onToggle, buttonR
       />
       {showName && (
         <span className="min-w-0 truncate" {...fit("harness-text")}>
-          Harnesses
+          {t("Harnesses")}
         </span>
       )}
       {showName && (
@@ -99,7 +100,7 @@ export function HarnessesButton({ button, hide, open, panelId, onToggle, buttonR
       )}
       {showUntil && button.until !== null && (
         <span className="shrink-0 whitespace-nowrap text-warning" {...id("harnesses-button-until")} {...fit("until")}>
-          until {formatResetClock(button.until, clock)}
+          {t("until {time}", { time: formatResetClock(button.until, clock) })}
         </span>
       )}
     </>
@@ -113,7 +114,7 @@ export function HarnessesButton({ button, hide, open, panelId, onToggle, buttonR
       <button
         ref={buttonRef}
         type="button"
-        aria-label="Harnesses"
+        aria-label={t("Harnesses")}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={panelId}
