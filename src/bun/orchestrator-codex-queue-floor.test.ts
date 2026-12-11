@@ -1,4 +1,9 @@
-import { test, expect, beforeAll } from "bun:test";
+// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
+import { test, expect, beforeAll, afterAll } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -6,6 +11,23 @@ import path from "node:path";
 // db.ts captures AGETOR_DATA_DIR at first import — mkdtemp BEFORE any
 // import that could pull db.ts in transitively. Mirrors
 // orchestrator-min-cli-version.test.ts.
+// `bun test` runs every file in one process, so each env var this file sets
+// is restored in afterAll; a leaked 400ms fake resolve delay breaks every later
+// codex test that relies on the 20ms default.
+const ENV_KEYS = [
+  "AGETOR_CODEX_DRIVER",
+  "AGETOR_FAKE_CODEX_RESOLVE_DELAY_MS",
+  "AGETOR_CODEX_BIN",
+  "FAKE_CODEX_VERSION",
+] as const;
+const savedEnv = new Map<string, string | undefined>(ENV_KEYS.map((k) => [k, process.env[k]]));
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
+  for (const [k, v] of savedEnv) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+});
+
 process.env.AGETOR_DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-codex-queue-floor-"));
 
 // Drive codex through the in-process fake (no tmux, no real CLI).
@@ -32,7 +54,7 @@ writeFileSync(
 );
 process.env.AGETOR_CODEX_BIN = fakeCodexBin;
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   await import("./db.ts");
 });
 
@@ -68,7 +90,7 @@ async function createCodexTask(model: string) {
   return created.task.id;
 }
 
-test("a queued codex follow-up refused by Pre-flight 1b is restashed to the backlog with a status line, and the queue is cleared", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a queued codex follow-up refused by Pre-flight 1b is restashed to the backlog with a status line, and the queue is cleared", async () => {
   process.env.FAKE_CODEX_VERSION = "codex-cli 0.155.1";
   const { startTask, sendInput } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
@@ -147,7 +169,7 @@ test("a queued codex follow-up refused by Pre-flight 1b is restashed to the back
 // so a refused queued turn is restashed under exactly what the user typed —
 // `restashPasteWithheldText` dedupes on byte equality against tray drafts,
 // and the `@`-expanded absolute path would never match.
-test("a refused queued follow-up is restashed with its RAW @token text, not the expanded absolute path", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a refused queued follow-up is restashed with its RAW @token text, not the expanded absolute path", async () => {
   process.env.FAKE_CODEX_VERSION = "codex-cli 0.155.1";
   const { startTask, sendInput } = await import("./orchestrator.ts");
   const { tasks } = await import("./db.ts");
@@ -175,7 +197,7 @@ test("a refused queued follow-up is restashed with its RAW @token text, not the 
   expect(backlogTexts[0]).not.toContain(process.cwd());
 });
 
-test("control: a queued codex follow-up on a non-floored model drains normally into a second run, with an empty backlog", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("control: a queued codex follow-up on a non-floored model drains normally into a second run, with an empty backlog", async () => {
   process.env.FAKE_CODEX_VERSION = "codex-cli 0.155.1";
   const { startTask, sendInput } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");

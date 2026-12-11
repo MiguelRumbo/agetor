@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect } from "bun:test";
 import { mkdtempSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,12 +11,12 @@ import { ensureCore, stopDaemon } from "./daemon/supervisor.ts";
 import { AgetorClient, ApiError, discoverCore } from "./api-client.ts";
 import { coreCredsPath } from "../bun/core-creds.ts";
 
-test("discoverCore returns null when no core is running", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("discoverCore returns null when no core is running", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "agetor-disc-"));
   expect(await discoverCore(dir)).toBeNull();
 });
 
-test("api-client task round-trip + ApiError on 404", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("api-client task round-trip + ApiError on 404", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "agetor-apic-"));
   const core = await ensureCore({ dataDir: dir, port: 4494 });
   const client = new AgetorClient(core);
@@ -56,7 +61,7 @@ test("api-client task round-trip + ApiError on 404", async () => {
 // paused fx recovery to answer `{ok:true}` (that end-to-end path belongs to
 // `fx-resume-endpoint.test.ts`); this suite only pins what the CLIENT sends
 // and how it parses what comes back.
-test("resumeFxRecovery: issues POST /tasks/<url-encoded id>/fx-resume with no body, and parses {ok:true, runId}", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resumeFxRecovery: issues POST /tasks/<url-encoded id>/fx-resume with no body, and parses {ok:true, runId}", async () => {
   let captured: { method: string; pathname: string; contentType: string | null; body: string } | null = null;
   const server = Bun.serve({
     port: 0,
@@ -88,7 +93,7 @@ test("resumeFxRecovery: issues POST /tasks/<url-encoded id>/fx-resume with no bo
     expect(captured!.contentType).toBeNull();
     expect(captured!.body).toBe("");
   } finally {
-    server.stop(true);
+    void server.stop(true);
   }
 });
 
@@ -97,7 +102,7 @@ test("resumeFxRecovery: issues POST /tasks/<url-encoded id>/fx-resume with no bo
 // carrying that exact message, mirroring the file's existing 404 assertion
 // above. Driven against a real daemon + a genuine (non-fx) task so this is
 // the server's real error text, not a stub's guess.
-test("resumeFxRecovery: a 400 {error} response rejects with that message", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resumeFxRecovery: a 400 {error} response rejects with that message", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "agetor-fxresume-"));
   const core = await ensureCore({ dataDir: dir, port: 4496 });
   const client = new AgetorClient(core);
@@ -131,7 +136,7 @@ test("resumeFxRecovery: a 400 {error} response rejects with that message", async
 // mirrors `resumeFxRecovery`'s two-test shape immediately above: a stub
 // `Bun.serve` pins the request METHOD/PATH/parse contract, a real daemon +
 // a genuine (non-paused) task pins the server's actual 400 error text.
-test("cancelFxAutoResume: issues DELETE /tasks/<url-encoded id>/fx-auto-resume with no body, and parses {ok:true}", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cancelFxAutoResume: issues DELETE /tasks/<url-encoded id>/fx-auto-resume with no body, and parses {ok:true}", async () => {
   let captured: { method: string; pathname: string; contentType: string | null; body: string } | null = null;
   const server = Bun.serve({
     port: 0,
@@ -163,7 +168,7 @@ test("cancelFxAutoResume: issues DELETE /tasks/<url-encoded id>/fx-auto-resume w
     expect(captured!.contentType).toBeNull();
     expect(captured!.body).toBe("");
   } finally {
-    server.stop(true);
+    void server.stop(true);
   }
 });
 
@@ -173,7 +178,7 @@ test("cancelFxAutoResume: issues DELETE /tasks/<url-encoded id>/fx-auto-resume w
 // as an `ApiError` carrying that exact message. Driven against a real daemon
 // + a genuine (non-fx, never-paused) task, so this is the server's real
 // error text, not a stub's guess — mirrors the `resumeFxRecovery` 400 test.
-test("cancelFxAutoResume: a 400 {error} response (no auto-resume pending) rejects with that message", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cancelFxAutoResume: a 400 {error} response (no auto-resume pending) rejects with that message", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "agetor-fxcancel-"));
   const core = await ensureCore({ dataDir: dir, port: 4497 });
   const client = new AgetorClient(core);
@@ -204,7 +209,7 @@ test("cancelFxAutoResume: a 400 {error} response (no auto-resume pending) reject
 }, 30_000);
 
 // A 404 for an unknown task id — the route's other error branch (`!tasks.get(taskId)`).
-test("cancelFxAutoResume: a 404 response (unknown task id) rejects as ApiError with status 404", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cancelFxAutoResume: a 404 response (unknown task id) rejects as ApiError with status 404", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "agetor-fxcancel404-"));
   const core = await ensureCore({ dataDir: dir, port: 4498 });
   const client = new AgetorClient(core);
@@ -225,7 +230,7 @@ test("cancelFxAutoResume: a 404 response (unknown task id) rejects as ApiError w
   }
 }, 30_000);
 
-test("edit/move/archive/unarchive round-trip returns the bare Task", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("edit/move/archive/unarchive round-trip returns the bare Task", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "agetor-mng-"));
   const core = await ensureCore({ dataDir: dir, port: 4495 });
   const client = new AgetorClient(core);
@@ -255,7 +260,7 @@ test("edit/move/archive/unarchive round-trip returns the bare Task", async () =>
 
 // A `/bundle/*` 2xx that isn't a JSON object (a body cut off or garbled
 // after the core committed) must not reach the printers as a raw string.
-test("bundle calls: an unreadable 2xx rejects with the lost-answer message", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("bundle calls: an unreadable 2xx rejects with the lost-answer message", async () => {
   const server = Bun.serve({
     port: 0,
     fetch: () => new Response("{\"agents\": [", { status: 201, headers: { "content-type": "application/json" } }),
@@ -280,14 +285,33 @@ test("bundle calls: an unreadable 2xx rejects with the lost-answer message", asy
     );
     expect((exported as ApiError).message).toBe("the core's answer to the export was lost — try again");
   } finally {
-    server.stop(true);
+    void server.stop(true);
   }
 });
+
+/**
+ * A core that is gone: it holds its port for the whole test and drops every
+ * request without an answer, so the client sees a transport failure (status
+ * 0). Freeing an ephemeral port and assuming nothing answers there raced with
+ * any other listener the OS handed that port to under a parallel run.
+ */
+function noAnswerCore() {
+  const listener = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      data(socket) {
+        socket.end();
+      },
+    },
+  });
+  return { port: listener.port, stop: () => listener.stop(true) };
+}
 
 // An import that got no answer at all (a dropped socket, a timeout) may still
 // have committed, so it reads as lost — never as a plain "cannot reach core"
 // that invites a rerun. Preview/export keep `req`'s own text.
-test("bundle calls: an import with no answer rejects with the lost-answer message", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("bundle calls: an import with no answer rejects with the lost-answer message", async () => {
   const listener = Bun.listen({
     hostname: "127.0.0.1",
     port: 0,
@@ -318,7 +342,7 @@ test("bundle calls: an import with no answer rejects with the lost-answer messag
   }
 });
 
-test("bundle calls: an HTTP error answer keeps the core's own message", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("bundle calls: an HTTP error answer keeps the core's own message", async () => {
   const server = Bun.serve({
     port: 0,
     fetch: () => Response.json({ error: "import failed — nothing was imported: boom" }, { status: 500 }),
@@ -332,7 +356,7 @@ test("bundle calls: an HTTP error answer keeps the core's own message", async ()
     expect((err as ApiError).status).toBe(500);
     expect((err as ApiError).message).toBe("import failed — nothing was imported: boom");
   } finally {
-    server.stop(true);
+    void server.stop(true);
   }
 });
 
@@ -341,7 +365,7 @@ test("bundle calls: an HTTP error answer keeps the core's own message", async ()
 // code and keeps `message` as just the sentence, so the CLI's central printer
 // shows it with no "HTTP 403" noise. A stub server on an ephemeral port keeps
 // this off the fixed-port daemon tests.
-test("ApiError exposes the 403 body's code and a plain message", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("ApiError exposes the 403 body's code and a plain message", async () => {
   const bodies: Record<string, unknown> = {
     "/a": { error: "only available in the Agetor app", code: "desktop-only" },
     "/b": { error: "This path isn't accessible to Agetor's CLI token.", code: "path-not-accessible" },
@@ -383,7 +407,7 @@ test("ApiError exposes the 403 body's code and a plain message", async () => {
     expect(d.code).toBeUndefined();
     expect(d.status).toBe(404);
   } finally {
-    server.stop(true);
+    void server.stop(true);
   }
 });
 
@@ -391,7 +415,7 @@ test("ApiError exposes the 403 body's code and a plain message", async () => {
 // with the server's idle timeout off. The default 15 s budget aborted the CLI
 // after the stack was saved, so the client must use the long budget, and a
 // no-answer failure must say the stack may already exist.
-test("createHarnessStack / patchHarnessStack use the long mirror budget, and a transport failure says the stack may be saved", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("createHarnessStack / patchHarnessStack use the long mirror budget, and a transport failure says the stack may be saved", async () => {
   const server = Bun.serve({
     port: 0,
     fetch: async () =>
@@ -417,33 +441,35 @@ test("createHarnessStack / patchHarnessStack use the long mirror budget, and a t
     expect(budgets[2]).toBe(15_000);
   } finally {
     AbortSignal.timeout = realTimeout;
-    server.stop(true);
+    void server.stop(true);
   }
 
   // A core that is gone: no answer at all → status 0 with the save hint.
-  const dead = Bun.serve({ port: 0, fetch: () => new Response("") });
-  const deadPort = dead.port!;
-  dead.stop(true);
-  const client = new AgetorClient({ port: deadPort, token: "tok" });
-  let err: unknown;
+  const dead = noAnswerCore();
   try {
-    await client.createHarnessStack({ label: "T", kind: "claude-code", members: ["a"] });
-  } catch (e) {
-    err = e;
+    const client = new AgetorClient({ port: dead.port, token: "tok" });
+    let err: unknown;
+    try {
+      await client.createHarnessStack({ label: "T", kind: "claude-code", members: ["a"] });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(0);
+    expect((err as ApiError).message).toContain("may have been saved");
+    err = undefined;
+    try {
+      await client.patchHarnessStack("s1", { label: "U" });
+    } catch (e) {
+      err = e;
+    }
+    expect((err as ApiError).message).toContain("may have been saved");
+  } finally {
+    dead.stop();
   }
-  expect(err).toBeInstanceOf(ApiError);
-  expect((err as ApiError).status).toBe(0);
-  expect((err as ApiError).message).toContain("may have been saved");
-  err = undefined;
-  try {
-    await client.patchHarnessStack("s1", { label: "U" });
-  } catch (e) {
-    err = e;
-  }
-  expect((err as ApiError).message).toContain("may have been saved");
 });
 
-test("ids are URL-encoded; switch/preview/restore/agent-patch use the long budget; a lost switch says it may have gone through", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("ids are URL-encoded; switch/preview/restore/agent-patch use the long budget; a lost switch says it may have gone through", async () => {
   const seen: { method: string; url: string }[] = [];
   const server = Bun.serve({
     port: 0,
@@ -502,22 +528,24 @@ test("ids are URL-encoded; switch/preview/restore/agent-patch use the long budge
     expect(budgets[12]).toBe(15_000); // plain patch keeps the default
   } finally {
     AbortSignal.timeout = realTimeout;
-    server.stop(true);
+    void server.stop(true);
   }
 
-  const dead = Bun.serve({ port: 0, fetch: () => new Response("") });
-  const deadPort = dead.port!;
-  dead.stop(true);
-  const client = new AgetorClient({ port: deadPort, token: "tok" });
-  for (const call of [() => client.switchTaskAccount("t1"), () => client.patchTask("t1", { agent: "b" })]) {
-    let err: unknown;
-    try {
-      await call();
-    } catch (e) {
-      err = e;
+  const dead = noAnswerCore();
+  try {
+    const client = new AgetorClient({ port: dead.port, token: "tok" });
+    for (const call of [() => client.switchTaskAccount("t1"), () => client.patchTask("t1", { agent: "b" })]) {
+      let err: unknown;
+      try {
+        await call();
+      } catch (e) {
+        err = e;
+      }
+      expect((err as ApiError).status).toBe(0);
+      expect((err as ApiError).message).toContain("the switch may have gone through; check 'agetor show t1' before retrying");
     }
-    expect((err as ApiError).status).toBe(0);
-    expect((err as ApiError).message).toContain("the switch may have gone through; check 'agetor show t1' before retrying");
+  } finally {
+    dead.stop();
   }
 });
 
@@ -537,7 +565,7 @@ function stubCore(reply: () => Response = () => new Response("{}", { headers: { 
   return { seen, server, client: new AgetorClient({ port: server.port!, token: "tok" }) };
 }
 
-test("finding 20: every id-taking stack / harness / switch / task method percent-encodes `../x`, `100%`, `a/b` and `%2e%2e` into ONE path segment", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("finding 20: every id-taking stack / harness / switch / task method percent-encodes `../x`, `100%`, `a/b` and `%2e%2e` into ONE path segment", async () => {
   const { seen, server, client } = stubCore();
   try {
     const ids = ["../x", "100%", "a/b", "%2e%2e", "a b", "x?y#z"];
@@ -569,11 +597,11 @@ test("finding 20: every id-taking stack / harness / switch / task method percent
       }
     }
   } finally {
-    server.stop(true);
+    void server.stop(true);
   }
 });
 
-test("budgets: create/patch stack, preview, restore, switch and an agent patch get the 15-minute budget; history, cooldown clear, cancel and a plain patch keep the default", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("budgets: create/patch stack, preview, restore, switch and an agent patch get the 15-minute budget; history, cooldown clear, cancel and a plain patch keep the default", async () => {
   const { server, client } = stubCore();
   const realTimeout = AbortSignal.timeout;
   const budgets: Record<string, number> = {};
@@ -602,11 +630,11 @@ test("budgets: create/patch stack, preview, restore, switch and an agent patch g
     for (const k of ["history", "cooldown", "cancel", "plainPatch"]) expect(budgets[k], k).toBe(15_000);
   } finally {
     AbortSignal.timeout = realTimeout;
-    server.stop(true);
+    void server.stop(true);
   }
 });
 
-test("a switch 409 refusal reaches the caller untouched (status, body, message); only a lost answer gets the 'may have gone through' note", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a switch 409 refusal reaches the caller untouched (status, body, message); only a lost answer gets the 'may have gone through' note", async () => {
   const refusal = { error: "no other account in the stack can take this task right now (B: cooling)", code: "no-usable-member", reasons: [{ harnessId: "b", label: "B", reason: "cooling" }] };
   const { server, client } = stubCore(() => new Response(JSON.stringify(refusal), { status: 409, headers: { "content-type": "application/json" } }));
   try {
@@ -624,19 +652,72 @@ test("a switch 409 refusal reaches the caller untouched (status, body, message);
       expect((err as ApiError).message).not.toContain("may have gone through");
     }
   } finally {
-    server.stop(true);
+    void server.stop(true);
   }
   // The stack writes keep their own wording and a lost patch of a non-agent field has none.
-  const dead = Bun.serve({ port: 0, fetch: () => new Response("") });
-  const port = dead.port!;
-  dead.stop(true);
-  const lost = new AgetorClient({ port, token: "tok" });
-  let plain: unknown;
+  const dead = noAnswerCore();
   try {
-    await lost.patchTask("t1", { title: "x" });
-  } catch (e) {
-    plain = e;
+    const lost = new AgetorClient({ port: dead.port, token: "tok" });
+    let plain: unknown;
+    try {
+      await lost.patchTask("t1", { title: "x" });
+    } catch (e) {
+      plain = e;
+    }
+    expect((plain as ApiError).status).toBe(0);
+    expect((plain as ApiError).message).not.toContain("may have gone through");
+  } finally {
+    dead.stop();
   }
-  expect((plain as ApiError).status).toBe(0);
-  expect((plain as ApiError).message).not.toContain("may have gone through");
+});
+
+// `listTaskDelta` against a bare stub: the path it builds, the envelope it
+// returns as is, and an older core's bare array returned as a legacy list.
+test.skipIf(AGETOR_WINDOWS_SKIP)("listTaskDelta: sends delta=1 and since, returns the envelope or a legacy array", async () => {
+  const seen: string[] = [];
+  let body: unknown = {
+    format: "delta", cursor: "c9", snapshot: false, tasks: [], removedIds: ["x"], decorations: {},
+  };
+  const server = Bun.serve({
+    port: 0,
+    fetch: (req) => {
+      const u = new URL(req.url);
+      seen.push(u.pathname + u.search);
+      return new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+    },
+  });
+  try {
+    const client = new AgetorClient({ port: server.port!, token: "tok" });
+    const env = await client.listTaskDelta({ archived: "exclude" }, "c8");
+    expect(seen[0]).toBe("/tasks?archived=exclude&delta=1&since=c8");
+    expect(Array.isArray(env)).toBe(false);
+    expect((env as { cursor: string }).cursor).toBe("c9");
+
+    body = [{ id: "legacy" }];
+    const legacy = await client.listTaskDelta({ archived: "exclude" });
+    expect(seen[1]).toBe("/tasks?archived=exclude&delta=1");
+    expect(legacy).toEqual([{ id: "legacy" }] as never);
+
+    body = { nope: true };
+    await expect(client.listTaskDelta()).rejects.toThrow("unexpected");
+  } finally {
+    void server.stop(true);
+  }
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("answerAskQuestions waits out a slow drive, but stays under the server's 255 s idle timeout", async () => {
+  const server = Bun.serve({ port: 0, fetch: () => Response.json({ ok: true }) });
+  const realTimeout = AbortSignal.timeout;
+  const budgets: number[] = [];
+  AbortSignal.timeout = ((ms: number) => {
+    budgets.push(ms);
+    return realTimeout.call(AbortSignal, ms);
+  }) as typeof AbortSignal.timeout;
+  try {
+    await new AgetorClient({ port: server.port!, token: "tok" }).answerAskQuestions("q1", [{ selected: ["A"], custom: "n" }]);
+    expect(budgets).toEqual([180_000]);
+  } finally {
+    AbortSignal.timeout = realTimeout;
+    void server.stop(true);
+  }
 });

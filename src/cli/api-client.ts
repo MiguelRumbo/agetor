@@ -3,12 +3,15 @@ import {
   probeLiveCore,
   type CoreCreds,
 } from "../bun/core-creds.ts";
+import { taskListPath, type TaskDelta, type TaskListOptions } from "../shared/types.ts";
+import { isTaskDelta, taskDeltaPath } from "../shared/task-delta.ts";
 import type {
   Task,
   Run,
   TaskUsageSummary,
   UsageQuery,
   UsageReport,
+  WorktreeTeardownResult,
   RunEvent,
   Project,
   Harness,
@@ -42,7 +45,9 @@ import type {
   OpencodeSessionList,
   BackgroundStatus,
   RemoteAccessStatus,
+  TmuxPromptAnswerBody,
 } from "../shared/types.ts";
+import type { RemoteDevicesResult, RemoteLogResult } from "../shared/remote-types.ts";
 import type { NotificationKind } from "../shared/os-notification.ts";
 import type { DiscoveredModel } from "../shared/model-options.ts";
 import type { BundleExportResponse } from "../shared/bundle.ts";
@@ -61,6 +66,13 @@ const REQUEST_TIMEOUT_MS = 15_000;
  *  which can be slow on a large/cold repo — give it a more generous budget so a
  *  slow worktree create doesn't surface as a false "core did not respond". */
 const START_TIMEOUT_MS = 60_000;
+/** Answering a Claude question drives its screen question by question, and every
+ *  step may wait up to 2 s for a repaint: about 12 s for one preview question with
+ *  a note, so four take close to a minute before the review screen, and longer on a
+ *  loaded machine. Giving up earlier would report a failure for an answer that still
+ *  goes through. Below the server's 255 s idle timeout, so the core never drops the
+ *  request first. */
+const ANSWER_ASK_TIMEOUT_MS = 3 * 60_000;
 /** The issue-thread route fetches the issue plus its full comment thread from
  *  the provider's API (GitHub/GitLab/Bitbucket) — a cold call, or one with a
  *  long comment thread across pages, can comfortably exceed the default 15s
@@ -120,6 +132,11 @@ const COMPACT_TIMEOUT_MS = 15 * 60_000;
  *  pass is never aborted client-side (a re-run just resumes, trimmed rows are
  *  skipped, but there's no reason to make the user do that). */
 const RETENTION_RUN_TIMEOUT_MS = 15 * 60_000;
+/** `agetor archive` waits for the worktree removal (`awaitTeardown`), which
+ *  queues behind other teardowns of the same repository and runs `git
+ *  worktree remove` on it, and `agetor unarchive` for the `git worktree add`
+ *  that re-creates it; both routes opt out of the server's idle timeout. */
+const ARCHIVE_TIMEOUT_MS = 10 * 60_000;
 
 export class ApiError extends Error {
   constructor(
@@ -146,6 +163,21 @@ export class ApiError extends Error {
     }
     return undefined;
   }
+}
+
+/** The answer route's reply for a question card (`POST /ask-questions/:id/answer`).
+ *  On `ok: false` the core says why in `reason`; `withheld` + `savedToBacklog`
+ *  mean nothing was sent and the answer text is saved in the Messages tray.
+ *  `unsavedAnswer` is the answer text when saving it there failed.
+ *  `delivery` says whether keys were driven or a follow-up message was sent. */
+export interface AnswerAskQuestionsResult {
+  ok: boolean;
+  error?: string;
+  withheld?: boolean;
+  savedToBacklog?: boolean;
+  reason?: string;
+  unsavedAnswer?: string;
+  delivery?: "drive" | "message";
 }
 
 export interface ClaudeSessionSummary {
@@ -255,8 +287,20 @@ export class AgetorClient {
     return this.req("GET", `/run-usage?${params}`);
   }
 
-  listTasks(): Promise<Task[]> {
-    return this.req("GET", "/tasks");
+  /** Every task by default; `{ archived: "exclude" }` skips archived ones
+   *  server-side (`TaskListArchived`). */
+  listTasks(opts: TaskListOptions = {}): Promise<Task[]> {
+    return this.req("GET", taskListPath(opts));
+  }
+  /** `GET /tasks?delta=1[&since=]`: what changed since `since` (a prior
+   *  answer's `cursor`), or a snapshot when there is no cursor or the core no
+   *  longer honors it. A core that predates the delta API answers a bare
+   *  array, returned as it is: a legacy full list (`isTaskDelta` tells them
+   *  apart). Anything else throws. */
+  async listTaskDelta(opts: TaskListOptions = {}, since?: string | null): Promise<TaskDelta | Task[]> {
+    const body = await this.req<unknown>("GET", taskDeltaPath(opts, since));
+    if (isTaskDelta(body) || Array.isArray(body)) return body as TaskDelta | Task[];
+    throw new Error("unexpected GET /tasks response");
   }
   getTask(id: string): Promise<Task> {
     return this.req("GET", `/tasks/${encodeURIComponent(id)}`);
@@ -352,11 +396,28 @@ export class AgetorClient {
   retryOpencodeSessionImport(taskId: string): Promise<{ ok: true }> {
     return this.req("POST", `/tasks/${encodeURIComponent(taskId)}/opencode-session/retry`, undefined, CLONE_TIMEOUT_MS);
   }
-  archiveTask(id: string): Promise<Task> {
-    return this.req("POST", `/tasks/${encodeURIComponent(id)}/archive`);
+  /** `forceWorktree` discards uncommitted changes in the worktree; without it
+   *  a dirty worktree makes the core answer 409 `ArchiveUncommittedChanges`.
+   *  `awaitTeardown` waits for the worktree removal and returns its outcome as
+   *  `teardown`; a core that predates it leaves `teardown` out. */
+  archiveTask(
+    id: string,
+    opts: { forceWorktree?: boolean; awaitTeardown?: boolean } = {},
+  ): Promise<Task & { teardown?: WorktreeTeardownResult }> {
+    const body = {
+      ...(opts.forceWorktree ? { forceWorktree: true } : {}),
+      ...(opts.awaitTeardown ? { awaitTeardown: true } : {}),
+    };
+    return this.req(
+      "POST",
+      `/tasks/${encodeURIComponent(id)}/archive`,
+      Object.keys(body).length > 0 ? body : undefined,
+      opts.awaitTeardown ? ARCHIVE_TIMEOUT_MS : undefined,
+    );
   }
+  /** The core re-creates the worktree (`git worktree add`) before it answers. */
   unarchiveTask(id: string): Promise<Task> {
-    return this.req("POST", `/tasks/${encodeURIComponent(id)}/unarchive`);
+    return this.req("POST", `/tasks/${encodeURIComponent(id)}/unarchive`, undefined, ARCHIVE_TIMEOUT_MS);
   }
   getRuns(id: string): Promise<Run[]> {
     return this.req("GET", `/tasks/${encodeURIComponent(id)}/runs`);
@@ -398,23 +459,25 @@ export class AgetorClient {
     return this.req("GET", `/tasks/${encodeURIComponent(taskId)}/interactions/pending`);
   }
   /** `{ skip: true }` skips the card. `message` is the reason an OpenCode
-   *  skip may carry (the core refuses it elsewhere); omitted ⇒ none. */
+   *  skip may carry (the core refuses it elsewhere); omitted ⇒ none.
+   *  A single-choice answer may carry `{ selected, custom }` together: the core
+   *  joins them as the option plus a note. */
   answerAskQuestions(
     id: string,
     answers: AskQuestionsAnswer["answers"] | { skip: true; message?: string },
-  ): Promise<{ ok: boolean; error?: string }> {
+  ): Promise<AnswerAskQuestionsResult> {
     if (!Array.isArray(answers)) {
       return this.req("POST", `/ask-questions/${encodeURIComponent(id)}/answer`, {
         skip: true,
         ...(answers.message !== undefined ? { message: answers.message } : {}),
       });
     }
-    return this.req("POST", `/ask-questions/${encodeURIComponent(id)}/answer`, { answers });
+    return this.req("POST", `/ask-questions/${encodeURIComponent(id)}/answer`, { answers }, ANSWER_ASK_TIMEOUT_MS);
   }
   answerTmuxPrompt(
     id: string,
-    body: { key?: string; reject?: boolean },
-  ): Promise<{ ok: boolean; error?: string }> {
+    body: TmuxPromptAnswerBody,
+  ): Promise<{ ok: boolean; error?: string; held?: boolean }> {
     return this.req("POST", `/tmux-prompts/${encodeURIComponent(id)}/answer`, body);
   }
   /** `message` is the reason an OpenCode card's `reject` may carry; the core
@@ -473,6 +536,26 @@ export class AgetorClient {
   /** `GET /remote-access` — remote access (preview) on/off. */
   getRemoteAccess(): Promise<RemoteAccessStatus> {
     return this.req("GET", "/remote-access");
+  }
+  /** `GET /remote-access/devices` — the paired phones and why a row is not trusted. 404 `companion-unavailable` in a build without the Companion. */
+  getRemoteDevices(): Promise<RemoteDevicesResult> {
+    return this.req("GET", "/remote-access/devices");
+  }
+  /** `DELETE /remote-access/devices/:id` — revoke one device (its live session ends within a second). */
+  revokeRemoteDevice(id: string): Promise<{ ok: true }> {
+    return this.req("DELETE", `/remote-access/devices/${encodeURIComponent(id)}`);
+  }
+  /** `DELETE /remote-access/devices` — revoke every device and replace the core key. */
+  revokeAllRemoteDevices(): Promise<{ ok: true }> {
+    return this.req("DELETE", "/remote-access/devices");
+  }
+  /** `GET /remote-access/log` — one page of the hash-chained audit log, newest first. */
+  getRemoteLog(opts: { limit?: number; beforeSeq?: number } = {}): Promise<RemoteLogResult> {
+    const q = new URLSearchParams();
+    if (opts.limit !== undefined) q.set("limit", String(opts.limit));
+    if (opts.beforeSeq !== undefined) q.set("beforeSeq", String(opts.beforeSeq));
+    const qs = q.size > 0 ? `?${q.toString()}` : "";
+    return this.req("GET", `/remote-access/log${qs}`);
   }
   /** `DELETE /remote-access` — turn remote access off. There is deliberately
    *  no CLI route that turns it on (only the app's native box can). */
@@ -625,6 +708,12 @@ export class AgetorClient {
   // ── harnesses ──────────────────────────────────────────────────────────────
   listHarnesses(): Promise<{ harnesses: Harness[]; statuses: HarnessStatus[]; stacks?: HarnessStack[]; limitStates?: HarnessLimitState[] }> {
     return this.req("GET", "/harnesses");
+  }
+  /** One harness row, with no status probes. The CLI sees its env values
+   *  redacted, so an Antigravity row's sign-in class is `antigravitySignIn`,
+   *  never read from `env`. */
+  getHarness(id: string): Promise<Harness> {
+    return this.req("GET", `/harnesses/${encodeURIComponent(id)}`);
   }
   listHarnessStacks(): Promise<{ stacks: HarnessStack[]; limitStates: HarnessLimitState[] }> {
     return this.req("GET", "/harness-stacks");
@@ -895,8 +984,10 @@ export class AgetorClient {
 
   /** `GET /tasks/:id/pipeline` — `id` is a pipeline (parent) task's id; 404
    *  unknown task, 400 the task isn't a pipeline task. Returns the parent
-   *  task (with its live `pipelineRun`) plus every hidden step task
-   *  (`pipelineParentId === id`) it has launched so far. */
+   *  task (with its live `pipelineRun`) plus, in `steps`, every hidden task
+   *  (`pipelineParentId === id`) it has launched so far: step tasks
+   *  (`pipelineStepId` set) and the helper tasks they delegated to
+   *  (`helperOfTaskId` set, `pipelineStepId` null). */
   getPipelineRun(taskId: string): Promise<{ task: Task; steps: Task[]; usage?: TaskUsageSummary | null }> {
     return this.req("GET", `/tasks/${encodeURIComponent(taskId)}/pipeline`);
   }

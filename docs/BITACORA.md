@@ -165,3 +165,25 @@ Cuando supere ~2000 líneas, archivar en `bitacora/<año>-Q<n>.md` y dejar aquí
 **Verificado:** `bun run typecheck`; tests nuevos y afectados en `src/bun/usage/linux-keyring.test.ts`, `src/bun/usage/copilot-antigravity-usage.test.ts`, `src/bun/usage/poller.test.ts`, `src/bun/orchestrator-antigravity-quota.test.ts`, `src/bun/linux-terminal.test.ts`, `src/bun/terminal-launch.test.ts`, `src/bun/core-spawn-allowlist.test.ts`, `src/bun/claudemd-citations.test.ts` y `src/bun/route-policy.test.ts`.
 
 **No verificado:** recompilación (`scripts/linux.sh build`) y prueba interactiva contra el core en ejecución (pendiente de prueba manual por Miguel antes de aprobar el PR).
+
+## 2026-12-11 — Sincronización con el upstream (alamops/agetor, diciembre)
+
+**Contexto:** el fork iba 146 commits detrás de `alamops/agetor` (base común `baaf699c`). El upstream movió SQLite a un worker, añadió revisiones de tareas y deltas, reescribió Antigravity sobre ACP y trajo Windows, dictado, Companion y una barra superior nueva. Se pidió traerlo todo en una rama aparte sin quitar nada del fork.
+
+**Hecho:**
+- merge de `upstream/main` en `chore/sync-upstream-2026-12` (sin PR), con 60 archivos en conflicto resueltos.
+- telemetría de tokens llevada a la arquitectura nueva: `db-core/run-usage.ts`, columnas `usage_*` en `db-core/runs.ts`, `usage` en tareas y deltas, aviso de fin de ejecución en `db-async.ts`.
+- migraciones del fork renumeradas a `100_run_usage` y `101_retain_run_usage`, con los ids viejos como alias.
+- `i18n.ts` del core ya no abre `db.ts`: idioma en memoria, actualizado desde la ruta de preferencias.
+- traducciones de la UI reaplicadas sobre los componentes rediseñados del upstream.
+- build: `typecheck`, `vite build` y `build:cli` compilan en Linux.
+- tests: los fallos que dejó el merge están corregidos; los demás coinciden con el upstream en este entorno, salvo 10 ligados a la decisión pendiente sobre el uso de Antigravity.
+- docs: `docs/sync-upstream-pendientes.md` con 12 puntos por decidir.
+
+**Decisiones:**
+- [MiguelRumbo] Conservar la versión del fork en cada choque y no combinar funciones parecidas: quedan en `docs/sync-upstream-pendientes.md`.
+- [Claude] Mantener activo el proveedor de uso de Antigravity del fork (endpoint de Google) hasta que decidas; el lector `agy` del upstream queda en `antigravity-usage-cli.ts`, sin conectar.
+- [Claude] Aceptar el borrado de `UsagePopover`, `UsageMeter` y `PipelineBadge`: el upstream los reemplazó y ya no tienen dónde montarse.
+
+**Descartado:**
+- Rebase sobre el upstream: reescribiría la historia del fork; se siguió el merge de la sincronización anterior (`d9394e57`).

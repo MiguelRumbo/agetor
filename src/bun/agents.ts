@@ -1,7 +1,9 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import path from "node:path";import { cursorModelArg, DEFAULT_MODEL, defaultModeFor, FX_PROVIDER_STATUS_PREFIX, FX_RECOVERY_STATUS_PREFIX, FX_SESSION_TITLE_STATUS_PREFIX, FX_USAGE_STATUS_PREFIX, HARNESS_LIMIT_STATUS_PREFIX, MODEL_EFFORT_SUPPORT, SESSION_DIED_STATUS_PREFIX, type AgentKind, type FxRecoveryPayload, type Harness, type OpencodeServerMode, type Speed } from "../shared/types.ts";
+import path from "node:path";import { antigravityModelArg, cursorModelArg, DEFAULT_MODEL, defaultModeFor, defaultModeForHarness, FX_PROVIDER_STATUS_PREFIX, FX_RECOVERY_STATUS_PREFIX, FX_SESSION_TITLE_STATUS_PREFIX, FX_USAGE_STATUS_PREFIX, HARNESS_LIMIT_STATUS_PREFIX, MODEL_EFFORT_SUPPORT, SESSION_DIED_STATUS_PREFIX, type AgentKind, type FxRecoveryPayload, type Harness, type OpencodeServerMode, type Speed } from "../shared/types.ts";
+import { normalizeAntigravityDiscovered } from "../shared/antigravity-catalog.ts";
 import { classifyHarnessLimitSignal } from "../shared/harness-limits.ts";
+import type { AutoTrustDirectory } from "./claude-prompt-screens.ts";
 import { claudeCliModelFor, claudeIdFromCliModel } from "../shared/claude-model-id.ts";
 import { EFFORT_ID_RE, effortPassesSpawnCheck } from "../shared/effort-check.ts";
 import { DISCOVERED_SPEED_KINDS } from "../shared/speed.ts";
@@ -16,14 +18,20 @@ import {
 } from "../shared/opencode.ts";
 import { compactionStatusLine } from "../shared/compaction.ts";
 import { fxRecoverySummaryLine } from "../shared/fx-recovery.ts";
-import { HANDOFF_TAG } from "../shared/pipeline.ts";
+import { DELEGATE_TAG, HANDOFF_TAG, PIPELINE_MCP_SERVER_NAME, PIPELINE_MCP_TOOLS } from "../shared/pipeline.ts";
+import { acpMcpServer, claudeMcpArgs, codexMcpArgs } from "./pipeline-mcp-registration.ts";
 import { GEMINI_PROMPT_ARGV_MAX_BYTES } from "../shared/prompt-limits.ts";
 import { attachSubagentWatcher, settleSubagentById, type SubagentWatcherHandle } from "./claude-subagents.ts";
 import {
   CLAUDE_API_ERROR_STATUS_PREFIX,
   CLAUDE_UNKNOWN_COMMAND_STATUS_PREFIX,
+  clearFakeAskQuestions,
+  clearFakePromptPane,
   encodeProjectPath,
+  jsonlPathFor,
   openContinuationRun,
+  registerFakeAskQuestions,
+  registerFakePromptPane,
   spawnClaudeViaTmux,
   toClaudeModeString,
   type ChunkHandler,
@@ -32,10 +40,21 @@ import {
 import { spawnCodexViaTmux } from "./codex-tmux.ts";
 import { createCursorMapCtx, flushCursorThinking, mapCursorEvent } from "./cursor-tmux.ts";
 import { FAKE_CURSOR_ASK_PROMPT_MARKER, spawnCursorViaAcp, spawnFakeCursorAsk } from "./cursor-acp.ts";
-import { dataDir, subagents as subagentsDb, tasks } from "./db.ts";
+import { dataDir, subagents as subagentsDb, tasks } from "./db-async.ts";
 import { FX_STEER_DROPPED_STATUS, fxRefusedStatusLine, fxSpeedNotOfferedLine, mapFxUpdate, spawnFxViaAcp, type FxLaunchOptions, type FxMode, type FxUpdateCtx } from "./fx-acp.ts";
 import { spawnGeminiViaTmux } from "./gemini-tmux.ts";
-import { spawnAntigravityViaTmux } from "./antigravity-tmux.ts";
+import {
+  FAKE_ANTIGRAVITY_PERMISSION_PROMPT_MARKER,
+  spawnAntigravityViaAcp,
+  spawnFakeAntigravity,
+  type AntigravityAcpLaunch,
+} from "./antigravity-acp.ts";
+import {
+  antigravityAcpModeId,
+  antigravityDefaultMode,
+  antigravitySignInClass,
+  type AntigravitySignInClass,
+} from "../shared/antigravity-gate.ts";
 import {
   createOpencodeLineProcessor,
   spawnOpencodeViaTmux,
@@ -48,8 +67,9 @@ import { copilotHome } from "./copilot-home.ts";
 import { claudeConfigDirFor, claudeConfigDirOverrideFor, claudeRootFor, ROOT_ENV_KEYS } from "./harness-config-root.ts";
 import { fakeCopilotScript, playFakeCopilotTurn } from "./copilot-fake.ts";
 import { copilotUsagePath, spawnCopilotViaTmux, type CopilotSubagentSink } from "./copilot-tmux.ts";
-import { answerFxPermission, registerFxPermission } from "./interactions.ts";
+import { answerFxPermission, registerFxPermission, type AskQuestion } from "./interactions.ts";
 import { gitWritableRoots } from "./worktree.ts";
+import { antigravityFallbackBin } from "./antigravity-bin.ts";
 
 export type { SpawnedAgent };
 
@@ -91,6 +111,23 @@ export interface AgentCommand {
    * `spawnCopilotViaTmux` as `stripClassicTokens`.
    */
   stripClassicTokens?: string[];
+  /**
+   * Set only by the antigravity branch. What the ACP driver needs beyond argv:
+   * the composed model id (`antigravityModelArg`; ACP does not read `--model`),
+   * the base model and effort it was composed from, the agy mode id for
+   * `session/set_mode` (null for Full access, which is the skip flag in argv),
+   * the agetor mode and the sign-in class.
+   */
+  antigravity?: {
+    modelId: string;
+    baseModel: string;
+    effort: string | null;
+    acpMode: "default" | "accept-edits" | "plan" | "auto" | null;
+    mode: string;
+    signInClass: AntigravitySignInClass;
+    /** From `AgentRunOptions.modelIsDefault`; absent when the model was picked. */
+    modelIsDefault?: true;
+  };
 }
 
 /**
@@ -151,9 +188,18 @@ export interface AgentRunOptions {
    * Extra directories the agent may also read (issue #291): one entry per
    * sibling repository worktree of a multi-repository task. Emitted as
    * `--add-dir <path>` for the kinds whose CLI supports it (claude-code,
-   * codex, copilot); every other kind ignores it and relies on the cwd.
+   * codex, copilot, antigravity); every other kind ignores it and relies on the cwd.
    */
   extraDirectories?: string[];
+  /**
+   * Claude Code only: the subset of `extraDirectories` agetor may answer
+   * Claude 2.1.326's `Adding a new directory:` trust dialog for (the task's own
+   * checkouts), present only while the "Auto-trust a task's repositories"
+   * preference is on. Set by `withTaskRepositoryRoots`; never consulted by
+   * `buildCommand` (it changes no argv byte), only forwarded to the tmux
+   * driver's boot poller.
+   */
+  autoTrustDirectories?: AutoTrustDirectory[];
   /**
    * Existing session id to resume a prior conversation on a follow-up turn.
    * For claude-code: the JSONL session uuid, resumed via `claude --resume
@@ -247,6 +293,22 @@ export interface AgentRunOptions {
    * resumes an existing session (spike A10/Q15). Every other kind ignores it.
    */
   title?: string | null;
+  /**
+   * antigravity-only: `model` is the kind's default the orchestrator filled in
+   * for a task with none stored, so the driver may fall back to the session's
+   * own model when the account doesn't offer it. A model the user picked still
+   * fails closed. Every other kind ignores it.
+   */
+  modelIsDefault?: boolean;
+  /**
+   * claude-code, codex and fx: register the `pipeline` MCP server for this
+   * launch, so a pipeline step can ask for helpers. Set only by the
+   * orchestrator's spawn choke point, after `pipelineMcpRegistration` wrote the
+   * file the kind reads the token from (`claudeConfigPath` for claude-code,
+   * `envFile` for codex; fx takes the token in its ACP session params). The
+   * token never goes in argv or env. Every other kind ignores it.
+   */
+  pipelineMcp?: { url: string; token: string; stepTaskId: string; claudeConfigPath?: string; envFile?: string };
 }
 
 // Friendly claude-code model ids (`opus-5.5`) and the exact strings the CLI
@@ -429,7 +491,7 @@ export function resolveBin(harness: Harness): string {
       override = process.env.AGETOR_FX_BIN;
       break;
     case "antigravity":
-      fallback = "agy";
+      fallback = antigravityFallbackBin();
       override = process.env.AGETOR_ANTIGRAVITY_BIN;
       break;
     case "opencode":
@@ -732,7 +794,7 @@ export function buildCommand(
     //     explicitly works too, but omitting it matches the prior
     //     behavior so the launch transcript is unchanged.
     //
-    // agetor installs no PreToolUse hook and no MCP server, so the mode
+    // agetor installs no PreToolUse hook, so the mode
     // only drives these launch flags — claude's own permission engine and
     // its TUI prompts (surfaced through the tmux pane scraper) handle every
     // tool call. claude's TUI prompts are invisible in detached tmux, so
@@ -749,6 +811,8 @@ export function buildCommand(
     }
 
     for (const dir of opts.extraDirectories ?? []) args.push("--add-dir", dir);
+    // No `--strict-mcp-config`: the user's own MCP servers stay.
+    if (opts.pipelineMcp?.claudeConfigPath) args.push(...claudeMcpArgs(opts.pipelineMcp.claudeConfigPath));
     // Speed → Fast mode, for this process only: `fastMode` in the `--settings`
     // layer (verified: `initialize` reports `fast_mode_state: "on"`), never a
     // write to the user's `~/.claude/settings.json`. Only on a model the CLI
@@ -787,6 +851,10 @@ export function buildCommand(
       if (Buffer.byteLength(prompt, "utf8") > CLAUDE_PROMPT_ARGV_MAX_BYTES) {
         deferredPrompt = prompt;
       } else {
+        // On Windows the command is a real `.exe`/`node` argv by the time it
+        // reaches psmux (windows-command.ts resolves the npm `.cmd` shim), so
+        // the prompt travels as its own argv element and never through
+        // cmd.exe parsing. Same shape as macOS.
         args.push("--", prompt);
       }
     }
@@ -898,41 +966,55 @@ export function buildCommand(
   }
 
   if (harness.kind === "antigravity") {
-    const extra = (process.env.AGETOR_ANTIGRAVITY_ARGS ?? "").split(/\s+/).filter(Boolean);
-    const args: string[] = [bin, "--output-format", "stream-json"];
-
+    // `agy acp`: one ACP child per turn (docs/architecture/harness-antigravity.md).
+    // The argv is the whole launch: no `-p`, no `--model` / `--mode` /
+    // `--conversation` / `--output-format` (ACP carries those as RPCs), no
+    // `AGETOR_ANTIGRAVITY_ARGS` passthrough, and never a Google-internal flag.
     if (!opts.model) {
       throw new Error("model is required for antigravity");
     }
-    args.push("--model", opts.model);
-
-    // Effort is encoded in the model id suffix (`gemini-3.8-flash-high`,
-    // `gemini-4-argon-low`, …) and every `MODEL_EFFORT_SUPPORT.antigravity`
-    // set is empty, so `opts.effort` is deliberately ignored here — like the
-    // gemini branch, NOT routed through `modelDeclinesEffort`, so a
-    // user-typed or discovered id still launches. Owner decision D6/D7
-    // (docs/plans/add-gemini-4-argon-grill.md); migration 065 cleared the
-    // efforts older rows had saved.
-
-    const mode = opts.mode ?? defaultModeFor(harness.kind);
-    if (mode === "auto") {
-      args.push("--dangerously-skip-permissions");
-    } else if (mode === "plan") {
-      args.push("--mode", "plan");
-    } else if (mode === "ask") {
-      args.push("--mode", "accept-edits");
+    const signInClass = antigravitySignInClass(harness);
+    const mode = opts.mode ?? antigravityDefaultMode(signInClass);
+    const acpMode = antigravityAcpModeId(mode);
+    // Fail closed on a mode agy has no equivalent for: without a
+    // `session/set_mode` it would run in whatever mode the session opens in.
+    // Full access is the one mode with no ACP id (it is the skip flag).
+    if (acpMode === null && mode !== "yolo") {
+      throw new Error(`unknown antigravity mode "${mode}"`);
     }
+    // Effort is composed into the model id suffix via `antigravityModelArg`
+    // (mirroring Cursor's `cursorModelArg`): curated or discovered `<base>-<effort>`
+    // families map `(model, effort)` to the exact id the session lists, while
+    // flat legacy ids and effort-less models (`gemini-pro-orchestrator*`) pass
+    // verbatim. The driver sends it with `session/set_model`.
+    const discoveredAntigravity = normalizeAntigravityDiscovered(getDiscoveredModels("antigravity"));
+    const discoveredRow = discoveredAntigravity.find((m) => m.id === opts.model);
+    const modelId =
+      discoveredRow && Object.keys(discoveredRow.antigravity?.effortIds ?? {}).length === 0
+        ? opts.model
+        : antigravityModelArg(opts.model, opts.effort ?? null, discoveredRow?.antigravity);
+    const effort =
+      modelId !== opts.model && modelId.startsWith(`${opts.model}-`) ? modelId.slice(opts.model.length + 1) : null;
 
-    if (opts.resumeSessionId) {
-      args.push("--conversation", opts.resumeSessionId);
-    }
+    const args: string[] = [bin, "acp"];
+    // A multi-repository task's sibling worktrees: one `--add-dir` each.
+    for (const dir of opts.extraDirectories ?? []) args.push("--add-dir", dir);
+    // Full access is the only way a permission is skipped.
+    if (mode === "yolo") args.push("--dangerously-skip-permissions");
 
-    args.push(...extra);
-
-    // End with -p so the shell wrapper in spawnAntigravityViaTmux delivers the prompt via $(cat <promptfile>)
-    args.push("-p");
-
-    return { cmd: args, env: Object.keys(env).length ? env : undefined };
+    return {
+      cmd: args,
+      env: Object.keys(env).length ? env : undefined,
+      antigravity: {
+        modelId,
+        baseModel: opts.model,
+        effort,
+        acpMode,
+        mode,
+        signInClass,
+        ...(opts.modelIsDefault ? { modelIsDefault: true as const } : {}),
+      },
+    };
   }
 
   if (harness.kind === "fx") {
@@ -1192,6 +1274,8 @@ export function buildCommand(
     }
 
     for (const dir of opts.extraDirectories ?? []) args.push("--add-dir", dir);
+    // Only with the env file that carries the token the server asks for.
+    if (opts.pipelineMcp?.envFile) args.push(...codexMcpArgs(opts.pipelineMcp.url));
     args.push(...extra);
 
     // Multi-turn: parent flags MUST precede the `resume` subcommand (codex
@@ -1321,11 +1405,11 @@ export function opencodeDriverHooks(a: {
   const { taskId, runId, harness, cwd, major, standalone } = a;
   return {
     onSubagent: (notice) => {
-      try {
-        registerOpencodeSubagent({ taskId, runId, notice });
-      } catch (err) {
+      // The driver's hook is synchronous; the row write is queued per task, so a
+      // later refresh of the task's rows (`beforeSettle`) sees it.
+      registerOpencodeSubagent({ taskId, runId, notice }).catch((err: unknown) => {
         console.warn(`[agetor] opencode: couldn't register subagent ${notice.childSessionId} for task ${taskId}:`, err);
-      }
+      });
     },
     beforeSettle: async () => {
       const env = harnessEnv(harness);
@@ -1397,6 +1481,90 @@ export const FAKE_CLAUDE_LIMIT_PANE_PROMPT_MARKER = "__agetor_fake_claude_limit_
  *  column flip must NOT pre-empt a stacked swap. */
 export const FAKE_CLAUDE_API_LIMIT_PROMPT_MARKER = "__agetor_fake_claude_api_limit__";
 export const FAKE_CODEX_LIMIT_PROMPT_MARKER = "__agetor_fake_codex_limit__";
+
+/**
+ * Enter-only / OAuth-code card seams (docs/plans/claude-enter-to-confirm-
+ * prompts.md T13). The fake claude turn registers a fake pane
+ * (`registerFakePromptPane`, claude-tmux.ts, honoured only under
+ * `AGETOR_CLAUDE_DRIVER=fake`) that goes through the SAME matcher chain the real
+ * scraper uses, so an e2e drives the real answer route, its closed allow-list,
+ * the matcher and the card. The turn is held until the card is answered:
+ *
+ * - `ENTER`: the pane is the binary-shaped `Login successful. Press Enter to
+ *   continue…`. An `Enter` key clears the pane and completes the turn with the
+ *   assistant text `continued`.
+ * - `PASTE_CODE`: the pane is the OAuth `Paste code here if prompted >` screen.
+ *   The typed text then `Enter` completes the turn with `code received (<n>
+ *   chars)`; the code itself is never emitted anywhere.
+ *
+ * Like every other marker these ride `task.prompt`, since the fixture backend's
+ * env is fixed per worker.
+ */
+export const FAKE_CLAUDE_ENTER_PROMPT_MARKER = "__agetor_fake_claude_enter_prompt__";
+export const FAKE_CLAUDE_PASTE_CODE_PROMPT_MARKER = "__agetor_fake_claude_paste_code__";
+
+/**
+ * Fake Claude question card (plan docs/plans/claude-answer-notes.md, T7): Claude's
+ * native AskUserQuestion modal needs a real tmux pane, which e2e does not have, so
+ * this marker registers a REAL `scraper` card (`registerFakeAskQuestions`) and
+ * holds the turn until the real answer route answers it. `driveAskAnswers` hands
+ * the plan it would have typed to the fake instead of tmux; the turn then emits
+ * `ask steps: <JSON>` as an assistant message and ends, so an e2e can assert the
+ * exact key and text sequence. Honoured only under `AGETOR_CLAUDE_DRIVER=fake`.
+ *
+ * `__agetor_fake_claude_ask__` is one ordinary single-choice question
+ * (Red / Green / Blue). Suffixes, in any order: `:preview` makes it the preview
+ * layout (options with previews, no Type row, so a note goes to claude's own
+ * notes field), `:multi` a multiple-choice question, `:two` a preview question
+ * followed by an ordinary one, and `:fail` makes the FIRST drive answer
+ * `"notes-abort"` (the answer is saved to the Messages tray and nothing is sent),
+ * after which the same questions are registered again, as the scraper would.
+ */
+export const FAKE_CLAUDE_ASK_PROMPT_MARKER = "__agetor_fake_claude_ask__";
+const FAKE_CLAUDE_ASK_RE = new RegExp(`${FAKE_CLAUDE_ASK_PROMPT_MARKER}((?::(?:preview|multi|two|fail))*)`);
+const FAKE_ASK_REREGISTER_MS = 400;
+
+function fakeClaudeAskQuestions(flags: Set<string>): AskQuestion[] {
+  const ordinary: AskQuestion = {
+    question: "Which color?",
+    header: "Color",
+    multiSelect: false,
+    options: [
+      { label: "Red", description: "A warm color" },
+      { label: "Green", description: "A natural color" },
+      { label: "Blue", description: "A cool color" },
+    ],
+    hasTypeRow: true,
+  };
+  const preview: AskQuestion = {
+    question: "Which layout do you prefer?",
+    header: "Layout",
+    multiSelect: false,
+    options: [
+      { label: "Sidebar", preview: "+------+-----------+\n| Nav  | Content   |\n+------+-----------+" },
+      { label: "Topbar", preview: "+------------------+\n| Nav              |\n| Content          |\n+------------------+" },
+      { label: "Tabs", preview: "+--+--+--+\n|A |B |C |\n+--+--+--+" },
+    ],
+    hasTypeRow: false,
+  };
+  const multi: AskQuestion = {
+    question: "Which toppings?",
+    header: "Toppings",
+    multiSelect: true,
+    options: [{ label: "Ham" }, { label: "Egg" }, { label: "Cheese" }],
+    hasTypeRow: true,
+  };
+  if (flags.has("two")) return [preview, ordinary];
+  if (flags.has("multi")) return [multi];
+  if (flags.has("preview")) return [preview];
+  return [ordinary];
+}
+
+const FAKE_ENTER_ONLY_PANE = "\n Login successful. Press Enter to continue…\n";
+const FAKE_PASTE_CODE_PANE =
+  "\n Browser didn't open? Use the url below to sign in\n\n"
+  + " https://claude.ai/oauth/authorize?code=true&client_id=00000000-0000-0000-0000-000000000000\n\n"
+  + " Paste code here if prompted > \n";
 
 /** Per-task turn counter for the fake failover scenario. Stamped so a
  *  long-lived test process can prune entries for tasks no longer in play — the
@@ -1557,9 +1725,8 @@ const FAKE_CLAUDE_HANDOFF_SUFFIX_RE = new RegExp(`${FAKE_CLAUDE_HANDOFF_PROMPT_M
  * `completed`, and only THEN emits the handoff and resolves the turn (the
  * orchestrator's `subagents.hasRunning` hold would otherwise keep the step
  * `running` past the turn). The optional `[<description>]` sets the row's
- * `description` — the run view attributes a live subagent to a configured
- * persona by name (`matchSubagentToProfile`), so a test names the persona
- * there: `__agetor_fake_claude_subagent__:4500[Helper One: review tests]`.
+ * `description`, which names its tab in the run panel:
+ * `__agetor_fake_claude_subagent__:4500[Helper One: review tests]`.
  * Exported for `e2e/pipelines-run.spec.ts`, which keeps a literal copy.
  */
 export const FAKE_CLAUDE_SUBAGENT_PROMPT_MARKER = "__agetor_fake_claude_subagent__";
@@ -1643,9 +1810,8 @@ function parseFakeRealWatcherMarker(prompt: string): FakeRealWatcherSpec | null 
 /** The CURRENT turn's prompt when it carries the marker, else the task's own
  *  stored (turn-1) prompt when THAT does — the same fallback
  *  `resolveFakeHandoffPromptSource` uses, for the marker-less follow-up turn. */
-function resolveFakeRealWatcherSpec(taskId: string, prompt: string): FakeRealWatcherSpec | null {
+function resolveFakeRealWatcherSpec(prompt: string, stored: string | undefined): FakeRealWatcherSpec | null {
   if (prompt.includes(FAKE_CLAUDE_REAL_WATCHER_PROMPT_MARKER)) return parseFakeRealWatcherMarker(prompt);
-  const stored = tasks.get(taskId)?.prompt;
   return stored && stored.includes(FAKE_CLAUDE_REAL_WATCHER_PROMPT_MARKER) ? parseFakeRealWatcherMarker(stored) : null;
 }
 /** Filesystem-safe form of a task id (a uuid in practice) — the paths below
@@ -1724,7 +1890,7 @@ async function writeFakeRealWatcherFixture(
       path.join(paths.subagentsDir, `agent-${agentId}.meta.json`),
       JSON.stringify({ agentType: "general-purpose", description: `Fake real-watcher subagent ${i}`, toolUseId, spawnDepth: 1 }),
     );
-    subagentsDb.insertIfAbsent({
+    await subagentsDb.insertIfAbsent({
       id: agentId,
       taskId,
       runId,
@@ -1768,9 +1934,8 @@ function lastFakeHandoffSuffix(prompt: string): string | null {
  * `null` when neither carries the marker at all, i.e. this isn't a handoff
  * scenario.
  */
-function resolveFakeHandoffPromptSource(taskId: string, prompt: string): string | null {
+function resolveFakeHandoffPromptSource(prompt: string, stored: string | undefined): string | null {
   if (prompt.includes(FAKE_CLAUDE_HANDOFF_PROMPT_MARKER)) return prompt;
-  const stored = tasks.get(taskId)?.prompt;
   if (stored && stored.includes(FAKE_CLAUDE_HANDOFF_PROMPT_MARKER)) return stored;
   return null;
 }
@@ -2123,10 +2288,9 @@ const FAKE_FX_STEER_DEFAULT_HOLD_MS = 4000;
 /** The steer scenario this spawn runs, from the current prompt or (for a
  *  marker-less follow-up) the task's stored prompt; `null` when neither
  *  carries a well-formed `:absorbed`/`:dropped` marker. */
-function resolveFakeFxSteerMode(taskId: string, prompt: string): "absorbed" | "dropped" | null {
+function resolveFakeFxSteerMode(prompt: string, stored: string | undefined): "absorbed" | "dropped" | null {
   const own = FAKE_FX_STEER_SUFFIX_RE.exec(prompt);
   if (own) return own[1] as "absorbed" | "dropped";
-  const stored = tasks.get(taskId)?.prompt;
   const fromStored = stored ? FAKE_FX_STEER_SUFFIX_RE.exec(stored) : null;
   return fromStored ? (fromStored[1] as "absorbed" | "dropped") : null;
 }
@@ -2459,14 +2623,14 @@ export const FAKE_CLAUDE_PR_PROPOSAL_PROMPT_MARKER = "__agetor_fake_claude_pr_pr
  * for, with its branch placeholders resolved from the task row, or `null` when
  * the template is missing or isn't valid base64url UTF-8. Exported for tests.
  */
-export function renderFakePrProposalReply(taskId: string, prompt: string): string | null {
+export async function renderFakePrProposalReply(taskId: string, prompt: string): Promise<string | null> {
   const m = new RegExp(`${FAKE_CLAUDE_PR_PROPOSAL_PROMPT_MARKER}:([A-Za-z0-9_-]+)`).exec(prompt);
   if (!m) return null;
   const encoded = m[1]!;
   const template = Buffer.from(encoded, "base64url").toString("utf8");
   // Buffer's base64url decoder is lenient; a lossless round trip proves it was valid.
   if (!template || Buffer.from(template, "utf8").toString("base64url") !== encoded.replace(/=+$/, "")) return null;
-  const task = tasks.get(taskId);
+  const task = await tasks.get(taskId);
   return template.replace(/\{\{branch(?::([^}]+))?\}\}/g, (whole, repo: string | undefined) => {
     if (repo === undefined) return task?.branch ?? whole;
     const entry = task?.repositories?.find((r) => r.name === repo);
@@ -2587,6 +2751,93 @@ const FAKE_CLAUDE_LONG_REPLY_MAX_COUNT = 5000;
 export const FAKE_CLAUDE_DONE_REJECT_PROMPT_MARKER = "__agetor_fake_claude_done_reject__";
 
 /**
+ * Delegation scenario, block channel: `__agetor_fake_claude_delegate__[<persona>:<task>]`.
+ * The turn whose prompt carries it ends with a `<delegate>` block asking for one
+ * helper per marker (identical ones collapse); every later turn of that task
+ * (the results turn) ends with a terminal handoff. Checked ahead of the hang and
+ * handoff markers, so a `<task>` may carry either one for its helper. Works for
+ * every kind that shares this fake. `<task>` may hold balanced `[...]`.
+ */
+export const FAKE_CLAUDE_DELEGATE_PROMPT_MARKER = "__agetor_fake_claude_delegate__";
+/** Same grammar and results turn as {@link FAKE_CLAUDE_DELEGATE_PROMPT_MARKER},
+ *  but the first turn calls the `delegate` tool on the launch's registered MCP
+ *  server (`opts.pipelineMcp`) with its token. Fails the run when the launch
+ *  registered none or the call is refused. */
+export const FAKE_CLAUDE_MCP_DELEGATE_PROMPT_MARKER = "__agetor_fake_claude_mcp_delegate__";
+/** The turn stays open until it is stopped: a helper for the cascade tests. */
+export const FAKE_HELPER_HANG_MARKER = "__agetor_fake_helper_hang__";
+
+/** Every `<marker>[<persona>:<task>]` in `prompt`. */
+function parseFakeDelegateRequests(prompt: string, marker: string): { persona: string; task: string }[] {
+  const out = new Map<string, { persona: string; task: string }>();
+  const open = `${marker}[`;
+  for (let at = prompt.indexOf(open); at !== -1; at = prompt.indexOf(open, at + open.length)) {
+    const start = at + open.length;
+    let depth = 1;
+    let end = start;
+    for (; end < prompt.length; end++) {
+      if (prompt[end] === "[") depth++;
+      else if (prompt[end] === "]" && --depth === 0) break;
+    }
+    if (depth !== 0) continue;
+    const inner = prompt.slice(start, end);
+    const colon = inner.indexOf(":");
+    if (colon === -1) continue;
+    const persona = inner.slice(0, colon).trim();
+    const task = inner.slice(colon + 1).trim();
+    if (persona && task) out.set(inner, { persona, task });
+  }
+  return [...out.values()];
+}
+
+type FakeDelegateTurn =
+  | { phase: "delegate"; channel: "block" | "mcp"; requests: { persona: string; task: string }[] }
+  | { phase: "results" };
+
+/** Which half of the delegation scenario this turn is: the one carrying the
+ *  marker delegates, a marker-less follow-up of the same task hands off. */
+function resolveFakeDelegateTurn(prompt: string, stored: string | undefined): FakeDelegateTurn | null {
+  const markers = [
+    { marker: FAKE_CLAUDE_DELEGATE_PROMPT_MARKER, channel: "block" as const },
+    { marker: FAKE_CLAUDE_MCP_DELEGATE_PROMPT_MARKER, channel: "mcp" as const },
+  ];
+  for (const { marker, channel } of markers) {
+    const requests = parseFakeDelegateRequests(prompt, marker);
+    if (requests.length > 0) return { phase: "delegate", channel, requests };
+  }
+  return markers.some(({ marker }) => stored?.includes(`${marker}[`)) ? { phase: "results" } : null;
+}
+
+/** The fake agent's own MCP `tools/call delegate`. Resolves with the tool's
+ *  text; throws when the server or the tool refuses. */
+async function callFakeDelegateTool(
+  mcp: { url: string; token: string },
+  requests: { persona: string; task: string }[],
+): Promise<string> {
+  const res = await fetch(mcp.url, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${mcp.token}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: PIPELINE_MCP_TOOLS.delegate.name, arguments: { requests } },
+    }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  const body = (await res.json().catch(() => null)) as
+    | { result?: { content?: { text?: string }[]; isError?: boolean }; error?: { message?: string } }
+    | null;
+  const text = body?.result?.content?.[0]?.text ?? body?.error?.message ?? "no reply";
+  if (!res.ok || !body?.result || body.result.isError) throw new Error(`HTTP ${res.status}: ${text}`);
+  return text;
+}
+
+/**
  * A real, valid 1×1 transparent PNG (not just arbitrary bytes with a `.png`
  * extension) — small, but enough for `/files/preview` and an `<img>` tile to
  * actually decode and render it. Module-scope so both the sent-files and the
@@ -2596,7 +2847,7 @@ export const FAKE_CLAUDE_DONE_REJECT_PROMPT_MARKER = "__agetor_fake_claude_done_
 const FAKE_PNG_1X1_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
-function makeFakeAgent(
+async function makeFakeAgent(
   taskId: string,
   prompt: string,
   onChunk: ChunkHandler,
@@ -2616,8 +2867,12 @@ function makeFakeAgent(
     configDir?: string | null;
     onSessionId?: (id: string) => void;
     resumeSessionId?: string | null;
+    pipelineMcp?: AgentRunOptions["pipelineMcp"];
   } = {},
-): SpawnedAgent {
+): Promise<SpawnedAgent> {
+  // The task's stored (turn-1) prompt, read once: the marker resolvers below
+  // fall back to it for a marker-less follow-up turn (they stay synchronous).
+  const storedPrompt = (await tasks.get(taskId))?.prompt;
   const record: string[] = [`spawn:${prompt}`];
   // Record the cwd so integration tests can prove a multi-repository task
   // spawns at the workspace root (issue #291).
@@ -2632,6 +2887,11 @@ function makeFakeAgent(
   // `SQLITE_CONSTRAINT_FOREIGNKEY` against the cascade-deleted row.
   const timers: ReturnType<typeof setTimeout>[] = [];
   const after = (ms: number, fn: () => void) => { timers.push(setTimeout(fn, ms)); };
+  // `after`, but the callback also waits for `gate` (an async DB insert a
+  // scenario started earlier), so the row exists before what depends on it runs.
+  const afterGated = (ms: number, gate: Promise<unknown>, fn: () => void | Promise<void>) => {
+    after(ms, () => { void gate.then(fn).catch((e: unknown) => { console.error("[agents] fake driver callback failed", e); }); });
+  };
   // Set only by the AGETOR_FAKE_FX_PERMISSION scenario below — `kill()`
   // needs it to settle a still-open card the same way `dropFxSession` →
   // `settleFx` does in the real driver (see interactions.ts's "Settlement
@@ -2645,6 +2905,8 @@ function makeFakeAgent(
   // `kill()` returns, since `answerFxPermission` there just settles the
   // registry entry — it doesn't synchronously flush this driver's `.then`).
   let killed = false;
+  // Read once, ahead of the branch chain below.
+  const delegateTurn = resolveFakeDelegateTurn(prompt, storedPrompt);
   // Set only by the FAKE_CLAUDE_REAL_WATCHER scenario: the real watcher this
   // turn attached, so `kill()` (Stop/delete) can detach it.
   let realWatcherHandle: SubagentWatcherHandle | undefined;
@@ -2716,7 +2978,9 @@ function makeFakeAgent(
       // (review R-S15).
       const signal = classifyHarnessLimitSignal(fakeOpts.kind ?? "claude-code", {
         text: fakeOpts.kind === "codex"
-          ? "You've hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at 3:00 PM."
+          // The reset time is a test seam: a fixed "3:00 PM" is unparseable
+          // (a just-passed time reads as null) for an hour after 3 PM local.
+          ? `You've hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at ${process.env.AGETOR_FAKE_CODEX_LIMIT_RESET ?? "3:00 PM"}.`
           : "Usage limit reached · continuing automatically when it resets",
       });
       if (!signal) {
@@ -2783,13 +3047,13 @@ function makeFakeAgent(
       );
     });
     after(resolveDelayMs, () => { resolveDone(0); });
-  } else if (resolveFakeRealWatcherSpec(taskId, prompt) !== null) {
+  } else if (resolveFakeRealWatcherSpec(prompt, storedPrompt) !== null) {
     // Test hook: attach the REAL subagent watcher over real on-disk
     // transcripts — see FAKE_CLAUDE_REAL_WATCHER_PROMPT_MARKER's doc comment
     // for the layout, the turn-1-vs-later split and why it exists. Checked
     // ahead of the handoff scenario (and every marker below) so it wins when
     // a prompt carries more than one marker.
-    const realWatcherSpec = resolveFakeRealWatcherSpec(taskId, prompt) as FakeRealWatcherSpec;
+    const realWatcherSpec = resolveFakeRealWatcherSpec(prompt, storedPrompt) as FakeRealWatcherSpec;
     const rwPaths = fakeRealWatcherPaths(fakeOpts.cwd ?? process.cwd(), taskId);
     after(5, () => {
       void (async () => {
@@ -2798,7 +3062,7 @@ function makeFakeAgent(
           // Turn 1 == the fake session's main JSONL doesn't exist yet. Stateless
           // (survives a process restart) and needs no per-task counter.
           if (!existsSync(rwPaths.jsonlPath)) {
-            const rowRunId = fakeOpts.runId ?? tasks.get(taskId)?.runId ?? null;
+            const rowRunId = fakeOpts.runId ?? (await tasks.get(taskId))?.runId ?? null;
             await writeFakeRealWatcherFixture(taskId, rowRunId, realWatcherSpec, rwPaths);
           }
           if (killed) return;
@@ -2828,7 +3092,55 @@ function makeFakeAgent(
         }
       })();
     });
-  } else if (resolveFakeHandoffPromptSource(taskId, prompt) !== null) {
+  } else if (delegateTurn?.phase === "delegate" && delegateTurn.channel === "block") {
+    // See FAKE_CLAUDE_DELEGATE_PROMPT_MARKER. Ahead of the hang and handoff
+    // branches: a delegated task may carry their markers for its helper.
+    const body = JSON.stringify({ requests: delegateTurn.requests });
+    after(5, () => onChunk("assistant", `Delegating.\n<${DELEGATE_TAG}>\n${body}\n</${DELEGATE_TAG}>`));
+    after(30, () => {
+      onChunk("status", "turn complete");
+      resolveDone(0);
+    });
+  } else if (delegateTurn?.phase === "delegate") {
+    // See FAKE_CLAUDE_MCP_DELEGATE_PROMPT_MARKER.
+    const { requests } = delegateTurn;
+    const mcp = fakeOpts.pipelineMcp;
+    after(5, () => {
+      void (async () => {
+        try {
+          if (!mcp) throw new Error("this launch registered no pipeline server");
+          onChunk(
+            "tool_use",
+            JSON.stringify({ id: "fake-delegate-1", name: `mcp__${PIPELINE_MCP_SERVER_NAME}__${PIPELINE_MCP_TOOLS.delegate.name}`, input: { requests }, serverSide: false }),
+            `fake-delegate-tu-${fakeOpts.runId ?? taskId}`,
+          );
+          const reply = await callFakeDelegateTool(mcp, requests);
+          if (killed) return;
+          onChunk(
+            "tool_result",
+            JSON.stringify({ toolUseId: "fake-delegate-1", content: reply, isError: false }),
+            `fake-delegate-tr-${fakeOpts.runId ?? taskId}`,
+          );
+          onChunk("assistant", "Delegated; waiting for the helpers.");
+          onChunk("status", "turn complete");
+          resolveDone(0);
+        } catch (e) {
+          if (killed) return;
+          onChunk("stderr", `fake delegate call failed: ${(e as Error).message}`);
+          resolveDone(1);
+        }
+      })();
+    });
+  } else if (delegateTurn?.phase === "results") {
+    after(5, () => onChunk("assistant", fakeTerminalHandoffText("fake summary after delegation")));
+    after(30, () => {
+      onChunk("status", "turn complete");
+      resolveDone(0);
+    });
+  } else if (prompt.includes(FAKE_HELPER_HANG_MARKER) || storedPrompt?.includes(FAKE_HELPER_HANG_MARKER)) {
+    // See FAKE_HELPER_HANG_MARKER: only `kill()` below resolves this turn.
+    after(5, () => onChunk("status", "fake: working until stopped"));
+  } else if (resolveFakeHandoffPromptSource(prompt, storedPrompt) !== null) {
     // Test hook: simulate a pipeline step's turn ending with a `<handoff>`
     // block (see docs/plans/pipelines.md D3, `src/shared/pipeline.ts`'s
     // `parseHandoff`) so `pipeline-runner.test.ts` can drive the runner's
@@ -2862,7 +3174,7 @@ function makeFakeAgent(
     // resolved" — lets a test (`cancelRun`/`cancelPipelineRun` mid-step)
     // reliably fire a Stop while the step is still genuinely `running`.
     // Defaults to 30ms, same as this branch's original fixed delay.
-    const handoffPromptSource = resolveFakeHandoffPromptSource(taskId, prompt) as string;
+    const handoffPromptSource = resolveFakeHandoffPromptSource(prompt, storedPrompt) as string;
     const turn = bumpFakeHandoffTurn(taskId);
     const suffix = resolveFakeHandoffTurnSuffix(lastFakeHandoffSuffix(handoffPromptSource), turn);
     // A `FAKE_CLAUDE_SUBAGENT_PROMPT_MARKER` in the same source prompt (turn
@@ -2877,9 +3189,13 @@ function makeFakeAgent(
     // A `FAKE_CLAUDE_PR_PROPOSAL_PROMPT_MARKER` in the same source prompt
     // (turn 1 only) prints its PR proposal ahead of the handoff, so a
     // pipeline step can propose PRs the way a real Commit & push step does.
-    const prProposalReply = turn <= 1 ? renderFakePrProposalReply(taskId, handoffPromptSource) : null;
+    const prProposalReply = turn <= 1 ? await renderFakePrProposalReply(taskId, handoffPromptSource) : null;
     after(5, () => onChunk("status", "fake: working"));
     if (prProposalReply !== null) after(6, () => onChunk("assistant", prProposalReply));
+    let subagentInsertDone: () => void = () => undefined;
+    const subagentInserted = subagentSpec
+      ? new Promise<void>((resolveInsert) => { subagentInsertDone = resolveInsert; })
+      : Promise.resolve();
     if (subagentSpec) {
       // Keyed on the RUN (same reasoning as the Monitor scenario's id):
       // `insertIfAbsent` is INSERT OR IGNORE, so a task-keyed id would
@@ -2896,7 +3212,9 @@ function makeFakeAgent(
           }),
           "fake-subagent-1-tu",
         );
-        subagentsDb.insertIfAbsent({
+        // The insert is async: the settle and the handoff below wait for it, so
+        // the row exists before the settle runs and the orchestrator's hold sees it.
+        void subagentsDb.insertIfAbsent({
           id: subagentId,
           taskId,
           runId: fakeOpts.runId ?? null,
@@ -2909,11 +3227,11 @@ function makeFakeAgent(
           status: "running",
           startedAt: Date.now(),
           endedAt: null,
-        });
+        }).catch((e: unknown) => { console.error("[agents] fake subagent insert failed", e); }).finally(() => { subagentInsertDone(); });
         record.push(`subagent:spawned:${subagentId}`);
       });
-      after(8 + subagentSpec.runMs, () => {
-        settleSubagentById(subagentId, "completed", "receipt");
+      afterGated(8 + subagentSpec.runMs, subagentInserted, async () => {
+        await settleSubagentById(subagentId, "completed", "receipt");
         onChunk(
           "tool_result",
           JSON.stringify({ toolUseId: "fake-subagent-1", content: "delegated part done", isError: false }),
@@ -2922,7 +3240,7 @@ function makeFakeAgent(
         record.push(`subagent:settled:${subagentId}`);
       });
     }
-    after(subagentSpec ? subagentSpec.runMs + 30 : Math.min(20, resolveDelayMs - 10), () => {
+    afterGated(subagentSpec ? subagentSpec.runMs + 30 : Math.min(20, resolveDelayMs - 10), subagentInserted, () => {
       if (
         suffix === "missing"
         || ((suffix === "continue-then-done" || suffix === "continue-overlap") && turn <= 1)
@@ -3087,6 +3405,8 @@ function makeFakeAgent(
     // of the marker prompt) and silently degrade to a plain fake turn with no
     // hold. Same reasoning as `fakePlanCallCounter` in the cursor fake.
     const monitorId = `fake-monitor-${fakeOpts.runId ?? taskId}`;
+    let monitorInsertDone: () => void = () => undefined;
+    const monitorInserted = new Promise<void>((resolveInsert) => { monitorInsertDone = resolveInsert; });
     after(5, () => {
       onChunk(
         "tool_use",
@@ -3112,7 +3432,7 @@ function makeFakeAgent(
       // The real discovery path (claude-subagents.ts) would insert this row
       // off the same two lines just emitted above; this fake driver writes
       // no JSONL for that watcher to tail, so it inserts directly.
-      subagentsDb.insertIfAbsent({
+      void subagentsDb.insertIfAbsent({
         id: monitorId,
         taskId,
         runId: fakeOpts.runId ?? null,
@@ -3125,22 +3445,24 @@ function makeFakeAgent(
         status: "running",
         startedAt: Date.now(),
         endedAt: null,
-      });
+      }).catch((e: unknown) => { console.error("[agents] fake monitor insert failed", e); }).finally(() => { monitorInsertDone(); });
       record.push(`monitor:armed:${monitorId}`);
     });
-    after(12, () => {
+    // The row's insert is async: the turn's end (which the orchestrator's hold
+    // predicate reads) and the settle wait for it.
+    afterGated(12, monitorInserted, () => {
       onChunk("assistant", "Armed a monitor; waiting for events.");
       onChunk("status", "turn complete");
       resolveDone(0);
     });
-    after(settleMs, () => {
+    afterGated(settleMs, monitorInserted, async () => {
       // Mirrors the live path's receipt settle
       // (`setBackgroundTaskSettledHandler` → `settleSubagentById(id,
       // "completed", "receipt")`) that fires when a `<task-notification>`
       // carries the monitor's terminal event — this is what flips
       // `subagents.hasRunning(taskId)` false and releases the orchestrator's
       // hold, moving the card from `running` to `review`.
-      settleSubagentById(monitorId, "completed", "receipt");
+      await settleSubagentById(monitorId, "completed", "receipt");
       record.push(`monitor:settled:${monitorId}`);
     });
   } else if (
@@ -3164,7 +3486,7 @@ function makeFakeAgent(
   } else if (
     fakeOpts.kind === "fx"
     && fakeOpts.continueRecovery !== true
-    && resolveFakeFxSteerMode(taskId, prompt) !== null
+    && resolveFakeFxSteerMode(prompt, storedPrompt) !== null
   ) {
     // Test hook: fx 0.0.14 mid-turn steering — see FAKE_FX_STEER_PROMPT_MARKER's
     // doc comment. The turn holds so a follow-up can arrive while it runs;
@@ -3174,7 +3496,7 @@ function makeFakeAgent(
     // real driver's cancel and `dropFxSession` paths — a tick later, since
     // the real drop arrives asynchronously after the kill too — but emits no
     // status chunk, since a kill can land after a deleted run's row is gone.
-    const steerMode = resolveFakeFxSteerMode(taskId, prompt) as "absorbed" | "dropped";
+    const steerMode = resolveFakeFxSteerMode(prompt, storedPrompt) as "absorbed" | "dropped";
     const steered: string[] = [];
     let steerSettled = false;
     steer = (line) => {
@@ -3405,7 +3727,7 @@ function makeFakeAgent(
     after(5, () => {
       onChunk(
         "assistant",
-        `Here are the screenshots.\n\n![Absolute shot](${mdImageDir}/shot.png)\n\n![Relative shot](agetor-md-images/shot.png)\n\n![Missing shot](${mdImageDir}/missing.png)\n\n![The report](${mdImageDir}/report.pdf)`,
+        `Here are the screenshots.\n\n![Absolute shot](${path.join(mdImageDir, "shot.png")})\n\n![Relative shot](agetor-md-images/shot.png)\n\n![Missing shot](${path.join(mdImageDir, "missing.png")})\n\n![The report](${path.join(mdImageDir, "report.pdf")})`,
       );
     });
     after(10, () => {
@@ -3416,7 +3738,7 @@ function makeFakeAgent(
     // Test hook: see FAKE_CLAUDE_PR_PROPOSAL_PROMPT_MARKER's doc comment. The
     // reply goes out as one `assistant` chunk: proposals are read from the
     // assistant stream only, and the generic fake turn prints on stdout.
-    const reply = renderFakePrProposalReply(taskId, prompt);
+    const reply = await renderFakePrProposalReply(taskId, prompt);
     after(5, () => {
       if (reply === null) onChunk("status", "fake pr proposal: bad template");
       else onChunk("assistant", reply);
@@ -3445,6 +3767,53 @@ function makeFakeAgent(
       onChunk("status", "turn complete");
       resolveDone(0);
     });
+  } else if (
+    fakeOpts.kind !== "codex"
+    && (prompt.includes(FAKE_CLAUDE_ENTER_PROMPT_MARKER) || prompt.includes(FAKE_CLAUDE_PASTE_CODE_PROMPT_MARKER))
+  ) {
+    // Held until the card is answered; see the marker constants' doc comment.
+    const wantsCode = prompt.includes(FAKE_CLAUDE_PASTE_CODE_PROMPT_MARKER);
+    const typed: string[] = [];
+    const finish = (): void => {
+      if (killed) return;
+      clearFakePromptPane(taskId);
+      onChunk("assistant", wantsCode ? `code received (${typed.join("").length} chars)` : "continued");
+      onChunk("status", "turn complete");
+      resolveDone(0);
+    };
+    after(20, () => {
+      void registerFakePromptPane(taskId, {
+        text: wantsCode ? FAKE_PASTE_CODE_PANE : FAKE_ENTER_ONLY_PANE,
+        onKeys: (keys) => {
+          for (const key of keys) {
+            if (key === "Enter") finish();
+            else typed.push(key); // the OAuth code text: counted, never emitted
+          }
+        },
+      }).catch((err: unknown) => console.warn("[agetor] fake prompt pane failed:", err));
+    });
+  } else if (fakeOpts.kind !== "codex" && FAKE_CLAUDE_ASK_RE.test(prompt)) {
+    // Held until the card is answered; see FAKE_CLAUDE_ASK_PROMPT_MARKER's doc comment.
+    const flags = new Set((FAKE_CLAUDE_ASK_RE.exec(prompt)![1] ?? "").split(":").filter(Boolean));
+    const questions = fakeClaudeAskQuestions(flags);
+    let failOnce = flags.has("fail");
+    const register = (): void => {
+      void registerFakeAskQuestions(taskId, questions, (plan) => {
+        if (failOnce) {
+          failOnce = false;
+          timers.push(setTimeout(() => { if (!killed) register(); }, FAKE_ASK_REREGISTER_MS));
+          return "notes-abort";
+        }
+        clearFakeAskQuestions(taskId);
+        if (!killed) {
+          onChunk("assistant", `ask steps: ${JSON.stringify(plan.steps)}`);
+          onChunk("status", "turn complete");
+          resolveDone(0);
+        }
+        return true;
+      }, () => !killed).catch((err: unknown) => console.warn("[agetor] fake ask card failed:", err));
+    };
+    after(20, register);
   } else if (prompt.includes(FAKE_CLAUDE_DONE_REJECT_PROMPT_MARKER)) {
     // Test hook: reject `done` (see FAKE_CLAUDE_DONE_REJECT_PROMPT_MARKER's
     // doc comment). The orchestrator has already echoed the prompt by now;
@@ -3677,6 +4046,8 @@ function makeFakeAgent(
       // (clearTimeout on an elapsed timer, resolveDone on an already-settled
       // promise).
       for (const t of timers) clearTimeout(t);
+      clearFakePromptPane(taskId);
+      clearFakeAskQuestions(taskId);
       realWatcherHandle?.detach();
       realWatcherHandle = undefined;
       // Mirror the real fx driver's settlement discipline: a still-open
@@ -4093,6 +4464,15 @@ function makeFakeOpencodeAgent(
   return inst;
 }
 
+/** What `spawnAgent` hands back. */
+export type LaunchedAgent = SpawnedAgent & {
+  /**
+   * antigravity-only: the driver's steer, which answers once `agy` has taken
+   * the text. Kept apart from `SpawnedAgent.steer`, fx's synchronous one.
+   */
+  steerAcked?: (line: string) => Promise<boolean>;
+};
+
 export interface SpawnAgentArgs {
   taskId: string;
   /** The run row this spawn belongs to. Used by the codex driver to key its
@@ -4129,6 +4509,13 @@ export interface SpawnAgentArgs {
    * this sink so it shows up as a subagent tab. Other kinds ignore it.
    */
   copilotSubagents?: CopilotSubagentSink;
+  /**
+   * antigravity-only: what the orchestrator lends the ACP driver — the question
+   * card awaiter, the tier read, the subagent reports and the steers a turn
+   * ended without taking. Forwarded to `AntigravityAcpLaunch`; every other kind
+   * ignores it.
+   */
+  antigravityHooks?: Pick<AntigravityAcpLaunch, "onQuestion" | "onTier" | "onSubagent" | "onSteerDropped">;
   /**
    * opencode-only, required for a server-transport turn (OpenCode 2.x): what the
    * orchestrator lends the driver. `isBusy` says whether a turn or an open card
@@ -4169,6 +4556,7 @@ export function buildFxLaunchOptions(args: SpawnAgentArgs, built: AgentCommand):
     speed: opts.speed ?? null,
     profileMcpServers: harness.profileMcpServers !== false,
     model: opts.model ?? undefined,
+    ...(opts.pipelineMcp ? { mcpServers: [acpMcpServer(opts.pipelineMcp.url, opts.pipelineMcp.token)] } : {}),
     onChunk,
     onSessionId,
     onSteerDropped,
@@ -4289,6 +4677,32 @@ export function attachOpencodeServerAgent(
 }
 
 /**
+ * Decide how a claude launch relates to a prior session id.
+ *
+ * - No prior id: a fresh session under a new id (`resume: false`).
+ * - A prior id whose session file exists: `--resume <id>`.
+ * - A prior id whose session file is missing: claude exits 1 on a resume of
+ *   it, and the pane closes with it, so start fresh under the SAME id
+ *   (`--session-id <id>`) and say so. That also heals run rows an older build
+ *   stamped with an id claude never created.
+ *
+ * Pure: `jsonlExists` is injected so the table is unit-testable.
+ */
+export function resolveClaudeResume(a: {
+  resumeSessionId: string | null;
+  jsonlExists: (id: string) => boolean;
+  newId: () => string;
+}): { sessionId: string; resume: boolean; status: string | null } {
+  if (!a.resumeSessionId) return { sessionId: a.newId(), resume: false, status: null };
+  if (a.jsonlExists(a.resumeSessionId)) return { sessionId: a.resumeSessionId, resume: true, status: null };
+  return {
+    sessionId: a.resumeSessionId,
+    resume: false,
+    status: `no saved claude conversation ${a.resumeSessionId.slice(0, 8)}… — starting fresh under the same id`,
+  };
+}
+
+/**
  * Start a new agent run. For claude-code this creates the per-task tmux
  * session (or reuses one that survived a previous run). For codex this is
  * a fresh `Bun.spawn`.
@@ -4306,7 +4720,7 @@ export function attachOpencodeServerAgent(
  * `spawnFakeCursorAsk`); both are still valid returns from this `async`
  * function, just resolved immediately.
  */
-export async function spawnAgent(args: SpawnAgentArgs): Promise<SpawnedAgent> {
+export async function spawnAgent(args: SpawnAgentArgs): Promise<LaunchedAgent> {
   const { taskId, runId, harness, prompt, cwd, onChunk, onSessionId, opts = {} } = args;
 
   if (harness.kind === "claude-code") {
@@ -4336,17 +4750,30 @@ export async function spawnAgent(args: SpawnAgentArgs): Promise<SpawnedAgent> {
         configDir: fakeTranscriptDirFor(harness),
         onSessionId,
         resumeSessionId: opts.resumeSessionId ?? null,
+        pipelineMcp: opts.pipelineMcp,
       });
     }
     // Pre-generate a session uuid when we're not resuming. The driver will
     // expect claude to write its JSONL at the deterministic path derived
-    // from cwd + this uuid, replacing the previous mtime-poll race.
-    const sessionId = opts.resumeSessionId ?? crypto.randomUUID();
+    // from cwd + this uuid, replacing the previous mtime-poll race. A resume
+    // of an id whose JSONL does not exist (a boot that never wrote it, a row
+    // stamped by an older build) would make claude print "No conversation
+    // found" and exit 1, so it starts fresh under the SAME id instead.
+    const resume = resolveClaudeResume({
+      resumeSessionId: opts.resumeSessionId ?? null,
+      jsonlExists: (id) => existsSync(jsonlPathFor(cwd, id, claudeConfigDirFor(harness))),
+      newId: () => crypto.randomUUID(),
+    });
+    const sessionId = resume.sessionId;
+    if (resume.status) onChunk("status", resume.status);
     const built = buildCommand(harness, prompt, {
       ...opts,
-      sessionId: opts.resumeSessionId ? null : sessionId,
+      resumeSessionId: resume.resume ? sessionId : null,
+      sessionId: resume.resume ? null : sessionId,
     });
-    onSessionId?.(sessionId);
+    // NOT stamped here: the id is recorded only once claude's session file
+    // exists (`onSessionFileReady`), so a boot that never gets that far leaves
+    // no id behind for the next turn to `--resume`.
     return await spawnClaudeViaTmux({
       taskId,
       argv: built.cmd,
@@ -4358,6 +4785,8 @@ export async function spawnAgent(args: SpawnAgentArgs): Promise<SpawnedAgent> {
       mode: opts.mode ?? null,
       deferredPrompt: built.deferredPrompt,
       harnessFailover: opts.harnessFailover === true,
+      autoTrustDirectories: opts.autoTrustDirectories,
+      onSessionFileReady: onSessionId,
     });
   }
 
@@ -4441,23 +4870,36 @@ export async function spawnAgent(args: SpawnAgentArgs): Promise<SpawnedAgent> {
   }
 
   if (harness.kind === "antigravity") {
+    const built = buildCommand(harness, prompt, opts);
     if (process.env.AGETOR_ANTIGRAVITY_DRIVER === "fake") {
-      buildCommand(harness, prompt, opts);
       const sessionId = opts.resumeSessionId ?? `fake-antigravity-session-${taskId}`;
       onSessionId?.(sessionId);
-      return makeFakeAgent(taskId, prompt, onChunk, { runId, mode: opts.mode ?? defaultModeFor(harness.kind), cwd });
+      if (prompt.includes(FAKE_ANTIGRAVITY_PERMISSION_PROMPT_MARKER)) {
+        return spawnFakeAntigravity({ taskId, runId, prompt, mode: built.antigravity!.mode, onChunk });
+      }
+      return makeFakeAgent(taskId, prompt, onChunk, { runId, mode: opts.mode ?? defaultModeForHarness(harness), cwd });
     }
-    const built = buildCommand(harness, prompt, opts);
-    return await spawnAntigravityViaTmux({
+    const agy = built.antigravity!;
+    const { steer, ...launched } = spawnAntigravityViaAcp({
       taskId,
       runId,
       argv: built.cmd,
       env: built.env ?? {},
       cwd,
       promptText: prompt,
+      mode: agy.mode,
+      acpMode: agy.acpMode,
+      signInClass: agy.signInClass,
+      modelId: agy.modelId,
+      baseModel: agy.baseModel,
+      effort: agy.effort,
+      ...(agy.modelIsDefault ? { modelIsDefault: true } : {}),
+      ...(opts.resumeSessionId ? { resumeSessionId: opts.resumeSessionId } : {}),
       onChunk,
       onSessionId,
+      ...args.antigravityHooks,
     });
+    return { ...launched, steerAcked: steer };
   }
 
   if (harness.kind === "copilot") {
@@ -4528,6 +4970,7 @@ export async function spawnAgent(args: SpawnAgentArgs): Promise<SpawnedAgent> {
         model: opts.model ?? undefined,
         speed: opts.speed ?? null,
         onSteerDropped: args.onSteerDropped,
+        pipelineMcp: opts.pipelineMcp,
       });
     }
     const built = buildCommand(harness, prompt, { ...opts, runId });
@@ -4598,6 +5041,7 @@ export async function spawnAgent(args: SpawnAgentArgs): Promise<SpawnedAgent> {
         cwd,
         kind: harness.kind,
         resumeSessionId: opts.resumeSessionId ?? null,
+        pipelineMcp: opts.pipelineMcp,
       });
     }
     // Resolve git dirs outside the cwd (the source repo's `.git` for a linked
@@ -4619,6 +5063,7 @@ export async function spawnAgent(args: SpawnAgentArgs): Promise<SpawnedAgent> {
       promptText: prompt,
       onChunk,
       onSessionId,
+      ...(opts.pipelineMcp?.envFile ? { envFile: opts.pipelineMcp.envFile } : {}),
     });
   }
 

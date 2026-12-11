@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, describe } from "bun:test";
 import { mkdtempSync, writeFileSync, chmodSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -58,7 +63,7 @@ function freshJsonl(): string {
  * 1 — Withheld folded follow-up is re-stashed to the backlog
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("withheld folded follow-up: re-stashed to backlog with a status breadcrumb, and a repeat send doesn't duplicate it", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("withheld folded follow-up: re-stashed to backlog with a status breadcrumb, and a repeat send doesn't duplicate it", async () => {
   const { createTask, startTask, sendInput } = await import("./orchestrator.ts");
   const { db, runs, tasks } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -154,7 +159,7 @@ test("withheld folded follow-up: re-stashed to backlog with a status breadcrumb,
  * 1b — The REAL modal grace (1.5 s) vs the send budget (1.5 s)
  * ────────────────────────────────────────────────────────────────────────── */
 
-describe("withheld fold with the default PASTE_MODAL_GRACE_MS", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("withheld fold with the default PASTE_MODAL_GRACE_MS", () => {
   /** Start a claude task with a live (installed) session and a pane that
    *  keeps a blocking modal up for the whole grace window. Returns the busy
    *  run id; the caller must call `sendInput` with NO await in between so
@@ -179,7 +184,7 @@ describe("withheld fold with the default PASTE_MODAL_GRACE_MS", () => {
     return { taskId, runId: res.runId };
   }
 
-  test("unbounded sendInput (internal callers) reports withheld:true, not a pending delivered:true", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("unbounded sendInput (internal callers) reports withheld:true, not a pending delivered:true", async () => {
     const { sendInput } = await import("./orchestrator.ts");
     const { db, tasks } = await import("./db.ts");
     const claudeTmux = await import("./claude-tmux.ts");
@@ -207,7 +212,7 @@ describe("withheld fold with the default PASTE_MODAL_GRACE_MS", () => {
     }
   }, 10_000);
 
-  test("bounded sendInput (HTTP route) answers pending, then one send-failed with savedToBacklog and no duplicate stash", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("bounded sendInput (HTTP route) answers pending, then one send-failed with savedToBacklog and no duplicate stash", async () => {
     const { sendInput, subscribeGlobal } = await import("./orchestrator.ts");
     const { db, tasks } = await import("./db.ts");
     const claudeTmux = await import("./claude-tmux.ts");
@@ -246,7 +251,7 @@ describe("withheld fold with the default PASTE_MODAL_GRACE_MS", () => {
  * 1c — savedToBacklog is truthful when the re-stash is skipped
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("withheld send on a task archived mid-paste reports savedToBacklog:false, stashes nothing, and its status line doesn't claim a save", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("withheld send on a task archived mid-paste reports savedToBacklog:false, stashes nothing, and its status line doesn't claim a save", async () => {
   const { createTask, startTask, sendInput } = await import("./orchestrator.ts");
   const { db, runs, tasks } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -303,7 +308,7 @@ test("withheld send on a task archived mid-paste reports savedToBacklog:false, s
  * 2 — Withheld idle send (no active run)
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("withheld idle send: the fresh run ends failed, the task returns to ready, and the message lands in the backlog", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("withheld idle send: the fresh run ends failed, the task returns to ready, and the message lands in the backlog", async () => {
   const { createTask, startTask, sendInput } = await import("./orchestrator.ts");
   const { db, runs, tasks } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -347,6 +352,8 @@ test("withheld idle send: the fresh run ends failed, the task returns to ready, 
 
     await claudeTmux.__forTest.pasteChains.get(taskId);
     await waitFor(() => runs.listForTask(taskId).some((r) => r.id !== r1 && r.status === "failed"));
+    // The settle records the run, then moves the column (a database hop later).
+    await waitFor(() => tasks.get(taskId)?.column !== "running");
 
     // A genuinely new run row was created for the idle send (not folded).
     const newRun = runs.listForTask(taskId).find((r) => r.id !== r1);
@@ -374,7 +381,7 @@ test("withheld idle send: the fresh run ends failed, the task returns to ready, 
  * 3 — Mirror withheld breadcrumb (reconcileTaskSession /model mirror)
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("reconcileTaskSession: a withheld /model mirror leaves a '\u26a0\ufe0f model change not applied' breadcrumb on the latest run", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileTaskSession: a withheld /model mirror leaves a '\u26a0\ufe0f model change not applied' breadcrumb on the latest run", async () => {
   const { createTask, reconcileTaskSession } = await import("./orchestrator.ts");
   const { db, tasks, runs } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -447,7 +454,7 @@ test("reconcileTaskSession: a withheld /model mirror leaves a '\u26a0\ufe0f mode
  * 4 — /plan withheld (cycleToMode's paste-withheld path via reconcileTaskSession)
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("reconcileTaskSession: a withheld /plan mirror leaves a '\u26a0\ufe0f plan mode not applied' breadcrumb", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileTaskSession: a withheld /plan mirror leaves a '\u26a0\ufe0f plan mode not applied' breadcrumb", async () => {
   const { createTask, reconcileTaskSession } = await import("./orchestrator.ts");
   const { db, tasks, runs } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -521,7 +528,7 @@ test("reconcileTaskSession: a withheld /plan mirror leaves a '\u26a0\ufe0f plan 
  *  claude-opus-5`), not just the argv shape. Reading fd 0 synchronously is
  *  safe even for calls where the real caller passed `stdin: "ignore"`
  *  (`Bun.spawnSync` maps that to `/dev/null`, which reads as immediate EOF). */
-function withRecordingTmuxBin<T>(fn: (logPath: string) => Promise<T>): Promise<T> {
+function withRecordingTmuxBin<T>(fn: (logPath: string) => Promise<T>, pane = ""): Promise<T> {
   const dir = mkdtempSync(path.join(tmpdir(), "agetor-tmux-rec-"));
   const binPath = path.join(dir, "tmux");
   const logPath = path.join(dir, "log.jsonl");
@@ -530,7 +537,9 @@ function withRecordingTmuxBin<T>(fn: (logPath: string) => Promise<T>): Promise<T
     `#!${process.execPath}\n` +
       `import { appendFileSync, readFileSync } from "node:fs";\n` +
       `let stdin = ""; try { stdin = readFileSync(0, "utf8"); } catch {}\n` +
-      `appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ ms: Date.now(), argv: process.argv.slice(2), stdin }) + "\\n");\n`,
+      `appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ ms: Date.now(), argv: process.argv.slice(2), stdin }) + "\\n");\n` +
+      // The card drive re-reads the pane before every key: serve one.
+      `if (process.argv.includes("capture-pane")) process.stdout.write(${JSON.stringify(pane)});\n`,
   );
   chmodSync(binPath, 0o755);
   const prevBin = process.env.AGETOR_TMUX_BIN;
@@ -557,8 +566,20 @@ function readTmuxLog(logPath: string): Array<{ ms: number; argv: string[]; stdin
   });
 }
 
-describe("nav end-to-end via POST /tmux-prompts/:id/answer", () => {
-  test("nav:'horizontal' choices send Right,Right,Enter", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("nav end-to-end via POST /tmux-prompts/:id/answer", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("nav:'horizontal' choices send Right,Right,Enter", async () => {
+    // The real slider pane: the drive re-reads it, so the card must be the one
+    // the matcher produces for it (cursor on `xhigh`, two stops left of `ultracode`).
+    const SLIDER = [
+      "   Effort",
+      "",
+      "                             Faster                                                 Smarter",
+      "                             ──────────────────────────────▲────────────┆──────────────────",
+      "                             low     medium     high     xhigh      max       ultracode",
+      "                                                                          xhigh + workflows",
+      "",
+      "   ←/→ to adjust · Enter to confirm · Esc to cancel",
+    ].join("\n");
     await withRecordingTmuxBin(async (logPath) => {
       const { startApiServer, API_TOKEN } = await import("./server.ts");
       const claudeTmux = await import("./claude-tmux.ts");
@@ -569,23 +590,25 @@ describe("nav end-to-end via POST /tmux-prompts/:id/answer", () => {
       claudeTmux.__forTest.installSession(taskId, freshJsonl());
 
       try {
-        const choices = ["1", "2", "3", "4"].map((key) => ({ key, label: `choice ${key}` }));
-        // cursorIndex 0 (currently on key "1") → target key "3" is index 2 →
-        // delta +2 → two Right presses before the confirming Enter.
+        const slider = claudeTmux.__forTest.matchSliderModal(SLIDER)!;
+        expect(slider.nav).toBe("horizontal");
         const { req } = registerTmuxPrompt({
           taskId,
           runId: "r-nav-h",
-          paneText: "\u2190/\u2192 to adjust",
-          choices,
-          cursorIndex: 0,
+          paneText: slider.paneText,
+          choices: slider.choices,
+          cursorIndex: slider.cursorIndex,
           nav: "horizontal",
-          fingerprint: "fp-nav-e2e-horizontal",
+          fingerprint: slider.fingerprint,
+          identity: claudeTmux.__forTest.identityOf(slider),
         });
+        // Two stops to the right of the cursor → two Right presses before Enter.
+        const target = slider.choices[slider.cursorIndex! + 2]!;
 
         const res = await fetch(`http://127.0.0.1:4427/tmux-prompts/${req.id}/answer`, {
           method: "POST",
           headers: { authorization: `Bearer ${API_TOKEN}`, "content-type": "application/json" },
-          body: JSON.stringify({ key: "3" }),
+          body: JSON.stringify({ key: target.key }),
         });
         expect(res.status).toBe(200);
         const body = await res.json();
@@ -599,10 +622,11 @@ describe("nav end-to-end via POST /tmux-prompts/:id/answer", () => {
         claudeTmux.__forTest.uninstallSession(taskId);
         server.stop();
       }
-    });
+    }, SLIDER);
   }, 10_000);
 
-  test("no nav (vertical default) sends Down,Down,Enter", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("no nav (vertical default) sends Down,Down,Enter", async () => {
+    const NUMBERED = "Choose an option:\n❯ 1. choice 1\n  2. choice 2\n  3. choice 3\n  4. choice 4";
     await withRecordingTmuxBin(async (logPath) => {
       const { startApiServer, API_TOKEN } = await import("./server.ts");
       const claudeTmux = await import("./claude-tmux.ts");
@@ -613,15 +637,16 @@ describe("nav end-to-end via POST /tmux-prompts/:id/answer", () => {
       claudeTmux.__forTest.installSession(taskId, freshJsonl());
 
       try {
-        const choices = ["1", "2", "3", "4"].map((key) => ({ key, label: `choice ${key}` }));
+        const numbered = claudeTmux.__forTest.matchNumberedModal(NUMBERED)!;
         const { req } = registerTmuxPrompt({
           taskId,
           runId: "r-nav-v",
-          paneText: "Choose an option:",
-          choices,
-          cursorIndex: 0,
+          paneText: numbered.paneText,
+          choices: numbered.choices,
+          cursorIndex: numbered.cursorIndex,
           // nav omitted — dismissal path treats this as vertical.
-          fingerprint: "fp-nav-e2e-vertical",
+          fingerprint: numbered.fingerprint,
+          identity: claudeTmux.__forTest.identityOf(numbered),
         });
 
         const res = await fetch(`http://127.0.0.1:4427/tmux-prompts/${req.id}/answer`, {
@@ -641,7 +666,7 @@ describe("nav end-to-end via POST /tmux-prompts/:id/answer", () => {
         claudeTmux.__forTest.uninstallSession(taskId);
         server.stop();
       }
-    });
+    }, NUMBERED);
   }, 10_000);
 });
 
@@ -672,7 +697,7 @@ const EFFORT_CONFIRM_PANE = [
   "  2. No, go back",
 ].join("\n");
 
-test("sendSlashCommand({autoConfirm}): a confirm that only renders after two still-working polls auto-accepts exactly once and resolves a pre-registered tmux_prompt sharing its fingerprint", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("sendSlashCommand({autoConfirm}): a confirm that only renders after two still-working polls auto-accepts exactly once and resolves a pre-registered tmux_prompt sharing its fingerprint", async () => {
   const claudeTmux = await import("./claude-tmux.ts");
   const { registerTmuxPrompt, listPendingForTask } = await import("./interactions.ts");
   const { __forTest, sendSlashCommand } = claudeTmux;
@@ -761,7 +786,7 @@ test("sendSlashCommand({autoConfirm}): a confirm that only renders after two sti
  * timestamps; the "not the 15s race" guarantee stays intact via `elapsed`.
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("non-withheld send: delivered:true resolves promptly, driven by the paste's real outcome, not the 15s race timeout", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("non-withheld send: delivered:true resolves promptly, driven by the paste's real outcome, not the 15s race timeout", async () => {
   const { createTask, startTask, sendInput } = await import("./orchestrator.ts");
   const { db, tasks } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -877,7 +902,7 @@ const SWITCH_MODEL_CONFIRM_FABLE_PANE = [
   "  2. No, go back",
 ].join("\n");
 
-test("reconcileTaskSession: a full /model picker mirror walks the cursor, confirms session-only ('s'), and auto-accepts the resulting 'Switch model?' confirm — never a typed /model <id>", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileTaskSession: a full /model picker mirror walks the cursor, confirms session-only ('s'), and auto-accepts the resulting 'Switch model?' confirm — never a typed /model <id>", async () => {
   const { createTask, reconcileTaskSession } = await import("./orchestrator.ts");
   const { db, tasks } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -945,7 +970,7 @@ test("reconcileTaskSession: a full /model picker mirror walks the cursor, confir
   }
 }, 10_000);
 
-test("reconcileTaskSession: a change to fable-5.2 drives the bare /model picker to the Fable row and confirms session-only — the new current release owns the row", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileTaskSession: a change to fable-5.2 drives the bare /model picker to the Fable row and confirms session-only — the new current release owns the row", async () => {
   const { createTask, reconcileTaskSession } = await import("./orchestrator.ts");
   const { db, tasks } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -1010,7 +1035,7 @@ test("reconcileTaskSession: a change to fable-5.2 drives the bare /model picker 
  * exactly (`claudeModelPickerFamily` → null) skips the live mirror entirely.
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("reconcileTaskSession: a model id the picker can't select exactly (opus-4.8) skips the live mirror entirely — no paste at all, just an 'applies on the next run' breadcrumb", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileTaskSession: a model id the picker can't select exactly (opus-4.8) skips the live mirror entirely — no paste at all, just an 'applies on the next run' breadcrumb", async () => {
   const { createTask, reconcileTaskSession } = await import("./orchestrator.ts");
   const { db, tasks, runs } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -1069,7 +1094,7 @@ test("reconcileTaskSession: a model id the picker can't select exactly (opus-4.8
   }
 }, 10_000);
 
-test("reconcileTaskSession: a superseded pinned id (opus-5) never drives the picker — next-run breadcrumb, no paste", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileTaskSession: a superseded pinned id (opus-5) never drives the picker — next-run breadcrumb, no paste", async () => {
   const { createTask, reconcileTaskSession } = await import("./orchestrator.ts");
   const { db, tasks, runs } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -1130,7 +1155,7 @@ test("reconcileTaskSession: a superseded pinned id (opus-5) never drives the pic
   }
 }, 10_000);
 
-test("reconcileTaskSession: a superseded pinned id (sonnet-5) never drives the picker — next-run breadcrumb, no paste", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileTaskSession: a superseded pinned id (sonnet-5) never drives the picker — next-run breadcrumb, no paste", async () => {
   const { createTask, reconcileTaskSession } = await import("./orchestrator.ts");
   const { db, tasks, runs } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -1193,7 +1218,7 @@ test("reconcileTaskSession: a superseded pinned id (sonnet-5) never drives the p
   }
 }, 10_000);
 
-test("reconcileTaskSession: a superseded pinned id (fable-5.1) never drives the picker — next-run breadcrumb, no paste", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileTaskSession: a superseded pinned id (fable-5.1) never drives the picker — next-run breadcrumb, no paste", async () => {
   const { createTask, reconcileTaskSession } = await import("./orchestrator.ts");
   const { db, tasks, runs } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -1261,7 +1286,7 @@ test("reconcileTaskSession: a superseded pinned id (fable-5.1) never drives the 
  * timeout → "picker not shown" breadcrumb, with no keystroke ever sent.
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("reconcileTaskSession: model mirror poll timeout when the picker never renders yields a 'picker not shown' breadcrumb", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileTaskSession: model mirror poll timeout when the picker never renders yields a 'picker not shown' breadcrumb", async () => {
   const { createTask, reconcileTaskSession } = await import("./orchestrator.ts");
   const { db, tasks, runs } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -1340,7 +1365,7 @@ const MODEL_PICKER_PANE_NO_FABLE = [
   "Enter to set as default · s to use this session only · Esc to cancel",
 ].join("\n");
 
-test("reconcileTaskSession: model mirror closes the picker with Escape when the target family isn't offered, leaving a 'target not offered' breadcrumb", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileTaskSession: model mirror closes the picker with Escape when the target family isn't offered, leaving a 'target not offered' breadcrumb", async () => {
   const { createTask, reconcileTaskSession } = await import("./orchestrator.ts");
   const { db, tasks, runs } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -1417,7 +1442,7 @@ test("reconcileTaskSession: model mirror closes the picker with Escape when the 
  * paste at all, just a breadcrumb naming the pinned launch effort.
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("reconcileTaskSession: an effort change is never mirrored into the live session — no tmux paste at all, just an 'applies on the next run' breadcrumb naming the pinned launch effort", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileTaskSession: an effort change is never mirrored into the live session — no tmux paste at all, just an 'applies on the next run' breadcrumb naming the pinned launch effort", async () => {
   const { createTask, reconcileTaskSession } = await import("./orchestrator.ts");
   const { db, tasks, runs } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -1484,7 +1509,7 @@ test("reconcileTaskSession: an effort change is never mirrored into the live ses
  * falls back to `before.effort` (see `emitEffortPinnedStatus`'s `?? beforeEffort`).
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("reconcileTaskSession: effort breadcrumb falls back to before.effort when the live session recorded no launch-effort pin", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileTaskSession: effort breadcrumb falls back to before.effort when the live session recorded no launch-effort pin", async () => {
   const { createTask, reconcileTaskSession } = await import("./orchestrator.ts");
   const { db, tasks, runs } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -1552,7 +1577,7 @@ test("reconcileTaskSession: effort breadcrumb falls back to before.effort when t
  * into.
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("reconcileTaskSession: a model change with NO in-memory session state (even though the real tmux session still exists) reports 'no live session' on the next-run breadcrumb, never the ⚠️ failure framing", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileTaskSession: a model change with NO in-memory session state (even though the real tmux session still exists) reports 'no live session' on the next-run breadcrumb, never the ⚠️ failure framing", async () => {
   const { createTask, reconcileTaskSession } = await import("./orchestrator.ts");
   const { db, tasks, runs } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -1617,7 +1642,7 @@ test("reconcileTaskSession: a model change with NO in-memory session state (even
  * been pushed off the front by another draft must still dedupe.
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("withheld send: whole-backlog dedupe — a withheld message whose matching text already sits at backlog index 1 (not index 0) is not duplicated", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("withheld send: whole-backlog dedupe — a withheld message whose matching text already sits at backlog index 1 (not index 0) is not duplicated", async () => {
   const { createTask, startTask, sendInput } = await import("./orchestrator.ts");
   const { db, runs, tasks, backlog } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");
@@ -1687,7 +1712,7 @@ test("withheld send: whole-backlog dedupe — a withheld message whose matching 
  * response.
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("POST /ask-questions/:id/answer: a custom free-text answer while a blocking modal is on the pane reports { ok:false, withheld:true, savedToBacklog:true } and stashes the answer text in the task's backlog", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("POST /ask-questions/:id/answer: a custom free-text answer while a blocking modal is on the pane reports { ok:false, withheld:true, savedToBacklog:true } and stashes the answer text in the task's backlog", async () => {
   const { createTask, startTask } = await import("./orchestrator.ts");
   const { db, tasks } = await import("./db.ts");
   const claudeTmux = await import("./claude-tmux.ts");

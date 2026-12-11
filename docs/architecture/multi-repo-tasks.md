@@ -247,9 +247,29 @@ was deleted, a hand-removed checkout) is left out of both lists below, because
 some CLIs refuse an `--add-dir` that names a missing path.
 
 - `extraDirectories` becomes `--add-dir <workspace>/<repo>` for claude-code,
-  codex and copilot. Cursor, fx, OpenCode, Gemini and Antigravity get no extra
-  flag and rely on the cwd. Gemini's `--include-directories` /
+  codex, copilot and Antigravity (`agy acp --add-dir`, once per extra
+  repository, on the first turn and every follow-up). Cursor, fx, OpenCode and
+  Gemini get no extra flag and rely on the cwd. Gemini's `--include-directories` /
   `context.includeDirectories` is not used (see "Intentional limits").
+- **Claude's add-dir trust dialog (2.1.326+).** Claude asks `Adding a new directory:`
+  for every `--add-dir` whose source repository it has not trusted, on every
+  launch and every `--resume` (the answer is per session). `withTaskRepositoryRoots`
+  also hands the claude driver `autoTrustDirectories` (each checkout's name and
+  the paths claude may print for it: as passed, plus the same path under the
+  real path of the worktrees root), but only while the **Auto-trust a task's
+  repositories** preference (`claude_auto_trust_repositories`, Settings →
+  Harnesses → Behaviour, default on) is on. The boot poller then answers that
+  dialog for those exact paths and nothing else; with the preference off, or
+  for any other path, it is a card. The contract is in
+  [harness-claude-code.md](harness-claude-code.md#enter-to-confirm-screens-claude-21326).
+  The argv is unchanged by the preference.
+- **codex and copilot `--add-dir` (spike, 2026-11-17).** codex 0.166.0 accepts
+  both flags on the first turn and as parent flags before `resume` on a
+  follow-up, shows no trust prompt, and writes under each extra directory in
+  Auto (`docs/plans/claude-enter-to-confirm-prompts-spikes.md`). copilot was
+  not re-verified on the current version (not installed on the spike machine,
+  and executing a downloaded binary needs the owner's go-ahead); the last
+  real-binary run (1.0.109, below) passed.
 - Copilot needs no escalation of its own: in Auto it already runs with
   `--allow-all` and `COPILOT_ALLOW_ALL=true` (full access, writes under each
   source repository's `.git/worktrees` included) and gets every checkout as
@@ -502,9 +522,12 @@ follow-up or start prepares only what remains. `ROUTE_POLICY` makes it
 
 ## Teardown, Worktrees page and ids
 
-Archive/delete are per repository and best-effort: a dirty checkout is kept
-(with its branch and the workspace directory), clean ones are detached, and the
-workspace is removed only when it holds nothing else. Before detaching, archive
+Archive/delete are per repository and best-effort, and the workspace is removed
+only when it holds nothing else. Delete removes every checkout. A plain archive
+of a task with a dirty (or unreadable) checkout is refused with 409
+`uncommitted-changes` naming those repositories; once the user confirms,
+`forceWorktree` detaches them all, branches kept
+([task-lifecycle.md](task-lifecycle.md) item 7). Before detaching, archive
 records each repository's live checkout with `tasks.setRepositoryCheckout` so
 unarchive re-attaches onto the same branches.
 
@@ -598,7 +621,7 @@ subdirectory selections under one root are not serialized against each other.)
 
 ## Surfaces
 
-- **New Task / issue dialog** — one **Select Projects** control
+- **New Task / issue dialog** — one **Select Projects** control (the Workspace section of [task-launch-ui.md](task-launch-ui.md); the Branch name sits behind More options)
   (`src/mainview/components/kanban/ProjectSelection.tsx` +
   `SelectProjectsDialog.tsx`, rendered by `WorktreeOptions`): a full-width
   button above Isolate whose label is the project name (one) or
@@ -736,5 +759,5 @@ subdirectory selections under one root are not serialized against each other.)
   again on a follow-up turn through the same server session. Copilot was not
   run against a GitHub account (no login), but its real binary passed the
   opt-in multi-repo case with a fake provider, and a harness-stack failover of
-  a multi task was not run. Cursor, Gemini and Antigravity were not run. Details:
+  a multi task was not run. Cursor and Gemini were not run, and Antigravity's `--add-dir` over ACP is covered by `buildCommand` tests only. Details:
   `docs/plans/multi-repo-tasks-smoke.md` ("Live harness smoke matrix").

@@ -1,5 +1,10 @@
+// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterAll } from "bun:test";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AppEvent } from "../shared/types.ts";
@@ -82,7 +87,7 @@ let prevClaudeBinEnv: string | undefined;
 let unsubscribe: (() => void) | null = null;
 const events: AppEvent[] = [];
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   ({ harnesses } = await import("./db.ts"));
   const { subscribeAppEvents } = await import("./quit-guard.ts");
   scheduler = await import("./model-discovery.ts");
@@ -117,7 +122,7 @@ beforeAll(async () => {
   unsubscribe = subscribeAppEvents((e) => events.push(e));
 });
 
-afterAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(async () => {
   unsubscribe?.();
   // `bun test` shares one process: leave no catalog or settle hook behind.
   scheduler?.__testing.resetForTests();
@@ -163,7 +168,7 @@ async function pollUntil(check: () => Promise<boolean>, deadlineMs: number): Pro
   }
 }
 
-test(
+test.skipIf(AGETOR_WINDOWS_SKIP)(
   "trigger chain: GET /harnesses status transition -> debounced scheduler refresh -> " +
     "agent_models_changed broadcast -> GET /agent-models/harnesses reflects the new fx catalog",
   async () => {
@@ -202,6 +207,11 @@ test(
     //    `status --json` auth cache) — fx's own reported `--version` — and
     //    change the catalog behind it in the same beat.
     writeFileSync(fxVersionFile, "0.0.7-fake\n");
+    // Bump the stub binary's mtime to model a real CLI upgrade on disk so
+    // `agent-status.ts`'s mtime-validated `--version` cache invalidates
+    // immediately instead of waiting out its 60s TTL.
+    const nextTime = new Date(Date.now() + 2_000);
+    utimesSync(fxBin, nextTime, nextTime);
     writeFileSync(fxCatalogFile, JSON.stringify({ ids: CATALOG_V2 }));
 
     // 4. Second GET /harnesses: checkAllHarnesses() reprobes fx, observes a
@@ -245,7 +255,7 @@ test(
   },
 );
 
-test("GET and POST /agent-models carry an opencode key alongside every other kind", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("GET and POST /agent-models carry an opencode key alongside every other kind", async () => {
   const kinds = ["claude-code", "codex", "cursor", "gemini", "antigravity", "fx", "opencode", "copilot"];
   const getRes = await authedFetch("/agent-models");
   expect(getRes.status).toBe(200);

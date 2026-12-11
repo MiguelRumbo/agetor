@@ -174,3 +174,12 @@ export async function fetchAntigravityQuota(harness: Harness, cliVersion?: strin
     clearTimeout(timeoutId);
   }
 }
+
+// ── Sync with upstream (2026-12, pending) ───────────────────────────────────
+// Upstream replaced this provider with an `agy usage --json` reader, now kept
+// in `antigravity-usage-cli.ts` and not wired to the poller. Its ACP driver
+// (orchestrator.ts) reports the plan name through `noteAntigravityTier`, and
+// its tests reset that module through `__testing`; both are re-exported here
+// so upstream's callers compile while this fork provider stays the active one.
+// Which reader to keep is pending in `docs/sync-upstream-pendientes.md`.
+export { noteAntigravityTier, __testing } from "./antigravity-usage-cli.ts";

@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterAll } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -42,13 +47,13 @@ let db: typeof import("./db.ts");
 let restoreHarnesses: (() => void) | undefined;
 let orch: typeof import("./orchestrator.ts");
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   db = await import("./db.ts");
   restoreHarnesses = (await import("./test-harness-state.ts")).snapshotHarnessState();
   orch = await import("./orchestrator.ts");
 });
 
-afterAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(async () => {
   restoreHarnesses?.();
   if (prevFxBin === undefined) delete process.env.AGETOR_FX_BIN;
   else process.env.AGETOR_FX_BIN = prevFxBin;
@@ -155,7 +160,7 @@ async function sendAndSettle(taskId: string, runId: string, line: string): Promi
   return sent.runId;
 }
 
-test("findLastSessionIdForHarness picks the newest id the given harness recorded", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("findLastSessionIdForHarness picks the newest id the given harness recorded", async () => {
   const taskId = randomUUID();
   db.tasks.insert(makeTask(taskId, "codex", null));
   db.harnesses.insert({ id: "codex-unit-alt", kind: "codex", label: "Codex (unit alt)" });
@@ -166,17 +171,17 @@ test("findLastSessionIdForHarness picks the newest id the given harness recorded
   seedRun(taskId, "codex", null, null, { startedAt: 4_000 }); // no id stamped
   seedRun(taskId, "gone-harness", "codexSessionId", "thread-dangling", { startedAt: 5_000 });
 
-  expect(orch.findLastSessionIdForHarness(taskId, "codex_session_id", "codex")).toBe("thread-builtin-new");
-  expect(orch.findLastSessionIdForHarness(taskId, "codex_session_id", "codex-unit-alt")).toBe("thread-alt");
+  expect(await orch.findLastSessionIdForHarness(taskId, "codex_session_id", "codex")).toBe("thread-builtin-new");
+  expect(await orch.findLastSessionIdForHarness(taskId, "codex_session_id", "codex-unit-alt")).toBe("thread-alt");
   // A row whose harness no longer resolves matches only its raw stored id.
-  expect(orch.findLastSessionIdForHarness(taskId, "codex_session_id", "gone-harness")).toBe("thread-dangling");
-  expect(orch.findLastSessionIdForHarness(taskId, "codex_session_id", "codex-never-ran")).toBeNull();
+  expect(await orch.findLastSessionIdForHarness(taskId, "codex_session_id", "gone-harness")).toBe("thread-dangling");
+  expect(await orch.findLastSessionIdForHarness(taskId, "codex_session_id", "codex-never-ran")).toBeNull();
   // Another column is independent.
-  expect(orch.findLastSessionIdForHarness(taskId, "cursor_session_id", "codex")).toBeNull();
+  expect(await orch.findLastSessionIdForHarness(taskId, "cursor_session_id", "codex")).toBeNull();
 });
 
 for (const c of KINDS) {
-  test(`${c.kind}: a same-kind harness switch starts fresh; switching back resumes the original session`, async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)(`${c.kind}: a same-kind harness switch starts fresh; switching back resumes the original session`, async () => {
     const altId = `${c.kind}-switch-alt`;
     db.harnesses.insert({ id: altId, kind: c.kind, label: `${c.kind} (alt)` });
     const taskId = randomUUID();
@@ -185,8 +190,8 @@ for (const c of KINDS) {
     const seed = seedRun(taskId, c.kind, c.field, orig);
     db.tasks.update(taskId, { runId: seed.id });
 
-    expect(orch.findLastSessionIdForHarness(taskId, c.column, c.kind)).toBe(orig);
-    expect(orch.findLastSessionIdForHarness(taskId, c.column, altId)).toBeNull();
+    expect(await orch.findLastSessionIdForHarness(taskId, c.column, c.kind)).toBe(orig);
+    expect(await orch.findLastSessionIdForHarness(taskId, c.column, altId)).toBeNull();
 
     // Built-in → additional harness of the same kind: never the other account's session.
     db.tasks.update(taskId, { agent: altId });
@@ -195,7 +200,7 @@ for (const c of KINDS) {
     expect(db.runs.get(altRunId)?.[c.field]).not.toBe(orig);
     expect(db.runs.get(altRunId)?.agent).toBe(altId);
     // The built-in's own history is untouched.
-    expect(orch.findLastSessionIdForHarness(taskId, c.column, c.kind)).toBe(orig);
+    expect(await orch.findLastSessionIdForHarness(taskId, c.column, c.kind)).toBe(orig);
 
     // Back to the built-in: the original session resumes.
     db.tasks.update(taskId, { agent: c.kind });
@@ -204,18 +209,18 @@ for (const c of KINDS) {
   });
 }
 
-test("a stacked account resumes its own session, or the conversation a swap copied onto it", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a stacked account resumes its own session, or the conversation a swap copied onto it", async () => {
   db.harnesses.insert({ id: "stack-a", kind: "claude-code", label: "Stack A" });
   db.harnesses.insert({ id: "stack-b", kind: "claude-code", label: "Stack B" });
   const taskId = randomUUID();
   db.tasks.insert(makeTask(taskId, "stack-b", null));
   // The primary's conversation must never be resumed by the backup...
   seedRun(taskId, "stack-a", "claudeSessionId", "sess-primary", { startedAt: 1_000 });
-  expect(orch.findLastSessionIdForHarness(taskId, "claude_session_id", "stack-b")).toBeNull();
+  expect(await orch.findLastSessionIdForHarness(taskId, "claude_session_id", "stack-b")).toBeNull();
   // ...unless a swap explicitly copied one onto the backup and recorded it
   // as a handoff (the one exception to per-account session scoping).
   const own = seedRun(taskId, "stack-b", "claudeSessionId", "sess-backup-own", { startedAt: 2_000 });
-  expect(orch.findLastSessionIdForHarness(taskId, "claude_session_id", "stack-b")).toBe("sess-backup-own");
+  expect(await orch.findLastSessionIdForHarness(taskId, "claude_session_id", "stack-b")).toBe("sess-backup-own");
   db.harnessSessionHandoffs.upsert({
     taskId,
     harnessId: "stack-b",
@@ -224,12 +229,12 @@ test("a stacked account resumes its own session, or the conversation a swap copi
     copiedPaths: [],
     createdAt: own.startedAt + 1_000,
   });
-  expect(orch.findLastSessionIdForHarness(taskId, "claude_session_id", "stack-b")).toBe("sess-transferred");
+  expect(await orch.findLastSessionIdForHarness(taskId, "claude_session_id", "stack-b")).toBe("sess-transferred");
   // The handoff is scoped to the destination account.
-  expect(orch.findLastSessionIdForHarness(taskId, "claude_session_id", "stack-a")).toBe("sess-primary");
+  expect(await orch.findLastSessionIdForHarness(taskId, "claude_session_id", "stack-a")).toBe("sess-primary");
 });
 
-test("an imported Claude task resumes its imported session (the seed run carries the importing harness id)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("an imported Claude task resumes its imported session (the seed run carries the importing harness id)", async () => {
   const altId = "claude-import-alt";
   db.harnesses.insert({ id: altId, kind: "claude-code", label: "Claude (import alt)" });
   const taskId = randomUUID();
@@ -253,7 +258,7 @@ test("an imported Claude task resumes its imported session (the seed run carries
   expect(statusLines(runId)).toContain(`resuming claude session ${sessionId.slice(0, 8)}…`);
 });
 
-test("fx recovery gating respects the harness: another fx account's pause is not resumable here", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx recovery gating respects the harness: another fx account's pause is not resumable here", async () => {
   const { FX_RECOVERY_STATUS_PREFIX } = await import("../shared/types.ts");
   const altId = "fx-recovery-alt";
   db.harnesses.insert({ id: altId, kind: "fx", label: "fx (recovery alt)" });

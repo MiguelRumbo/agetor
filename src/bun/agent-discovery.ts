@@ -6,11 +6,13 @@ import type { AgentKind } from "../shared/types.ts";
 import { coreSpawn } from "./core-spawn.ts";
 import { disambiguateOpencodeLabels, opencodeMajor } from "../shared/opencode.ts";
 import type { DiscoveredModel } from "../shared/model-options.ts";
+import { parseAntigravityModelList } from "../shared/antigravity-catalog.ts";
 import { parseCursorModelList } from "../shared/cursor-catalog.ts";
 import { sanitizeCliDescription, sanitizeCliLabel } from "../shared/model-display.ts";
 import { probeClaudeModels } from "./discovery/claude-probe.ts";
 import { probeGeminiModels } from "./discovery/gemini-probe.ts";
 import { copilotAcpProbeEnabled, probeCopilotAcp } from "./discovery/copilot-acp-probe.ts";
+import { antigravityFallbackBin } from "./antigravity-bin.ts";
 
 export type { DiscoveredModel } from "../shared/model-options.ts";
 
@@ -65,23 +67,108 @@ async function runProbe(
   env?: Record<string, string>,
   timeoutMs = 3_000,
 ): Promise<{ ok: boolean; stdout: string }> {
+  let proc: Subprocess<"ignore", "pipe", "ignore"> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
     // coreSpawn: the probed CLI (or anything earlier on PATH) is
     // agent-plantable, so it must not inherit Agetor's macOS identity (P2/P3).
-    const proc = coreSpawn(cmd, {
+    proc = coreSpawn(cmd, {
       stdin: "ignore",
       stdout: "pipe",
       stderr: "ignore",
       ...(env ? { env: { ...process.env, ...env } } : {}),
     }) as Subprocess<"ignore", "pipe", "ignore">;
-    const timer = setTimeout(() => { try { proc.kill(); } catch { /* already exited */ } }, timeoutMs);
-    const stdout = await new Response(proc.stdout).text();
-    await proc.exited;
-    clearTimeout(timer);
-    return { ok: proc.exitCode === 0, stdout };
+    reader = proc.stdout.getReader();
+    const readStdout = async (): Promise<string> => {
+      const decoder = new TextDecoder();
+      let out = "";
+      try {
+        while (true) {
+          const { done, value } = await reader!.read();
+          if (done) break;
+          if (value) out += decoder.decode(value, { stream: true });
+        }
+        out += decoder.decode();
+        return out;
+      } catch {
+        return out;
+      } finally {
+        try { reader?.releaseLock(); } catch { /* already released */ }
+      }
+    };
+    // Clear SIGKILL escalation only once the child actually exits (never in
+    // `finally` on timeout, which would cancel escalation before it fires).
+    void proc.exited.finally(() => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+    });
+    let timedOut = false;
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        try { proc?.kill(); } catch { /* already exited */ }
+        // Escalate to SIGKILL if the child ignores SIGTERM so periodic
+        // discovery never leaves hung Node/CLI processes behind.
+        // Arm only while the child is still running: if it already exited
+        // (a grandchild holding stdout kept the read open), `proc.exited`'s
+        // cleanup has run and nothing would clear this timer.
+        if (proc?.exitCode === null && proc.signalCode === null) {
+          killTimer = setTimeout(() => {
+            killTimer = undefined;
+            try { proc?.kill("SIGKILL"); } catch { /* already exited */ }
+          }, 500);
+          killTimer.unref?.();
+        }
+        void reader?.cancel().catch(() => {});
+        resolve(null);
+      }, timeoutMs);
+    });
+    const completed = Promise.all([
+      readStdout(),
+      proc.exited,
+    ]).then(([stdout, code]) => ({ stdout, code }));
+    // Prevent an unhandled rejection if `completed` settles after timeout.
+    void completed.catch(() => {});
+    const res = await Promise.race([completed, timeoutPromise]);
+    if (timedOut || res === null) return { ok: false, stdout: "" };
+    return { ok: res.code === 0, stdout: res.stdout };
   } catch {
+    void reader?.cancel().catch(() => {});
+    try { reader?.releaseLock(); } catch { /* already released */ }
     return { ok: false, stdout: "" };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
+}
+
+/** Max concurrent CLI model-discovery probes in a single sweep so boot and
+ *  periodic refreshes don't spike CPU by booting 8-12 Node CLIs at once. */
+const DISCOVERY_CONCURRENCY = 2;
+
+async function mapSettledWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<PromiseSettledResult<R>[]> {
+  const results = new Array<PromiseSettledResult<R>>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (true) {
+      const idx = next++;
+      if (idx >= items.length) return;
+      try {
+        results[idx] = { status: "fulfilled", value: await fn(items[idx]!, idx) };
+      } catch (reason) {
+        results[idx] = { status: "rejected", reason };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
 }
 
 /**
@@ -411,8 +498,8 @@ async function discoverCodex(env?: Record<string, string>, bin?: string): Promis
 
   const send = (obj: unknown): void => {
     try {
-      proc.stdin.write(`${JSON.stringify(obj)}\n`);
-      proc.stdin.flush();
+      void proc.stdin.write(`${JSON.stringify(obj)}\n`);
+      void proc.stdin.flush();
     } catch {
       // Child's stdin already closed (e.g. the `/bin/echo app-server` stub,
       // which exits immediately) — the caller learns "no response coming"
@@ -478,8 +565,9 @@ async function discoverCodex(env?: Record<string, string>, bin?: string): Promis
  * empty working directory for probes that start a session-like context
  * (claude, copilot ACP), and `skip` for "do not probe at all" (a logged-out
  * claude account; a copilot catalog a sweep has no reason to re-open a session
- * for). Built by `model-discovery.ts` from the built-in harness row —
- * this module never reads the database.
+ * for). Built by `model-discovery.ts` from a harness row (the built-in one;
+ * for antigravity, an account that is On) — this module never reads the
+ * database.
  */
 export interface KindProbeTarget {
   env: Record<string, string>;
@@ -522,33 +610,28 @@ async function discoverGemini(): Promise<DiscoveredModel[]> {
   }
 }
 
+/**
+ * Parse `agy models` output (one `<id>  <Label>` line per flat variant) into
+ * one row per base model with its effort ladder and variant map
+ * (`src/shared/antigravity-catalog.ts`). Effort-less rows (such as
+ * `gemini-pro-orchestrator*`) stay plain rows.
+ */
 function parseAntigravityModels(stdout: string): DiscoveredModel[] {
-  const out: DiscoveredModel[] = [];
-  const seen = new Set<string>();
-  const clean = stdout.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, "");
-  for (const raw of clean.split("\n")) {
-    const line = raw.trim();
-    if (!line) continue;
-    if (line.includes("Fetching available models")) continue;
-    const parts = line.split(/\s+/);
-    const id = parts[0]!;
-    if (!/^[a-z0-9][a-z0-9.\-_]*[a-z0-9]$/i.test(id)) continue;
-    if (!id.includes("-")) continue;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const label = parts.slice(1).join(" ").trim();
-    out.push({
-      id,
-      label: label.length > 0 ? label : undefined,
-    });
-  }
-  return out;
+  return parseAntigravityModelList(stdout);
 }
 
-async function discoverAntigravity(): Promise<DiscoveredModel[]> {
-  const fallback = process.env.AGETOR_ANTIGRAVITY_BIN ?? "agy";
-  const bin = Bun.which(fallback, { PATH: process.env.PATH }) ?? fallback;
-  const probe = await runProbe([bin, "models"]);
+/**
+ * `agy models`, run by every sweep like the other kinds' listings: the
+ * catalog is asked of the unmodified `agy` binary only
+ * (docs/architecture/harness-antigravity.md), signed in as the target's
+ * account. A signed-out `agy` exits 1 with
+ * no list, which answers [] and so leaves a held catalog in place.
+ */
+async function discoverAntigravity(target?: KindProbeTarget): Promise<DiscoveredModel[]> {
+  if (target?.skip) return [];
+  const fallback = process.env.AGETOR_ANTIGRAVITY_BIN ?? antigravityFallbackBin();
+  const bin = target?.bin ?? Bun.which(fallback, { PATH: process.env.PATH }) ?? fallback;
+  const probe = await runProbe([bin, "models"], target?.env);
   if (!probe.ok || !probe.stdout) return [];
   return parseAntigravityModels(probe.stdout);
 }
@@ -1534,18 +1617,26 @@ export function isDiscoveryReady(): boolean {
  * targets they carry are `HarnessTarget`s now, so a target list built from
  * this option may include codex harnesses alongside fx ones.
  */
-export type FxHarnessTargetsOption = HarnessTarget[] | (() => HarnessTarget[]);
+export type FxHarnessTargetsOption = HarnessTarget[] | (() => HarnessTarget[] | Promise<HarnessTarget[]>);
 
 /** Per-kind probe targets, resolved inside the enqueued run (see `runRefresh`). */
 export type KindTargetsOption = () => Promise<Partial<Record<AgentKind, KindProbeTarget>>>;
 
-async function runRefresh(opts?: { fxHarnesses?: FxHarnessTargetsOption; kindTargets?: KindTargetsOption }): Promise<void> {
+/** Options for one queued full refresh. */
+export interface RefreshOptions {
+  fxHarnesses?: FxHarnessTargetsOption;
+  kindTargets?: KindTargetsOption;
+}
+
+async function runRefresh(opts?: RefreshOptions): Promise<void> {
   try {
     // Resolved late, like the fx thunk: the built-in claude/copilot harness
     // rows may change while a sweep waits in the queue.
     let kindTargets: Partial<Record<AgentKind, KindProbeTarget>> = {};
     if (opts?.kindTargets) {
-      try { kindTargets = await opts.kindTargets(); } catch { kindTargets = {}; }
+      // Unresolved targets say nothing about which accounts are On, so `agy`
+      // (which runs signed in) is left alone.
+      try { kindTargets = await opts.kindTargets(); } catch { kindTargets = { antigravity: { env: {}, skip: true } }; }
     }
     // Promise.allSettled, not Promise.all: every discoverer above is already
     // internally best-effort (probe failures resolve to []), but this is the
@@ -1557,19 +1648,21 @@ async function runRefresh(opts?: { fxHarnesses?: FxHarnessTargetsOption; kindTar
     // single rejection would strand every OTHER kind's cache (they'd never
     // get set, staying whatever they were before — empty on first boot)
     // even though only one kind actually failed.
-    const results = await Promise.allSettled([
-      discoverCodex(),
-      discoverClaude(kindTargets["claude-code"]),
-      discoverCursor(),
-      discoverGemini(),
-      discoverFx(),
-      discoverAntigravity(),
-      discoverOpencode(),
-      discoverCopilot(kindTargets.copilot?.env, kindTargets.copilot?.bin, kindTargets.copilot?.cwd, kindTargets.copilot?.skip),
-    ]);
-    // Index-aligned with the discoverer list above — append to both together.
+    // Index-aligned with the discoverer list below — append to both together.
     const kinds: AgentKind[] = ["codex", "claude-code", "cursor", "gemini", "fx", "antigravity", "opencode", "copilot"];
+    const kindTasks: Array<() => Promise<DiscoveredModel[]>> = [
+      () => (kindTargets.codex?.skip ? Promise.resolve([]) : discoverCodex()),
+      () => discoverClaude(kindTargets["claude-code"]),
+      () => (kindTargets.cursor?.skip ? Promise.resolve([]) : discoverCursor()),
+      () => (kindTargets.gemini?.skip ? Promise.resolve([]) : discoverGemini()),
+      () => (kindTargets.fx?.skip ? Promise.resolve([]) : discoverFx()),
+      () => discoverAntigravity(kindTargets.antigravity),
+      () => (kindTargets.opencode?.skip ? Promise.resolve([]) : discoverOpencode()),
+      () => discoverCopilot(kindTargets.copilot?.env, kindTargets.copilot?.bin, kindTargets.copilot?.cwd, kindTargets.copilot?.skip),
+    ];
+    const results = await mapSettledWithConcurrency(kindTasks, DISCOVERY_CONCURRENCY, (run) => run());
     results.forEach((result, i) => {
+      if (kindTargets[kinds[i]!]?.skip) return;
       commitDiscovery({ scope: "kind", kind: kinds[i]! }, result.status === "fulfilled" ? result.value : []);
     });
 
@@ -1582,7 +1675,7 @@ async function runRefresh(opts?: { fxHarnesses?: FxHarnessTargetsOption; kindTar
     // queued sweep from pruning a harness that was created after the sweep
     // was enqueued but before it started running.
     const targetsOpt = opts?.fxHarnesses;
-    const targets = typeof targetsOpt === "function" ? targetsOpt() : targetsOpt;
+    const targets = typeof targetsOpt === "function" ? await targetsOpt() : targetsOpt;
     if (targets) {
       // Reuse the kind-level result computed just above for any target
       // that's indistinguishable from that probe (no env override, and
@@ -1590,12 +1683,14 @@ async function runRefresh(opts?: { fxHarnesses?: FxHarnessTargetsOption; kindTar
       // instead of spawning the CLI a second time for what would be an
       // identical probe. Both fx and codex apply now (code-review finding
       // #4) — dispatched by `target.kind` (defaults to `"fx"`).
-      const targetResults = await Promise.allSettled(
-        targets.map((target) => {
+      const targetResults = await mapSettledWithConcurrency(
+        targets,
+        DISCOVERY_CONCURRENCY,
+        (target) => {
           const kind = target.kind ?? "fx";
           if (isBuiltinLikeTarget(target)) return Promise.resolve(cache.get(kind) ?? []);
           return discoverHarnessKind(kind, target.env, target.bin);
-        }),
+        },
       );
       const seen = new Set<string>();
       targets.forEach((target, i) => {
@@ -1633,10 +1728,7 @@ async function runRefresh(opts?: { fxHarnesses?: FxHarnessTargetsOption; kindTar
  * *run* time, not at the moment this function was called and possibly left
  * waiting behind another in-flight refresh.
  */
-export function refreshDiscoveredModels(opts?: {
-  fxHarnesses?: FxHarnessTargetsOption;
-  kindTargets?: KindTargetsOption;
-}): Promise<void> {
+export function refreshDiscoveredModels(opts?: RefreshOptions): Promise<void> {
   return enqueue(() => runRefresh(opts));
 }
 
@@ -1717,7 +1809,7 @@ async function runRefreshKind(kind: AgentKind, target?: KindProbeTarget): Promis
         models = await discoverFx();
         break;
       case "antigravity":
-        models = await discoverAntigravity();
+        models = await discoverAntigravity(target);
         break;
       case "opencode":
         models = await discoverOpencode();

@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterAll, afterEach } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,7 +34,7 @@ let prevOpencodeBin: string | undefined;
 // `claude` (the claude tests below plant their own stub per test).
 let prevClaudeBin: string | undefined;
 
-afterAll(() => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
   // `bun test` shares one process: leave no discovered catalog (or settle
   // hook) behind for a later file's pre-flight.
   scheduler.__testing.resetForTests();
@@ -40,7 +45,7 @@ afterAll(() => {
   else process.env.AGETOR_CLAUDE_BIN = prevClaudeBin;
 });
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   prevOpencodeBin = process.env.AGETOR_OPENCODE_BIN;
   process.env.AGETOR_OPENCODE_BIN = "/nonexistent/agetor-test-opencode";
   prevClaudeBin = process.env.AGETOR_CLAUDE_BIN;
@@ -97,7 +102,7 @@ function insertCodexHarness(overrides: { id: string; home?: string | null; bin?:
   return created;
 }
 
-afterEach(() => {
+if (!AGETOR_WINDOWS_SKIP) afterEach(() => {
   for (const id of createdHarnessIds.splice(0)) {
     try {
       harnesses.delete(id);
@@ -180,80 +185,80 @@ function wait(ms: number): Promise<void> {
 
 /* ── transition detector (noteHarnessStatuses) ───────────────────────────── */
 
-test("noteHarnessStatuses: first sighting of a harness is recorded but schedules no refresh (boot already discovered it)", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessStatuses: first sighting of a harness is recorded but schedules no refresh (boot already discovered it)", async () => {
   resetAll();
-  scheduler.noteHarnessStatuses([makeStatus("first-sight")]);
+  await scheduler.noteHarnessStatuses([makeStatus("first-sight")]);
   expect(scheduler.__testing.pendingRefreshCount()).toBe(0);
 });
 
-test("noteHarnessStatuses: an unchanged status on a second sighting schedules no refresh", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessStatuses: an unchanged status on a second sighting schedules no refresh", async () => {
   resetAll();
-  scheduler.noteHarnessStatuses([makeStatus("steady")]);
-  scheduler.noteHarnessStatuses([makeStatus("steady")]);
+  await scheduler.noteHarnessStatuses([makeStatus("steady")]);
+  await scheduler.noteHarnessStatuses([makeStatus("steady")]);
   expect(scheduler.__testing.pendingRefreshCount()).toBe(0);
 });
 
-test("noteHarnessStatuses: loggedIn false -> true schedules a debounced refresh", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessStatuses: loggedIn false -> true schedules a debounced refresh", async () => {
   resetAll();
-  scheduler.noteHarnessStatuses([makeStatus("login-flip", { loggedIn: false })]);
+  await scheduler.noteHarnessStatuses([makeStatus("login-flip", { loggedIn: false })]);
   expect(scheduler.__testing.pendingRefreshCount()).toBe(0);
-  scheduler.noteHarnessStatuses([makeStatus("login-flip", { loggedIn: true })]);
+  await scheduler.noteHarnessStatuses([makeStatus("login-flip", { loggedIn: true })]);
   expect(scheduler.__testing.pendingRefreshCount()).toBe(1);
 });
 
-test("noteHarnessStatuses: available false -> true schedules a debounced refresh", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessStatuses: available false -> true schedules a debounced refresh", async () => {
   resetAll();
-  scheduler.noteHarnessStatuses([makeStatus("avail-flip", { available: false, path: null, version: null, loggedIn: null })]);
+  await scheduler.noteHarnessStatuses([makeStatus("avail-flip", { available: false, path: null, version: null, loggedIn: null })]);
   expect(scheduler.__testing.pendingRefreshCount()).toBe(0);
-  scheduler.noteHarnessStatuses([makeStatus("avail-flip", { available: true })]);
+  await scheduler.noteHarnessStatuses([makeStatus("avail-flip", { available: true })]);
   expect(scheduler.__testing.pendingRefreshCount()).toBe(1);
 });
 
-test("noteHarnessStatuses: a --version probe that times out (version null on an available CLI) is no transition; a real version change still is", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessStatuses: a --version probe that times out (version null on an available CLI) is no transition; a real version change still is", async () => {
   resetAll();
-  scheduler.noteHarnessStatuses([makeStatus("version-flap", { version: "0.0.6" })]);
+  await scheduler.noteHarnessStatuses([makeStatus("version-flap", { version: "0.0.6" })]);
   // Under load `--version` times out: same CLI, no version this poll.
-  scheduler.noteHarnessStatuses([makeStatus("version-flap", { version: null })]);
+  await scheduler.noteHarnessStatuses([makeStatus("version-flap", { version: null })]);
   expect(scheduler.__testing.pendingRefreshCount()).toBe(0);
-  scheduler.noteHarnessStatuses([makeStatus("version-flap", { version: "0.0.6" })]);
+  await scheduler.noteHarnessStatuses([makeStatus("version-flap", { version: "0.0.6" })]);
   expect(scheduler.__testing.pendingRefreshCount()).toBe(0);
-  scheduler.noteHarnessStatuses([makeStatus("version-flap", { version: null })]);
-  scheduler.noteHarnessStatuses([makeStatus("version-flap", { version: "0.0.7" })]);
+  await scheduler.noteHarnessStatuses([makeStatus("version-flap", { version: null })]);
+  await scheduler.noteHarnessStatuses([makeStatus("version-flap", { version: "0.0.7" })]);
   expect(scheduler.__testing.pendingRefreshCount()).toBe(1);
 });
 
-test("noteHarnessStatuses: a path change (binary swap) schedules a debounced refresh", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessStatuses: a path change (binary swap) schedules a debounced refresh", async () => {
   resetAll();
-  scheduler.noteHarnessStatuses([makeStatus("path-flip", { path: "/opt/homebrew/bin/fx" })]);
+  await scheduler.noteHarnessStatuses([makeStatus("path-flip", { path: "/opt/homebrew/bin/fx" })]);
   expect(scheduler.__testing.pendingRefreshCount()).toBe(0);
-  scheduler.noteHarnessStatuses([makeStatus("path-flip", { path: "/usr/local/bin/fx-v2" })]);
+  await scheduler.noteHarnessStatuses([makeStatus("path-flip", { path: "/usr/local/bin/fx-v2" })]);
   expect(scheduler.__testing.pendingRefreshCount()).toBe(1);
 });
 
-test("noteHarnessStatuses: rapid repeated transitions for the same harness collapse into one pending refresh (debounced, not queued)", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessStatuses: rapid repeated transitions for the same harness collapse into one pending refresh (debounced, not queued)", async () => {
   resetAll();
-  scheduler.noteHarnessStatuses([makeStatus("flappy", { available: false })]);
-  scheduler.noteHarnessStatuses([makeStatus("flappy", { available: true })]);
-  scheduler.noteHarnessStatuses([makeStatus("flappy", { available: false })]);
-  scheduler.noteHarnessStatuses([makeStatus("flappy", { available: true })]);
+  await scheduler.noteHarnessStatuses([makeStatus("flappy", { available: false })]);
+  await scheduler.noteHarnessStatuses([makeStatus("flappy", { available: true })]);
+  await scheduler.noteHarnessStatuses([makeStatus("flappy", { available: false })]);
+  await scheduler.noteHarnessStatuses([makeStatus("flappy", { available: true })]);
   expect(scheduler.__testing.pendingRefreshCount()).toBe(1);
 });
 
-test("noteHarnessStatuses: two different harnesses transitioning at once each get their own pending refresh", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessStatuses: two different harnesses transitioning at once each get their own pending refresh", async () => {
   resetAll();
-  scheduler.noteHarnessStatuses([makeStatus("multi-a", { available: false }), makeStatus("multi-b", { available: false })]);
-  scheduler.noteHarnessStatuses([makeStatus("multi-a", { available: true }), makeStatus("multi-b", { available: true })]);
+  await scheduler.noteHarnessStatuses([makeStatus("multi-a", { available: false }), makeStatus("multi-b", { available: false })]);
+  await scheduler.noteHarnessStatuses([makeStatus("multi-a", { available: true }), makeStatus("multi-b", { available: true })]);
   expect(scheduler.__testing.pendingRefreshCount()).toBe(2);
 });
 
-test("noteHarnessStatuses: a scheduled refresh actually fires after the debounce window and updates that harness's discovered catalog", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessStatuses: a scheduled refresh actually fires after the debounce window and updates that harness's discovered catalog", async () => {
   resetAll();
   const homeA = mkdtempSync(path.join(tmpdir(), "agetor-model-discovery-home-a-"));
   await withFxBin(plantHomeBranchingFxBin(homeA), async () => {
     const created = insertFxHarness({ id: "fx-transition-live", home: homeA });
-    scheduler.noteHarnessStatuses([makeStatus(created.id)]);
+    await scheduler.noteHarnessStatuses([makeStatus(created.id)]);
     expect(discovery.getHarnessDiscoveredModels(created.id)).toEqual([]);
-    scheduler.noteHarnessStatuses([makeStatus(created.id, { loggedIn: false })]);
+    await scheduler.noteHarnessStatuses([makeStatus(created.id, { loggedIn: false })]);
     expect(scheduler.__testing.pendingRefreshCount()).toBe(1);
 
     // pendingRefreshCount() drops to 0 the instant the 500ms debounce timer
@@ -274,7 +279,7 @@ test("noteHarnessStatuses: a scheduled refresh actually fires after the debounce
 
 /* ── startPeriodicDiscovery ───────────────────────────────────────────────── */
 
-test("startPeriodicDiscovery: idempotent (a second call returns the existing timer, not a new one) and unref'd", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("startPeriodicDiscovery: idempotent (a second call returns the existing timer, not a new one) and unref'd", () => {
   scheduler.stopPeriodicDiscovery();
   const first = scheduler.startPeriodicDiscovery(60_000);
   const second = scheduler.startPeriodicDiscovery(60_000);
@@ -283,7 +288,7 @@ test("startPeriodicDiscovery: idempotent (a second call returns the existing tim
   scheduler.stopPeriodicDiscovery();
 });
 
-test("stopPeriodicDiscovery: a subsequent startPeriodicDiscovery call creates a fresh timer", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("stopPeriodicDiscovery: a subsequent startPeriodicDiscovery call creates a fresh timer", () => {
   scheduler.stopPeriodicDiscovery();
   const first = scheduler.startPeriodicDiscovery(60_000);
   scheduler.stopPeriodicDiscovery();
@@ -307,7 +312,7 @@ test("stopPeriodicDiscovery: a subsequent startPeriodicDiscovery call creates a 
 // harness's change was broadcast, with the right shape" via `.toContain`
 // rather than pinning the whole `harnessIds` array or event count.
 
-test("refreshAllModels: claude-code's kind-level list has no discoverer (always []), so it never appears as a 'changed' harness — an empty list never counts as changed even on the first publish", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("refreshAllModels: claude-code's kind-level list has no discoverer (always []), so it never appears as a 'changed' harness — an empty list never counts as changed even on the first publish", async () => {
   resetAll();
   const events: AppEvent[] = [];
   const unsubscribe = subscribeAppEvents((e) => events.push(e));
@@ -321,7 +326,7 @@ test("refreshAllModels: claude-code's kind-level list has no discoverer (always 
   }
 });
 
-test("refreshAllModels: broadcasts agent_models_changed with the changed harness id when an enabled fx harness's catalog goes from empty to non-empty, then broadcasts nothing on a no-op re-refresh", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("refreshAllModels: broadcasts agent_models_changed with the changed harness id when an enabled fx harness's catalog goes from empty to non-empty, then broadcasts nothing on a no-op re-refresh", async () => {
   resetAll();
   const events: AppEvent[] = [];
   const unsubscribe = subscribeAppEvents((e) => events.push(e));
@@ -348,7 +353,7 @@ test("refreshAllModels: broadcasts agent_models_changed with the changed harness
   }
 });
 
-test("refreshHarnessModels: probing one fx harness broadcasts that harness's id when its catalog changed", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("refreshHarnessModels: probing one fx harness broadcasts that harness's id when its catalog changed", async () => {
   resetAll();
   const events: AppEvent[] = [];
   const unsubscribe = subscribeAppEvents((e) => events.push(e));
@@ -370,7 +375,7 @@ test("refreshHarnessModels: probing one fx harness broadcasts that harness's id 
   }
 });
 
-test("refreshHarnessModels: an unknown harness id is a true no-op — never throws, never touches any kind-level cache, never publishes", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("refreshHarnessModels: an unknown harness id is a true no-op — never throws, never touches any kind-level cache, never publishes", async () => {
   resetAll();
   const events: AppEvent[] = [];
   const unsubscribe = subscribeAppEvents((e) => events.push(e));
@@ -389,7 +394,7 @@ test("refreshHarnessModels: an unknown harness id is a true no-op — never thro
   expect(events.filter((e) => e.type === "agent_models_changed")).toEqual([]);
 });
 
-test("refreshHarnessModels: a known non-fx harness id (e.g. codex, a real built-in row) does a kind-targeted refresh — not a full sweep, not a no-op", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("refreshHarnessModels: a known non-fx harness id (e.g. codex, a real built-in row) does a kind-targeted refresh — not a full sweep, not a no-op", async () => {
   resetAll();
   const codexBin = plantFakeCodexAppServer({ pages: [[{ id: "gpt-9-test" }]] });
   await withCodexBin(codexBin, async () => {
@@ -400,7 +405,7 @@ test("refreshHarnessModels: a known non-fx harness id (e.g. codex, a real built-
 
 /* ── snapshot key hashes efforts too (not just ids) ──────────────────────── */
 
-test("refreshHarnessModels: an efforts-only catalog change (same ids, different discovered efforts) still publishes agent_models_changed — the snapshot key hashes efforts, not just ids", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("refreshHarnessModels: an efforts-only catalog change (same ids, different discovered efforts) still publishes agent_models_changed — the snapshot key hashes efforts, not just ids", async () => {
   resetAll();
   const events: AppEvent[] = [];
   const unsubscribe = subscribeAppEvents((e) => events.push(e));
@@ -453,7 +458,7 @@ function fx0014ModelsBin(entry: Record<string, unknown>): string {
   return plantFakeFxModelsBin(`if [ "$1" = "models" ] && [ "$2" = "--json" ]; then echo '${body}'; exit 0; fi\nexit 1`);
 }
 
-test("refreshHarnessModels: an fx flag-only change (same id, label and efforts; fast/ultrafast flipped) publishes agent_models_changed, and a label-only change does too", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("refreshHarnessModels: an fx flag-only change (same id, label and efforts; fast/ultrafast flipped) publishes agent_models_changed, and a label-only change does too", async () => {
   resetAll();
   const events: AppEvent[] = [];
   const unsubscribe = subscribeAppEvents((e) => events.push(e));
@@ -504,30 +509,30 @@ test("refreshHarnessModels: an fx flag-only change (same id, label and efforts; 
 
 /* ── getHarnessModelMap ───────────────────────────────────────────────────── */
 
-test("getHarnessModelMap: ready mirrors isDiscoveryReady() — false before any refresh, true after", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("getHarnessModelMap: ready mirrors isDiscoveryReady() — false before any refresh, true after", async () => {
   resetAll();
-  expect(scheduler.getHarnessModelMap().ready).toBe(false);
-  expect(scheduler.getHarnessModelMap().ready).toBe(discovery.isDiscoveryReady());
+  expect((await scheduler.getHarnessModelMap()).ready).toBe(false);
+  expect((await scheduler.getHarnessModelMap()).ready).toBe(discovery.isDiscoveryReady());
   await scheduler.refreshAllModels();
-  expect(scheduler.getHarnessModelMap().ready).toBe(true);
-  expect(scheduler.getHarnessModelMap().ready).toBe(discovery.isDiscoveryReady());
+  expect((await scheduler.getHarnessModelMap()).ready).toBe(true);
+  expect((await scheduler.getHarnessModelMap()).ready).toBe(discovery.isDiscoveryReady());
 });
 
-test("getHarnessModelMap: includes the built-in claude-code harness (enabled by default) mapped to the kind-level list", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("getHarnessModelMap: includes the built-in claude-code harness (enabled by default) mapped to the kind-level list", async () => {
   resetAll();
   await scheduler.refreshAllModels();
-  const map = scheduler.getHarnessModelMap();
+  const map = await scheduler.getHarnessModelMap();
   expect(map.byHarness["claude-code"]).toEqual(discovery.getDiscoveredModels("claude-code"));
 });
 
-test("getHarnessModelMap: an enabled fx harness is keyed by its own per-harness catalog, and a disabled harness is excluded entirely", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("getHarnessModelMap: an enabled fx harness is keyed by its own per-harness catalog, and a disabled harness is excluded entirely", async () => {
   resetAll();
   const homeA = mkdtempSync(path.join(tmpdir(), "agetor-model-discovery-home-map-"));
   await withFxBin(plantHomeBranchingFxBin(homeA), async () => {
     const created = insertFxHarness({ id: "fx-map-live", home: homeA });
     await scheduler.refreshAllModels();
 
-    const map = scheduler.getHarnessModelMap();
+    const map = await scheduler.getHarnessModelMap();
     expect(map.byHarness[created.id]).toEqual([{ id: "a/one" }]);
     // The harness-keyed entry must come from the per-harness cache, not the
     // shared kind-level "fx" list (which — probed under agetor's own
@@ -535,9 +540,38 @@ test("getHarnessModelMap: an enabled fx harness is keyed by its own per-harness 
     expect(map.byHarness[created.id]).not.toEqual(discovery.getDiscoveredModels("fx"));
 
     harnesses.setEnabled(created.id, false);
-    const mapAfterDisable = scheduler.getHarnessModelMap();
+    const mapAfterDisable = await scheduler.getHarnessModelMap();
     expect(mapAfterDisable.byHarness[created.id]).toBeUndefined();
   });
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("getHarnessModelMap: every Antigravity sign-in class lists every row `agy models` reports, in CLI order", async () => {
+  resetAll();
+  const wasEnabled = harnesses.get("antigravity")?.enabled !== false;
+  harnesses.setEnabled("antigravity", true);
+  try {
+    discovery.seedDiscoveryCache({ scope: "kind", kind: "antigravity" }, [
+      { id: "claude-opus-5-5" },
+      { id: "gemini-4-neon" },
+      { id: "gpt-oss-120b" },
+      { id: "gemini-3.1-pro" },
+    ]);
+    const key = harnesses.insert({
+      id: "agy-map-key",
+      kind: "antigravity",
+      label: "agy key",
+      home: mkdtempSync(path.join(tmpdir(), "agetor-model-discovery-agy-key-")),
+      env: { GEMINI_API_KEY: "k" },
+    });
+    createdHarnessIds.push(key.id);
+    const map = await scheduler.getHarnessModelMap();
+    const all = ["claude-opus-5-5", "gemini-4-neon", "gpt-oss-120b", "gemini-3.1-pro"];
+    // The built-in row is a Google account: its non-Gemini rows are listed too.
+    expect(map.byHarness["antigravity"]!.map((m) => m.id)).toEqual(all);
+    expect(map.byHarness[key.id]!.map((m) => m.id)).toEqual(all);
+  } finally {
+    harnesses.setEnabled("antigravity", wasEnabled);
+  }
 });
 
 /* ── codex per-harness discovery (codex joined the fx-only per-harness
@@ -547,7 +581,7 @@ test("getHarnessModelMap: an enabled fx harness is keyed by its own per-harness 
  * flips it for the duration of the test and restores it in `finally`,
  * matching the "efforts-only catalog change" test above) ─────────────────── */
 
-test("refreshAllModels: a full sweep probes each enabled codex harness under its own bin — the built-in row via AGETOR_CODEX_BIN, an additional codex harness via its own configured bin", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("refreshAllModels: a full sweep probes each enabled codex harness under its own bin — the built-in row via AGETOR_CODEX_BIN, an additional codex harness via its own configured bin", async () => {
   resetAll();
   const events: AppEvent[] = [];
   const unsubscribe = subscribeAppEvents((e) => events.push(e));
@@ -563,7 +597,7 @@ test("refreshAllModels: a full sweep probes each enabled codex harness under its
 
       await scheduler.refreshAllModels();
 
-      const map = scheduler.getHarnessModelMap();
+      const map = await scheduler.getHarnessModelMap();
       expect(map.byHarness["codex"]).toEqual([{ id: "codex-sweep-a", label: "codex-sweep-a" }]);
       expect(map.byHarness[created.id]).toEqual([{ id: "codex-sweep-b", label: "codex-sweep-b" }]);
 
@@ -581,7 +615,7 @@ test("refreshAllModels: a full sweep probes each enabled codex harness under its
   }
 });
 
-test("refreshHarnessModels: refreshing an additional codex harness re-probes only that harness's own bin — the built-in codex kind-level entry is left untouched", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("refreshHarnessModels: refreshing an additional codex harness re-probes only that harness's own bin — the built-in codex kind-level entry is left untouched", async () => {
   resetAll();
   const events: AppEvent[] = [];
   const unsubscribe = subscribeAppEvents((e) => events.push(e));
@@ -627,7 +661,7 @@ test("refreshHarnessModels: refreshing an additional codex harness re-probes onl
   }
 });
 
-test("getHarnessModelMap: an additional codex harness is keyed by its own per-harness catalog, not the shared kind-level codex list — modelsForHarness reads harnessCache for codex, mirroring fx", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("getHarnessModelMap: an additional codex harness is keyed by its own per-harness catalog, not the shared kind-level codex list — modelsForHarness reads harnessCache for codex, mirroring fx", async () => {
   resetAll();
   const wasEnabled = harnesses.get("codex")?.enabled !== false;
   harnesses.setEnabled("codex", true);
@@ -640,7 +674,7 @@ test("getHarnessModelMap: an additional codex harness is keyed by its own per-ha
       const created = insertCodexHarness({ id: "codex-2-map", home: homeB, bin: binB });
       await scheduler.refreshAllModels();
 
-      const map = scheduler.getHarnessModelMap();
+      const map = await scheduler.getHarnessModelMap();
       expect(map.byHarness[created.id]).toEqual([{ id: "codex-map-b", label: "codex-map-b" }]);
       // Must come from the per-harness cache, not the shared kind-level
       // "codex" list (which — probed under agetor's own process env/bin,
@@ -656,7 +690,7 @@ test("getHarnessModelMap: an additional codex harness is keyed by its own per-ha
  * call a full refreshAllModels() sweep just to exercise its own
  * pruning-by-absence logic — noteHarnessRemoved prunes directly instead) ── */
 
-test("noteHarnessRemoved: prunes the harness's discovered-models cache entry (mirrors server.ts's DELETE route, which calls this right after harnesses.delete)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessRemoved: prunes the harness's discovered-models cache entry (mirrors server.ts's DELETE route, which calls this right after harnesses.delete)", async () => {
   resetAll();
   await withFxBin(plantFakeFxModelsBin(`echo '{"ids":["m1"]}'; exit 0`), async () => {
     const created = insertFxHarness({ id: "fx-remove-cache-test" });
@@ -664,12 +698,12 @@ test("noteHarnessRemoved: prunes the harness's discovered-models cache entry (mi
     expect(discovery.getHarnessDiscoveredModels(created.id)).toEqual([{ id: "m1" }]);
 
     harnesses.delete(created.id);
-    scheduler.noteHarnessRemoved(created.id);
+    await scheduler.noteHarnessRemoved(created.id);
   });
   expect(discovery.getHarnessDiscoveredModels("fx-remove-cache-test")).toEqual([]);
 });
 
-test("noteHarnessRemoved: prunes an additional codex harness's per-harness discovered-models cache entry, mirroring the fx case above — codex joined the per-harness discovery path", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessRemoved: prunes an additional codex harness's per-harness discovered-models cache entry, mirroring the fx case above — codex joined the per-harness discovery path", async () => {
   resetAll();
   const home = mkdtempSync(path.join(tmpdir(), "agetor-model-discovery-codex-home-prune-"));
   const bin = plantFakeCodexAppServer({ pages: [[{ id: "codex-prune-model" }]] });
@@ -679,76 +713,76 @@ test("noteHarnessRemoved: prunes an additional codex harness's per-harness disco
   expect(discovery.getHarnessDiscoveredModels(created.id)).toEqual([{ id: "codex-prune-model", label: "codex-prune-model" }]);
 
   harnesses.delete(created.id);
-  scheduler.noteHarnessRemoved(created.id);
+  await scheduler.noteHarnessRemoved(created.id);
 
   expect(discovery.getHarnessDiscoveredModels(created.id)).toEqual([]);
   // The harness is gone from the DB and pruned from the cache, so a fresh
   // map built after the prune + publish must not carry its id either.
-  expect(scheduler.getHarnessModelMap().byHarness[created.id]).toBeUndefined();
+  expect((await scheduler.getHarnessModelMap()).byHarness[created.id]).toBeUndefined();
 });
 
-test("noteHarnessRemoved: clears the harness's transition-detector bookkeeping — lastStatusKey and any pending debounce timer", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessRemoved: clears the harness's transition-detector bookkeeping — lastStatusKey and any pending debounce timer", async () => {
   resetAll();
-  scheduler.noteHarnessStatuses([makeStatus("remove-bookkeeping", { available: false })]);
-  scheduler.noteHarnessStatuses([makeStatus("remove-bookkeeping", { available: true })]); // schedules a debounce
+  await scheduler.noteHarnessStatuses([makeStatus("remove-bookkeeping", { available: false })]);
+  await scheduler.noteHarnessStatuses([makeStatus("remove-bookkeeping", { available: true })]); // schedules a debounce
   expect(scheduler.__testing.pendingRefreshCount()).toBe(1);
   expect(scheduler.__testing.hasLastStatusKey("remove-bookkeeping")).toBe(true);
 
-  scheduler.noteHarnessRemoved("remove-bookkeeping");
+  await scheduler.noteHarnessRemoved("remove-bookkeeping");
 
   expect(scheduler.__testing.pendingRefreshCount()).toBe(0);
   expect(scheduler.__testing.hasLastStatusKey("remove-bookkeeping")).toBe(false);
 });
 
-test("noteHarnessRemoved: never throws, even for a harness id that was never tracked", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessRemoved: never throws, even for a harness id that was never tracked", async () => {
   resetAll();
-  expect(() => scheduler.noteHarnessRemoved("never-existed")).not.toThrow();
+  await scheduler.noteHarnessRemoved("never-existed");
 });
 
 /* ── noteHarnessStatuses pruning + unref (code-review finding #8:
  * lastStatusKey/pendingDebounce never pruned a departed harness id, and the
  * debounce timer itself was never unref'd) ──────────────────────────────── */
 
-test("noteHarnessStatuses: a harness absent from a later statuses list is pruned from lastStatusKey — reappearing later is treated as a first sighting again (no refresh scheduled)", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessStatuses: a harness absent from a later statuses list is pruned from lastStatusKey — reappearing later is treated as a first sighting again (no refresh scheduled)", async () => {
   resetAll();
-  scheduler.noteHarnessStatuses([makeStatus("pruned-a", { available: true })]);
+  await scheduler.noteHarnessStatuses([makeStatus("pruned-a", { available: true })]);
   expect(scheduler.__testing.hasLastStatusKey("pruned-a")).toBe(true);
 
-  scheduler.noteHarnessStatuses([]); // "pruned-a" no longer reported -> pruned
+  await scheduler.noteHarnessStatuses([]); // "pruned-a" no longer reported -> pruned
 
   expect(scheduler.__testing.hasLastStatusKey("pruned-a")).toBe(false);
 
   // Reappears with a status that would read as a transition had the prior
   // key survived — since it was pruned, this is a fresh first sighting, so
   // no refresh is scheduled.
-  scheduler.noteHarnessStatuses([makeStatus("pruned-a", { available: false, path: null, version: null, loggedIn: null })]);
+  await scheduler.noteHarnessStatuses([makeStatus("pruned-a", { available: false, path: null, version: null, loggedIn: null })]);
   expect(scheduler.__testing.pendingRefreshCount()).toBe(0);
 });
 
-test("noteHarnessStatuses: pruning a harness absent from a later statuses list also clears its pending debounce timer", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessStatuses: pruning a harness absent from a later statuses list also clears its pending debounce timer", async () => {
   resetAll();
-  scheduler.noteHarnessStatuses([makeStatus("pruned-timer", { available: false })]);
-  scheduler.noteHarnessStatuses([makeStatus("pruned-timer", { available: true })]); // transition -> schedules a debounce
+  await scheduler.noteHarnessStatuses([makeStatus("pruned-timer", { available: false })]);
+  await scheduler.noteHarnessStatuses([makeStatus("pruned-timer", { available: true })]); // transition -> schedules a debounce
   expect(scheduler.__testing.pendingRefreshCount()).toBe(1);
 
-  scheduler.noteHarnessStatuses([]); // no longer reported -> pruned + timer cleared
+  await scheduler.noteHarnessStatuses([]); // no longer reported -> pruned + timer cleared
 
   expect(scheduler.__testing.pendingRefreshCount()).toBe(0);
 });
 
-test("noteHarnessStatuses: a harness still present in a later statuses list is not pruned, even when a sibling harness is absent", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessStatuses: a harness still present in a later statuses list is not pruned, even when a sibling harness is absent", async () => {
   resetAll();
-  scheduler.noteHarnessStatuses([makeStatus("keep-a"), makeStatus("keep-b")]);
-  scheduler.noteHarnessStatuses([makeStatus("keep-a")]); // "keep-b" no longer reported
+  await scheduler.noteHarnessStatuses([makeStatus("keep-a"), makeStatus("keep-b")]);
+  await scheduler.noteHarnessStatuses([makeStatus("keep-a")]); // "keep-b" no longer reported
 
   expect(scheduler.__testing.hasLastStatusKey("keep-a")).toBe(true);
   expect(scheduler.__testing.hasLastStatusKey("keep-b")).toBe(false);
 });
 
-test("noteHarnessStatuses: the scheduled debounce timer is unref'd (never itself keeps the process alive)", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteHarnessStatuses: the scheduled debounce timer is unref'd (never itself keeps the process alive)", async () => {
   resetAll();
-  scheduler.noteHarnessStatuses([makeStatus("unref-check", { available: false })]);
-  scheduler.noteHarnessStatuses([makeStatus("unref-check", { available: true })]);
+  await scheduler.noteHarnessStatuses([makeStatus("unref-check", { available: false })]);
+  await scheduler.noteHarnessStatuses([makeStatus("unref-check", { available: true })]);
   const timer = scheduler.__testing.debounceTimerFor("unref-check");
   expect(timer).toBeDefined();
   expect((timer as unknown as { hasRef: () => boolean }).hasRef()).toBe(false);
@@ -795,7 +829,7 @@ function insertOpencodeHarness(overrides: { id: string; bin: string }): ReturnTy
   return created;
 }
 
-test("refreshAllModels: an enabled opencode harness is a per-harness target, probed under its own bin, and keyed by its own catalog", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("refreshAllModels: an enabled opencode harness is a per-harness target, probed under its own bin, and keyed by its own catalog", async () => {
   resetAll();
   const bin = plantFakeOpencodeBin(
     ["opencode/a", "opencode/b"],
@@ -808,12 +842,12 @@ test("refreshAllModels: an enabled opencode harness is a per-harness target, pro
     { id: "opencode/b", efforts: [] },
   ];
   expect(discovery.getHarnessDiscoveredModels(created.id)).toEqual(expected);
-  expect(scheduler.getHarnessModelMap().byHarness[created.id]).toEqual(expected);
+  expect((await scheduler.getHarnessModelMap()).byHarness[created.id]).toEqual(expected);
   // The kind-level list (the missing built-in binary) is untouched by it.
   expect(discovery.getDiscoveredModels("opencode")).toEqual([]);
 }, 30_000);
 
-test("refreshHarnessModels: an opencode harness refresh probes that harness (not the kind cache), and a variants-known → unknown flip publishes", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("refreshHarnessModels: an opencode harness refresh probes that harness (not the kind cache), and a variants-known → unknown flip publishes", async () => {
   resetAll();
   const events: AppEvent[] = [];
   const unsubscribe = subscribeAppEvents((e) => events.push(e));
@@ -837,13 +871,13 @@ test("refreshHarnessModels: an opencode harness refresh probes that harness (not
   }
 });
 
-test("refreshAllModels: a disabled opencode harness is not probed", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("refreshAllModels: a disabled opencode harness is not probed", async () => {
   resetAll();
   const created = insertOpencodeHarness({ id: "opencode-disabled", bin: plantFakeOpencodeBin(["opencode/a"], null) });
   harnesses.setEnabled(created.id, false);
   await scheduler.refreshAllModels();
   expect(discovery.getHarnessDiscoveredModels(created.id)).toEqual([]);
-  expect(scheduler.getHarnessModelMap().byHarness[created.id]).toBeUndefined();
+  expect((await scheduler.getHarnessModelMap()).byHarness[created.id]).toBeUndefined();
 }, 30_000);
 
 
@@ -883,7 +917,7 @@ async function withClaudeBin(bin: string, run: () => Promise<void>): Promise<voi
 
 const OPUS6 = { value: "claude-opus-6", resolvedModel: "claude-opus-6", displayName: "Opus 6", supportsEffort: true, supportedEffortLevels: ["low", "turbo"] };
 
-test("refreshAllModels: a stub claude's catalog is cached, persisted without any account data, and an identical sweep rewrites nothing", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("refreshAllModels: a stub claude's catalog is cached, persisted without any account data, and an identical sweep rewrites nothing", async () => {
   resetAll();
   preferences.delete(CLAUDE_KEY);
   const bin = plantClaudeStub([OPUS6], { account: { email: "leak@example.com", organization: "Leaky Org" } });
@@ -905,13 +939,14 @@ test("refreshAllModels: a stub claude's catalog is cached, persisted without any
   expect(preferences.get(CLAUDE_KEY)).toBe(stored); // same bytes, same savedAt: no write
 });
 
-test("refreshAllModels: the persisted catalog is served before any probe finishes, and a failed (offline) probe keeps it", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("refreshAllModels: the persisted catalog is served before any probe finishes, and a failed (offline) probe keeps it", async () => {
   resetAll();
   preferences.set(CLAUDE_KEY, JSON.stringify({ v: 1, cliVersion: "2.1.326 (Claude Code)", savedAt: 1, models: [{ id: "opus-6", label: "Opus 6", efforts: ["low", "turbo"], bogus: "dropped" }] }));
   let pending: Promise<void> | null = null;
   await withClaudeBin("/nonexistent/agetor-offline-claude", async () => {
     pending = scheduler.refreshAllModels();
-    // Synchronously after the call: hydrated, nothing has been probed yet.
+    // Hydrated (the sweep awaits the same read) before any probe has settled.
+    await scheduler.__testing.hydrateFromStore();
     expect(discovery.getDiscoveredModels("claude-code")).toEqual([{ id: "opus-6", label: "Opus 6", efforts: ["low", "turbo"] }]);
     await pending;
   });
@@ -920,30 +955,34 @@ test("refreshAllModels: the persisted catalog is served before any probe finishe
   expect(preferences.get(CLAUDE_KEY)).not.toBeNull();
 });
 
-test("settle: a new CLI version or an unavailable harness drops the stale catalog; the same version keeps it", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("settle: a new CLI version or an unavailable harness drops the stale catalog; the same version keeps it", async () => {
   resetAll();
   const rows = [{ id: "opus-6" }];
   const key = { scope: "kind", kind: "claude-code" } as const;
   preferences.set(CLAUDE_KEY, JSON.stringify({ v: 1, cliVersion: "1.0.0", savedAt: 1, models: rows }));
-  scheduler.__testing.hydrateFromStore();
+  await scheduler.__testing.hydrateFromStore();
   // Same version, transient empty: kept.
-  scheduler.noteHarnessStatuses([makeStatus("claude-code", { kind: "claude-code", version: "1.0.0" })]);
+  await scheduler.noteHarnessStatuses([makeStatus("claude-code", { kind: "claude-code", version: "1.0.0" })]);
   expect(scheduler.__testing.settleCatalog(key, [], rows)).toEqual(rows);
   expect(preferences.get(CLAUDE_KEY)).not.toBeNull();
   // The CLI was upgraded: an empty probe drops it, stored row included.
-  scheduler.noteHarnessStatuses([makeStatus("claude-code", { kind: "claude-code", version: "2.0.0" })]);
+  await scheduler.noteHarnessStatuses([makeStatus("claude-code", { kind: "claude-code", version: "2.0.0" })]);
   expect(scheduler.__testing.settleCatalog(key, [], rows)).toEqual([]);
+  // The drop is posted to the database worker, not awaited (the settle hook is sync).
+  await new Promise((r) => setTimeout(r, 30));
   expect(preferences.get(CLAUDE_KEY)).toBeNull();
   // Unavailable: dropped too.
   preferences.set(CLAUDE_KEY, JSON.stringify({ v: 1, cliVersion: "2.0.0", savedAt: 1, models: rows }));
   resetAll();
-  scheduler.__testing.hydrateFromStore();
-  scheduler.noteHarnessStatuses([makeStatus("claude-code", { kind: "claude-code", version: "2.0.0", available: false })]);
+  await scheduler.__testing.hydrateFromStore();
+  await scheduler.noteHarnessStatuses([makeStatus("claude-code", { kind: "claude-code", version: "2.0.0", available: false })]);
   expect(scheduler.__testing.settleCatalog(key, [], rows)).toEqual([]);
+  // The drop is posted to the database worker, not awaited (the settle hook is sync).
+  await new Promise((r) => setTimeout(r, 30));
   expect(preferences.get(CLAUDE_KEY)).toBeNull();
 });
 
-test("hydrate: malformed rows, unknown kinds, per-harness kinds under a kind key and ghost harnesses are ignored", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("hydrate: malformed rows, unknown kinds, per-harness kinds under a kind key and ghost harnesses are ignored", async () => {
   resetAll();
   preferences.set("modelCatalog:kind:claude-code", "not json");
   preferences.set("modelCatalog:kind:bogus", JSON.stringify({ v: 1, cliVersion: null, savedAt: 1, models: [{ id: "x" }] }));
@@ -951,7 +990,7 @@ test("hydrate: malformed rows, unknown kinds, per-harness kinds under a kind key
   preferences.set("modelCatalog:harness:ghost", JSON.stringify({ v: 1, cliVersion: null, savedAt: 1, models: [{ id: "x" }] }));
   preferences.set("modelCatalog:kind:gemini", JSON.stringify({ v: 2, cliVersion: null, savedAt: 1, models: [{ id: "x" }] }));
   preferences.set("modelCatalog:kind:antigravity", JSON.stringify({ v: 1, cliVersion: null, savedAt: 1, models: "nope" }));
-  scheduler.__testing.hydrateFromStore();
+  await scheduler.__testing.hydrateFromStore();
   for (const kind of ["claude-code", "codex", "gemini", "antigravity"] as const) {
     expect(discovery.getDiscoveredModels(kind), kind).toEqual([]);
   }
@@ -960,7 +999,7 @@ test("hydrate: malformed rows, unknown kinds, per-harness kinds under a kind key
   preferences.delete("modelCatalog:harness:ghost");
 });
 
-test("a per-harness catalog is persisted under its harness key and hydrated back, kind slot included for the built-in", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a per-harness catalog is persisted under its harness key and hydrated back, kind slot included for the built-in", async () => {
   resetAll();
   preferences.delete("modelCatalog:harness:codex");
   const wasEnabled = harnesses.get("codex")?.enabled ?? false;
@@ -973,11 +1012,11 @@ test("a per-harness catalog is persisted under its harness key and hydrated back
     expect(stored).not.toBeNull();
     expect(preferences.get("modelCatalog:kind:codex")).toBeNull();
     resetAll();
-    scheduler.__testing.hydrateFromStore();
+    await scheduler.__testing.hydrateFromStore();
     expect(discovery.getHarnessDiscoveredModels("codex").map((m) => m.id)).toEqual(["m1"]);
     expect(discovery.getDiscoveredModels("codex").map((m) => m.id)).toEqual(["m1"]);
     // Removing a harness drops its stored catalog.
-    scheduler.noteHarnessRemoved("codex");
+    await scheduler.noteHarnessRemoved("codex");
     expect(preferences.get("modelCatalog:harness:codex")).toBeNull();
   } finally {
     harnesses.setEnabled("codex", wasEnabled);
@@ -985,7 +1024,7 @@ test("a per-harness catalog is persisted under its harness key and hydrated back
   }
 });
 
-test("kindTargets: a sweep skips the copilot ACP probe while a copilot catalog is held; a manual refresh and a first catalog do not", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("kindTargets: a sweep skips the copilot ACP probe while a copilot catalog is held; a manual refresh and a first catalog do not", async () => {
   resetAll();
   const copilot = harnesses.get("copilot");
   expect(copilot).not.toBeNull();
@@ -1005,7 +1044,7 @@ test("kindTargets: a sweep skips the copilot ACP probe while a copilot catalog i
   }
 });
 
-test("refreshAllModels: a held copilot catalog stored under no CLI version, or under another one, is re-probed by the sweep and re-stamped; the same version is not", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("refreshAllModels: a held copilot catalog stored under no CLI version, or under another one, is re-probed by the sweep and re-stamped; the same version is not", async () => {
   resetAll();
   const statusTesting = (await import("./agent-status.ts")).__testing;
   statusTesting.clearStatusCache();
@@ -1047,7 +1086,7 @@ test("refreshAllModels: a held copilot catalog stored under no CLI version, or u
     // Saved before the CLI version was known (a slow first `--version`):
     // re-probed, replaced, and stamped with the installed version...
     store(null);
-    scheduler.__testing.hydrateFromStore();
+    await scheduler.__testing.hydrateFromStore();
     expect(discovery.getDiscoveredModels("copilot").map((m) => m.id)).toEqual(["gpt-6.1-sol"]);
     await scheduler.refreshAllModels();
     expect(probes().length).toBeGreaterThan(0);
@@ -1061,7 +1100,7 @@ test("refreshAllModels: a held copilot catalog stored under no CLI version, or u
     // Saved under the installed version: the sweep leaves it alone.
     fresh();
     store(version);
-    scheduler.__testing.hydrateFromStore();
+    await scheduler.__testing.hydrateFromStore();
     await scheduler.refreshAllModels();
     expect(probes()).toEqual([]);
     expect(discovery.getDiscoveredModels("copilot").map((m) => m.id)).toEqual(["gpt-6.1-sol"]);
@@ -1069,7 +1108,7 @@ test("refreshAllModels: a held copilot catalog stored under no CLI version, or u
     // Saved under an older build (upgraded while the app was closed).
     fresh();
     store("GitHub Copilot CLI 1.0.100");
-    scheduler.__testing.hydrateFromStore();
+    await scheduler.__testing.hydrateFromStore();
     await scheduler.refreshAllModels();
     expect(probes().length).toBeGreaterThan(0);
     expect(discovery.getDiscoveredModels("copilot").map((m) => m.id)).toEqual(["gpt-6.2-sol"]);
@@ -1087,7 +1126,7 @@ test("refreshAllModels: a held copilot catalog stored under no CLI version, or u
   }
 });
 
-test("refreshAllModels: a sweep probes copilot for a first catalog, never re-probes one it holds (and keeps it), while refreshHarnessModels does probe", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("refreshAllModels: a sweep probes copilot for a first catalog, never re-probes one it holds (and keeps it), while refreshHarnessModels does probe", async () => {
   resetAll();
   preferences.delete("modelCatalog:kind:copilot");
   const copilot = harnesses.get("copilot");
@@ -1133,7 +1172,7 @@ test("refreshAllModels: a sweep probes copilot for a first catalog, never re-pro
   }
 });
 
-test("preflightCatalogFor: a catalog probed under another CLI version judges nothing; the same or an unknown version does", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("preflightCatalogFor: a catalog probed under another CLI version judges nothing; the same or an unknown version does", async () => {
   resetAll();
   preferences.delete("modelCatalog:harness:codex");
   const codexHarness = harnesses.get("codex");
@@ -1149,7 +1188,7 @@ test("preflightCatalogFor: a catalog probed under another CLI version judges not
     const wasEnabled = codexHarness.enabled;
     harnesses.setEnabled("codex", true);
     scheduler.__testing.resetForTests();
-    scheduler.__testing.hydrateFromStore();
+    await scheduler.__testing.hydrateFromStore();
     try {
       expect(scheduler.preflightCatalogFor(codexHarness, "codex-cli 0.166.0").map((m) => m.id)).toEqual(["m1"]);
       expect(scheduler.preflightCatalogFor(codexHarness, null).map((m) => m.id)).toEqual(["m1"]);
@@ -1163,7 +1202,7 @@ test("preflightCatalogFor: a catalog probed under another CLI version judges not
   }
 });
 
-test("kindTargets: the built-in claude harness gets its own env, bin and an empty probe cwd; a disabled one gets none", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("kindTargets: the built-in claude harness gets its own env, bin and an empty probe cwd; a disabled one gets none", async () => {
   resetAll();
   await withClaudeBin("/nonexistent/agetor-offline-claude", async () => {
     const targets = await scheduler.__testing.kindTargets();
@@ -1179,5 +1218,222 @@ test("kindTargets: the built-in claude harness gets its own env, bin and an empt
     expect((await scheduler.__testing.kindTargets())["claude-code"]).toBeUndefined();
   } finally {
     harnesses.setEnabled("claude-code", was);
+  }
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("antigravity: the boot sweep and the periodic timer run `agy models`; a failure keeps the held catalog; a missing binary lists nothing", async () => {
+  resetAll();
+  preferences.delete("modelCatalog:kind:antigravity");
+  // A stub agy that records every invocation and lists one model, until the
+  // `signed-out` flag file makes it fail the way a signed-out agy does.
+  const dir = mkdtempSync(path.join("/tmp", "agetor-md-agy-"));
+  const log = path.join(dir, "calls.log");
+  const signedOut = path.join(dir, "signed-out");
+  const bin = path.join(dir, "agy");
+  writeFileSync(
+    bin,
+    [
+      "#!/bin/sh",
+      `echo "$*" >> '${log}'`,
+      `if [ -f '${signedOut}' ]; then echo 'Error: Please sign in to view available models.' >&2; exit 1; fi`,
+      `echo 'gemini-9-test-high Gemini 9 Test'`,
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  const calls = (): string[] => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : []);
+  // Keep the timer's sweeps quick: no other kind's real CLI is started.
+  const bins = {
+    AGETOR_ANTIGRAVITY_BIN: bin,
+    AGETOR_CODEX_BIN: "/nonexistent/agetor-test-codex",
+    AGETOR_CURSOR_BIN: "/nonexistent/agetor-test-cursor",
+    AGETOR_GEMINI_BIN: "/nonexistent/agetor-test-gemini",
+    AGETOR_FX_BIN: "/nonexistent/agetor-test-fx",
+    AGETOR_CLAUDE_BIN: "/nonexistent/agetor-test-claude",
+    AGETOR_COPILOT_BIN: "/nonexistent/agetor-test-copilot",
+    AGETOR_OPENCODE_BIN: "/nonexistent/agetor-test-opencode",
+  };
+  const prev = Object.fromEntries(Object.keys(bins).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, bins);
+  // Every antigravity row, not only the built-in one: another file in this
+  // process may have left an account behind, and any enabled one counts.
+  const antigravityRows = harnesses.list()
+    .filter((h) => h.kind === "antigravity")
+    .map((h) => ({ id: h.id, enabled: h.enabled !== false }));
+  const grouped = [
+    {
+      id: "gemini-9-test",
+      label: "Gemini 9 Test",
+      efforts: ["high"],
+      antigravity: { effortIds: { high: "gemini-9-test-high" } },
+    },
+  ];
+  try {
+    // Off: agy is signed in as the user, so nothing runs it.
+    for (const row of antigravityRows) harnesses.setEnabled(row.id, false);
+    await scheduler.refreshAllModels();
+    await scheduler.refreshHarnessModels("antigravity");
+    expect(calls()).toEqual([]);
+
+    // Only an additional account is On: `agy` is run as that account.
+    const home = path.join(dir, "account-home");
+    harnesses.insert({ id: "agy-md-account", kind: "antigravity", label: "a", home, bin, env: { AGY_MD_MARK: "account" } });
+    try {
+      harnesses.setEnabled("agy-md-account", true);
+      const target = (await scheduler.__testing.kindTargets()).antigravity;
+      expect([target?.skip, target?.bin, target?.env.AGY_MD_MARK, target?.env.HOME]).toEqual([undefined, bin, "account", home]);
+    } finally {
+      harnesses.delete("agy-md-account");
+    }
+
+    // Targets that can't be resolved say nothing about which accounts are On.
+    await discovery.refreshDiscoveredModels({ kindTargets: async () => { throw new Error("synthetic"); } });
+    expect(calls()).toEqual([]);
+    harnesses.setEnabled("antigravity", true);
+
+    // Boot (index.ts / headless.ts call it bare): one `agy models`.
+    await scheduler.refreshAllModels();
+    expect(calls()).toEqual(["models"]);
+    expect(discovery.getDiscoveredModels("antigravity")).toEqual(grouped);
+
+    // The periodic timer runs the same sweep.
+    scheduler.stopPeriodicDiscovery();
+    scheduler.startPeriodicDiscovery(100);
+    try {
+      const deadline = Date.now() + 15_000;
+      while (calls().length < 2 && Date.now() < deadline) await Bun.sleep(20);
+    } finally {
+      scheduler.stopPeriodicDiscovery();
+    }
+    expect(calls().length).toBeGreaterThanOrEqual(2);
+    expect(new Set(calls())).toEqual(new Set(["models"]));
+    // Drain whatever the timer queued before changing the stub.
+    await scheduler.refreshAllModels();
+
+    // A signed-out agy keeps the last catalog.
+    writeFileSync(signedOut, "");
+    const before = calls().length;
+    await scheduler.refreshAllModels();
+    expect(calls().length).toBeGreaterThan(before);
+    expect(discovery.getDiscoveredModels("antigravity")).toEqual(grouped);
+
+    // With nothing held, a binary that is not there lists nothing and the
+    // sweep still resolves.
+    resetAll();
+    preferences.delete("modelCatalog:kind:antigravity");
+    process.env.AGETOR_ANTIGRAVITY_BIN = "/nonexistent/agetor-test-agy";
+    await scheduler.refreshAllModels();
+    expect(discovery.getDiscoveredModels("antigravity")).toEqual([]);
+  } finally {
+    scheduler.stopPeriodicDiscovery();
+    for (const row of antigravityRows) harnesses.setEnabled(row.id, row.enabled);
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    preferences.delete("modelCatalog:kind:antigravity");
+    rmSync(dir, { recursive: true, force: true });
+    resetAll();
+  }
+}, 60_000);
+
+// `agy` runs signed in as an account, so the sweep starts it as one the user
+// has On: with that account's own binary and env (its HOME), and the built-in
+// row ahead of any other.
+test.skipIf(AGETOR_WINDOWS_SKIP)("antigravity: `agy models` runs as an account that is On, with its binary and env, the built-in row first", async () => {
+  resetAll();
+  preferences.delete("modelCatalog:kind:antigravity");
+  const dir = mkdtempSync(path.join("/tmp", "agetor-md-agy-as-"));
+  const log = path.join(dir, "calls.log");
+  const plant = (name: string): string => {
+    const bin = path.join(dir, name);
+    writeFileSync(
+      bin,
+      ["#!/bin/sh", `echo "${name} $* home=$HOME mark=$AGY_MD_MARK" >> '${log}'`, "echo 'gemini-9-test-high Gemini 9 Test'", ""].join("\n"),
+      { mode: 0o755 },
+    );
+    return bin;
+  };
+  const builtinBin = plant("agy-builtin");
+  const accountBin = plant("agy-account");
+  const calls = (): string[] => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : []);
+  const bins = {
+    AGETOR_ANTIGRAVITY_BIN: builtinBin,
+    AGETOR_CODEX_BIN: "/nonexistent/agetor-test-codex",
+    AGETOR_CURSOR_BIN: "/nonexistent/agetor-test-cursor",
+    AGETOR_GEMINI_BIN: "/nonexistent/agetor-test-gemini",
+    AGETOR_FX_BIN: "/nonexistent/agetor-test-fx",
+    AGETOR_CLAUDE_BIN: "/nonexistent/agetor-test-claude",
+    AGETOR_COPILOT_BIN: "/nonexistent/agetor-test-copilot",
+    AGETOR_OPENCODE_BIN: "/nonexistent/agetor-test-opencode",
+  };
+  const prev = Object.fromEntries(Object.keys(bins).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, bins);
+  const antigravityRows = harnesses.list()
+    .filter((h) => h.kind === "antigravity")
+    .map((h) => ({ id: h.id, enabled: h.enabled !== false }));
+  const home = path.join(dir, "account-home");
+  try {
+    for (const row of antigravityRows) harnesses.setEnabled(row.id, false);
+    harnesses.insert({ id: "agy-md-as", kind: "antigravity", label: "a", home, bin: accountBin, env: { AGY_MD_MARK: "account" } });
+    harnesses.setEnabled("agy-md-as", true);
+    const asAccount = `agy-account models home=${home} mark=account`;
+
+    // Only the account is On: the sweep, and a refresh of the account, run
+    // its binary with its env.
+    await scheduler.refreshAllModels();
+    expect(calls()).toEqual([asAccount]);
+    await scheduler.refreshHarnessModels("agy-md-as");
+    expect(calls()).toEqual([asAccount, asAccount]);
+    expect(discovery.getDiscoveredModels("antigravity").map((m) => m.id)).toEqual(["gemini-9-test"]);
+
+    // With the built-in row On too, that row is the one `agy` runs as.
+    harnesses.setEnabled("antigravity", true);
+    await scheduler.refreshAllModels();
+    expect(calls()).toHaveLength(3);
+    expect(calls()[2]).toStartWith("agy-builtin models home=");
+    expect(calls()[2]).not.toContain("mark=account");
+  } finally {
+    harnesses.delete("agy-md-as");
+    for (const row of antigravityRows) harnesses.setEnabled(row.id, row.enabled);
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    preferences.delete("modelCatalog:kind:antigravity");
+    rmSync(dir, { recursive: true, force: true });
+    resetAll();
+  }
+}, 30_000);
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("antigravity: hydrating a legacy flat modelCatalog:kind:antigravity preference normalizes it into grouped base + efforts", async () => {
+  resetAll();
+  preferences.set(
+    "modelCatalog:kind:antigravity",
+    JSON.stringify({
+      v: 1,
+      cliVersion: "1.5.18",
+      savedAt: 1,
+      models: [
+        { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+        { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)" },
+        { id: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)" },
+      ],
+    }),
+  );
+  try {
+    await scheduler.__testing.hydrateFromStore();
+    expect(discovery.getDiscoveredModels("antigravity")).toEqual([
+      {
+        id: "gemini-4-neon",
+        label: "Gemini 4 Neon",
+        efforts: ["high", "xhigh"],
+        antigravity: { effortIds: { high: "gemini-4-neon-high", xhigh: "gemini-4-neon-xhigh" } },
+      },
+      { id: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)" },
+    ]);
+  } finally {
+    preferences.delete("modelCatalog:kind:antigravity");
+    resetAll();
   }
 });

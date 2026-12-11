@@ -5,6 +5,7 @@ import { AgentIcon } from "@/components/kanban/AgentIcon";
 import { cn } from "@/lib/utils";
 import type { OnboardingStep, OnboardingStepId } from "@/lib/onboarding";
 import type { AgentKind, Harness, HarnessStatus } from "../../../shared/types.ts";
+import { AntigravityTermsLink } from "@/components/settings/AntigravitySignInField";
 import { t } from "@/lib/i18n";
 
 interface Props {
@@ -38,11 +39,11 @@ const STEP_LABEL: Record<OnboardingStepId, string> = {
  *  not the literal login invocation. Gemini is deliberately absent: `gemini`
  *  on its own isn't a login command, it's the CLI itself — see the prose
  *  fallback below. */
-const LOGIN_COMMAND: Partial<Record<AgentKind, string>> = {
+export const LOGIN_COMMAND: Partial<Record<AgentKind, string>> = {
   "claude-code": "claude /login",
   codex: "codex login",
   cursor: "cursor-agent login",
-  antigravity: "agy login",
+  antigravity: "agy acp --login",
   fx: "fx login",
   opencode: "opencode auth login",
   copilot: "copilot login",
@@ -167,6 +168,11 @@ function HarnessStepDetail({
                     {s.version && <span className="text-muted-foreground"> · {s.version}</span>}
                   </span>
                 </div>
+                {s.kind === "antigravity" && (
+                  <p className="ml-5 text-2xs">
+                    <AntigravityTermsLink />
+                  </p>
+                )}
                 <StatusNotices notices={s.notices} />
               </div>
             );

@@ -441,7 +441,17 @@ A Stop during an all-exhausted retry's mirror/transfer aborts the account move
 and settles like a Stop on an armed retry ("cancelled by user during the
 account retry"; the card stays blocked, the account does not change), and a
 Stop recorded during a retry is cleared when that retry ends, so it can never
-cancel a later, unrelated failover. When a launch freeze already left the swap
+cancel a later, unrelated failover. Cleared is not dropped: a Stop recorded on
+a limit settlement's, a retry's or a boot swap's window that no exit of that
+window read (one pressed as the card turns blocked and the countdown arms, a
+retry deferred for live background agents, a successor that failed to launch,
+a re-plan that re-armed) is taken while the claim is still held, marked on the
+claim so the release drops a waiting scheduled switch as stopped, and replayed
+through `cancelRun` once the claim is released, as if pressed then: the
+countdown ends, held background agents stop. The replay is skipped when a
+start claimed the task or minted a new run after the release
+(`takeLeftoverWindowStop` / `replayLeftoverWindowStop` in `orchestrator.ts`;
+reviews R-S1–R-S3, R-S28). When a launch freeze already left the swap
 for the next owner, a Stop clears `pendingSwap` and records the run
 `cancelled`, so the next owner does not finish it.
 The post-transfer step also re-reads the task, so an archive/stack delete during
@@ -1324,6 +1334,60 @@ the table. `snapshotHarnessState`
 `harness_mirror_sources` whole-row, so one test file's rows never reach the
 next ([testing-seams.md](testing-seams.md)).
 
+## Database access and atomic state writes
+
+The stack store, the failover engine and the session-transfer store read and
+write through the async database facade (`db-async.ts`), so every function in
+`harness-stacks.ts`, `harness-failover.ts` and `harness-session-transfer.ts`
+that touches the database returns a promise. The pure halves stay synchronous
+and shared: `pickNextMember`, `handoffSessionWins` and `sessionFromRuns` (the
+session-id rule, which the orchestrator's still-synchronous spawn paths call
+too, so the rule has one implementation).
+
+- **Named ops** own what must be one transaction: stack create / update /
+  delete (`stacks.*`, the delete clears every naming task's state in the same
+  transaction), the cooldown row writes (`limit.set` sweeps, reads and upserts
+  together; a fallback never shortens a later provider reset) and
+  `harnessState.cas`.
+- **Every `harness_state` write is a read-modify-write made atomic per task**
+  (`updateTaskState` / `patchTaskState` / `clearFailoverState`):
+  1. a per-task async mutex (`withTaskLock`) runs the whole read, the mutation
+     and the write, so two flows of this process (a settle and a timer, a
+     retry and a manual Run) never interleave;
+  2. the write is a compare-and-set (`harnessState.cas`): it lands only while
+     the stored state still serializes to what the mutation read, so a writer
+     outside the mutex (a stack delete clearing the state) is never overwritten
+     with a stale result; the step then re-reads and decides again (at most
+     five attempts). A mutation may therefore run more than once: its side
+     effects (arming a timer) must be idempotent.
+
+  There is no single op for the decision because it needs main-thread-only
+  state (the retry timers, the cached CLI version and model catalog, the live
+  hooks). A mutation must not call a locked function of the module (the lock is
+  not re-entrant). A mutation may return `KEEP_TASK_STATE` to leave the stored
+  state untouched (no write). Every check-then-write on the state (drop a
+  scheduled switch, defer a fired retry, spend an attempt, clear a manual
+  intent) is one mutation on the state read inside the step, never a read
+  followed by a patch.
+- **Retry timers.** `armAutoRetry`/`cancelAutoRetry` bump a per-task epoch. A
+  fired timer reads the persisted schedule across a database hop and stands
+  down when the epoch moved meanwhile (a re-arm or a cancel owns the retry).
+- **Orphan sweeps.** The sweep's "is this session being transferred or live on
+  a handoff row" check pairs an in-memory look (`transferInFlight`) with a
+  database read; a transfer that starts and ends inside the read bumps
+  `flightEpoch`, so the pair is asked again until nothing started meanwhile.
+  `removeCopiedPathsDetailed`'s `shouldStop` may be async.
+- **Chunk-handler work.** The per-run chunk handler is synchronous. The two
+  things in it that need the database (recording a limit signal, deciding
+  whether an API error belongs to a stack's swap) are queued on the run
+  (`queueChunkWork`) and the done handler waits for them (`settleChunkWork`)
+  before it reads `apiError`, `limitHit` or `limitRecorded`. The cooldown row
+  is therefore visible a database hop after the chunk, not within it.
+- **"Switch to next account" claims first.** An idle task's switch takes the
+  account-switch claim (and the switch-now marker) before planning the target,
+  so a message arriving while the plan reads the database is held behind the
+  move instead of starting a turn that makes the switch refuse as busy.
+
 ## Crash safety and boot
 
 - **`reconcileOrphans` does not orphan a swap's old run.** A `running` run that
@@ -1684,6 +1748,10 @@ against a core that predates `cancelled` it decides from the task as read
 before the request), the `⇄` marker in `agetor ls` and the TUI header, the `switch:`
 line in `agetor show`, and the card badge ("switch scheduled").
 
+## Logged-out Claude accounts
+
+A Claude Code account that `claude auth status` reports logged out (`{"loggedIn": false}`, exit 1) is skipped like an exhausted one: `memberUnusableReason` returns `not logged in` when either `loginEvidence` (the file/keychain check) or `peekClaudeLoggedIn` (the cached probe) says so, and `null` ("cannot tell") stays usable (fail-open). The probe is async and the planners are sync, so `warmStackLogins(task)` warms the cache (every account in the stack, in parallel, capped at 5 s). `prepareTaskHarness`, the limit swap and the all-exhausted retry await it before they plan, and each re-reads the task afterwards. A plain Stop during the retry's warm-up (recorded on its window as `swapCancelRequested`) ends the retry there, like a Stop caught by its `beforeCommit`: the countdown and its exhausted state end and the card stays blocked, instead of a wait plan re-arming it. `prepareTaskHarness` leaves a task that went live or got held during the probe alone, and its move carries a `beforeCommit` that declines (`aborted`, reported as no move, so the start drops no session) when the task goes live or gets held during the mirror or transfer. A manual start that the cache says is logged out everywhere re-probes every account once before it is refused. A start that moves off a logged-out CURRENT account says so (`skipped <account>: not logged in`, ahead of any skipped backups): the walk starts after the current account, so `plan.skipped` alone never names it. The two manual-switch paths (`switchTaskAccountNow`, `applyScheduledSwitch`) only start it without awaiting: each checks the task's state and takes its claim in one synchronous run that an await would split, so a start could slip in between (the `/harnesses` poll keeps the cache warm in the app, and a cold cache fails open). A skipped account gets the run status line `skipped <account label>: not logged in`; when every account is logged out the start is refused with the login hint (`run \`claude auth login\`, or open a terminal for this account from Settings → Harnesses`). The probe, its cache and its `.claude.json` rule are in [harnesses.md](harnesses.md#claude-code-login-pre-flight).
+
 ## Swap history
 
 `harness_swap_events` (migration 087) is a per-stack, append-only log of every
@@ -1813,6 +1881,7 @@ account move and every blocked outcome. The trigger per path is the table under
   identifiers, `escapeFreeText` for provider messages and titles) — a
   switch/continue line cannot repaint the log. A hidden continuation prints
   nothing (not even a blank line).
+- **App bar.** One **Harnesses** button (worst-state dot, enabled count, the tightest quota meter, a failover badge, "until HH:MM" when nothing can run) opens a panel grouped by stack: each live stack shows its members' state dots, headroom meter, earliest reset, the tasks failing over (click opens the task), Refresh, Manage stack… and Swap history (Settings → Harnesses on that stack's history). The rules live once in `src/mainview/lib/harness-bar.ts`; see [app-bar.md](app-bar.md).
 - **Webview.** *Settings → Harnesses* is the one page for accounts and stacks (the
   "Stacks" sidebar entry is gone; an old `stacks` deep link opens Harnesses).
   Each stack is a card of its accounts, primary first, with Edit, History and
@@ -1868,7 +1937,7 @@ account move and every blocked outcome. The trigger per path is the table under
   While the retry run itself is
   live the banner reads "Running on <account> after a quota reset (attempt n/3)."
   with no Run now (`src/mainview/lib/harness-stack-banner.ts`). The launch pickers
-  (`NewTaskForm`) say "This account can't start right now — the run starts on the
+  (`TaskLaunchPickers`, directly under the Harness picker) say "This account can't start right now — the run starts on the
   next usable account in its stack" instead of a red "not installed" box when
   `stackBackupCanServe`.
 - **Launch surfaces**: a launch is never refused client-side on an account
@@ -1881,7 +1950,9 @@ account move and every blocked outcome. The trigger per path is the table under
   surface shows an `n/m` position or "fails over" copy for it (webview, CLI,
   TUI, notifications); the card badge shows only a live state word. The rule
   lives once in `stackPositionText` (`src/shared/harness-stack.ts`), which the
-  CLI and the webview's `stackPositionFor` both use.
+  CLI and the webview's `stackPositionFor` both use. The app bar is stricter:
+  it treats a stack as live only with two or more **enabled** members
+  (`buildHarnessBarModel`, [app-bar.md](app-bar.md)).
 - **Notifications**: `harness-swap` is a quiet kind and its text omits the
   `(n/m)` position for a stack of fewer than two accounts (webview toast,
   headless core and CLI `--notify`, all by the one-account rule above);

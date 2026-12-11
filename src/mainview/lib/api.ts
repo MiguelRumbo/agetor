@@ -102,14 +102,22 @@ import type {
   TaskReference,
   TaskType,
   TerminalTab,
+  TmuxPromptAnswerBody,
   UpdateStatus,
   WorktreeGitStatus,
   WorktreeInfo,
   WorktreeTeardownResult,
 } from "../../shared/types.ts";
-import { TASK_EVENTS_REPLAY_META_EVENT } from "../../shared/types.ts";
+import type { RemoteDevicesResult, RemoteLogResult } from "../../shared/remote-types.ts";
+import type {
+  DictationErrorCode,
+  DictationModelId,
+  DictationSettings,
+  DictationStatus,
+} from "../../shared/dictation.ts";
+import { TASK_EVENTS_REPLAY_META_EVENT, taskListPath, type TaskDelta, type TaskListOptions } from "../../shared/types.ts";
+import { isTaskDelta, taskDeltaPath } from "../../shared/task-delta.ts";
 import { parseReplayMeta } from "../../shared/task-stream-resume.ts";
-import type { NotificationKind } from "../../shared/os-notification.ts";
 import type { DiscoveredModel } from "../../shared/model-options.ts";
 import type {
   BundleExportResponse,
@@ -262,14 +270,17 @@ export interface PendingAskQuestions {
     header?: string;
     multiSelect?: boolean;
     options: Array<{ id?: string; label: string; description?: string; preview?: string }>;
-    /** OpenCode cards only: this field takes typed free text. */
+    /** Form cards (OpenCode, Antigravity): this field takes typed free text. */
     allowCustom?: boolean;
   }>;
   createdAt: number;
-  source?: "scraper" | "cursor" | "opencode";
-  /** OpenCode cards only: at least one field takes typed free text. */
+  /** `"opencode"` is an OpenCode v2 form; `"antigravity"` is an `agy` ACP
+   *  elicitation form. Both are the same card shape and answer body. */
+  source?: "scraper" | "cursor" | "opencode" | "antigravity";
+  /** Form cards: at least one field takes typed free text. */
   allowCustom?: boolean;
-  /** OpenCode cards only: Skip may carry a reason the user types. */
+  /** OpenCode cards only: Skip may carry a reason the user types. An
+   *  Antigravity card sets it `false`. */
   allowReason?: boolean;
   title?: string;
   toolCallId?: string;
@@ -301,7 +312,17 @@ export interface PendingTmuxPrompt {
    *  Chrome startup prompt). Display-only: `choices[].key` is still what the
    *  answer route validates. See `tmuxChoiceLabel`. */
   hideKeys?: boolean;
+  /** What the card asks of the user (absent ≡ `"choice"`): `"enter"` is an
+   *  Enter-only screen (a Continue button), `"code"` the OAuth code prompt (a
+   *  one-line text box). Both carry empty `choices`. */
+  answerKind?: "choice" | "enter" | "code";
+  /** True when the dialog refused the first confirm and the card was
+   *  re-registered: the first click did not take, choose again. */
+  held?: boolean;
 }
+
+/** Body of `POST /tmux-prompts/:id/answer` (the shared exact-one type). */
+export type { TmuxPromptAnswerBody };
 
 /** The ACP tool call an fx permission request is asking about — mirrors
  *  `FxPermissionToolCall` on the server (`src/bun/interactions.ts`). Only
@@ -339,9 +360,9 @@ export interface PendingFxPermission {
   options: FxPermissionOption[];
   /** The agetor mode (`auto` | `ask` | `plan`) that caused this request to
    *  surface as a card — `yolo` auto-allows and never reaches here. */
-  mode: "auto" | "ask" | "plan";
+  mode: "auto" | "ask" | "plan" | (string & {});
   /** Which harness raised the card. Absent means fx. */
-  harness?: "fx" | "opencode";
+  harness?: "fx" | "opencode" | "antigravity";
   /** OpenCode cards only: Reject may carry a reason the user types. */
   allowReason?: boolean;
 }
@@ -448,6 +469,48 @@ function isStackChangedBody(body: unknown): body is HarnessStackChanged {
     && (body as { code?: unknown }).code === "stack-changed"
     && typeof (body as { stack?: unknown }).stack === "object"
     && (body as { stack?: unknown }).stack !== null;
+}
+
+/** Codes the dictation routes answer with (`{ code }` in the error body); the
+ *  controller maps each to a notice. Kept beside the type so the check below
+ *  can't drift from `DictationErrorCode`. */
+const DICTATION_ERROR_CODES: readonly DictationErrorCode[] = [
+  "busy", "helper-missing", "helper-crashed", "model-missing", "model-mismatch", "timeout",
+  "cancelled", "too-long", "bad-request", "no-space", "network", "internal",
+];
+
+/** The server's `DictationErrorCode` from any `ApiError` (`body.code`, checked
+ *  against the list above), or the one its status implies: 409 busy, 413
+ *  too-long, 400 bad-request. Null when the body carried none and the status
+ *  implies none. Reads the parsed body, so it works on a plain `ApiError`. */
+export function dictationErrorCodeFrom(cause: ApiError): DictationErrorCode | null {
+  const raw = cause.body && typeof cause.body === "object" ? (cause.body as { code?: unknown }).code : undefined;
+  const fromBody = DICTATION_ERROR_CODES.find((c) => c === raw);
+  return fromBody
+    ?? (cause.status === 409 ? "busy" : cause.status === 413 ? "too-long" : cause.status === 400 ? "bad-request" : null);
+}
+
+/** A non-2xx answer from a `/dictation/*` route, with the server's
+ *  `DictationErrorCode` (see `dictationErrorCodeFrom`) so callers branch on
+ *  `code`, not on text. `code` is null when the body carried none and the
+ *  status implies none. */
+export class DictationApiError extends ApiError {
+  readonly code: DictationErrorCode | null;
+  constructor(cause: ApiError) {
+    super(cause.message, cause.status, cause.body);
+    this.name = "DictationApiError";
+    this.code = dictationErrorCodeFrom(cause);
+  }
+}
+
+/** Run a dictation route call; a non-2xx answer rejects as a `DictationApiError`
+ *  (anything else, such as a network failure, passes through unchanged). */
+async function dictationCall<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (e) {
+    throw e instanceof ApiError && !(e instanceof DictationApiError) ? new DictationApiError(e) : e;
+  }
 }
 
 function j<T>(
@@ -651,10 +714,13 @@ export const api = {
   defaults: () => j<AppDefaults>("/defaults"),
   info: () => j<{ version: string }>("/info"),
   /** Toggle the window's macOS "zoom" state. Wired up to double-click on
-   *  the app bar in App.tsx because Electrobun's drag region doesn't
+   *  the app bar (components/app-bar/AppBar.tsx) because Electrobun's drag region doesn't
    *  implement the native title-bar double-click gesture. */
   toggleWindowZoom: () =>
-    j<{ ok: boolean; skipped?: string }>("/window/toggle-zoom", { method: "POST" }),
+    j<{ ok: boolean; skipped?: string; maximized?: boolean }>("/window/toggle-zoom", { method: "POST" }),
+  /** Windows/Linux app-bar caption buttons (the title bar is hidden). */
+  minimizeWindow: () => j<{ ok: boolean }>("/window/minimize", { method: "POST" }),
+  closeWindow: () => j<{ ok: boolean }>("/window/close", { method: "POST" }),
   /** Ask the main process to raise + focus the app window. A WKWebView's own
    *  `window.focus()` can't activate the host NSApplication, so every "bring
    *  agetor to front" affordance (toast clicks, etc.) has to round-trip
@@ -759,10 +825,15 @@ export const api = {
    *  arrive afterwards via the `harness_usage` `AppEvent` on
    *  `subscribeAppEvents`. */
   getAllUsage: () => j<HarnessQuota[]>("/usage"),
-  /** Force a fresh quota fetch for one harness, bypassing the poller's
-   *  cadence floor — the popover's manual Refresh button. */
-  refreshHarnessUsage: (id: string) =>
-    j<HarnessQuota>(`/harnesses/${encodeURIComponent(id)}/usage/refresh`, { method: "POST" }),
+  /** Fetch one harness's quota. By default the fetch is forced, bypassing the
+   *  poller's cadence floor (the manual Refresh button). `force: false` keeps
+   *  the floor, so a fresh snapshot comes back as it is: the on-demand read
+   *  the Harnesses panel makes when it opens. */
+  refreshHarnessUsage: (id: string, opts?: { force?: boolean }) =>
+    j<HarnessQuota>(
+      `/harnesses/${encodeURIComponent(id)}/usage/refresh${opts?.force === false ? "?force=0" : ""}`,
+      { method: "POST" },
+    ),
   /** Claude config dirs with a logged-in account that no harness points at
    *  yet — the Add-harness picker's "use an existing account" entries. */
   discoverAccounts: () => j<{ accounts: DiscoveredAccount[] }>("/harness-discovery"),
@@ -869,10 +940,12 @@ export const api = {
       { method: "POST", body: JSON.stringify({ text, options, planFingerprint }) },
       { retry: false },
     ),
-  /** A pipeline TASK's live run: the parent task plus every hidden step
-   *  task belonging to it (`GET /tasks/:id/pipeline`) — what
-   *  `PipelineRunView` needs in one round-trip. 404 unknown task, 400 the
-   *  task isn't a pipeline task. */
+  /** A pipeline TASK's live run: the parent task plus every hidden task
+   *  belonging to it (`GET /tasks/:id/pipeline`) — what `PipelineRunView`
+   *  needs in one round-trip. `steps` holds the step tasks and, beside them,
+   *  the helper tasks they delegated to (`helperOfTaskId` set,
+   *  `pipelineStepId` null). 404 unknown task, 400 the task isn't a pipeline
+   *  task. */
   getPipelineRun: (taskId: string) =>
     j<{ task: Task; steps: Task[] }>(`/tasks/${encodeURIComponent(taskId)}/pipeline`),
   /** Manually advance a blocked (or just-settled) pipeline execution: start
@@ -1029,12 +1102,34 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ paths }),
     }).then((r) => r.refs),
+  /** `resolveRefs` for the `file://` paths of the user's OWN drop or paste
+   *  (`capture-refs` rung 1, and nothing else): the same stat, plus
+   *  `previewTwins: true`, which asks the core to also write a preview twin of
+   *  each image so its thumbnail survives macOS's privacy block on the folder
+   *  (docs/architecture/security.md, "Preview twins"). `names` are the basenames
+   *  of the `File`s the same drop/paste carried; the core twins only a path one
+   *  of them vouches for, so a `file://` line in dragged text (agent output)
+   *  can't make it copy a file the user never dropped. Every other caller of
+   *  `/refs/resolve` names agent-chosen paths and must keep using
+   *  `resolveRefs`, which never sends the flag. */
+  resolveCapturedRefs: (paths: string[], names: string[]) =>
+    j<{ refs: TaskReference[] }>("/refs/resolve", {
+      method: "POST",
+      body: JSON.stringify({ paths, names, previewTwins: true }),
+    }).then((r) => r.refs),
   /** Recover the real paths of the drag/drop that just ended, off the macOS
    *  drag pasteboard — WKWebView exposes no `file://` URLs on a drop, so this
    *  is the fallback for non-image files/folders dragged from Finder. The
-   *  server stats each (directory-ness correct, nonexistent dropped). */
-  dragRefs: () =>
-    j<{ refs: TaskReference[] }>("/refs/drag", { method: "POST" }).then((r) => r.refs),
+   *  server stats each (directory-ness correct, nonexistent dropped).
+   *  `names` are the basenames of the `File`s the drop carried; the core
+   *  writes preview twins only for non-uploadable images those names vouch
+   *  for, so a drag pasteboard an agent rewrote mid-drag can't make it copy a
+   *  file the user never dropped. */
+  dragRefs: (names: string[]) =>
+    j<{ refs: TaskReference[] }>("/refs/drag", {
+      method: "POST",
+      body: JSON.stringify({ names }),
+    }).then((r) => r.refs),
   listBranches: (dir: string) =>
     j<BranchInfo[]>(`/projects/branches?path=${encodeURIComponent(dir)}`),
   /** `git fetch --all --prune` on the project so newly pushed remote branches
@@ -1783,7 +1878,19 @@ export const api = {
     if (scope.limit != null) params.set("limit", String(scope.limit));
     return j<{ files: string[]; truncated: boolean }>(`/files/index?${params.toString()}`, signal ? { signal } : undefined);
   },
-  listTasks: () => j<Task[]>("/tasks"),
+  /** Every task by default. The board poll passes `{ archived: "exclude",
+   *  keep }` so archived tasks stay server-side unless a view needs them
+   *  (`TaskListArchived`, docs/architecture/core-responsiveness.md). */
+  listTasks: (opts?: TaskListOptions) => j<Task[]>(taskListPath(opts)),
+  /** `GET /tasks?delta=1[&since=cursor]` - the board's delta refresh. An older
+   *  core ignores `delta=1` and answers a bare array; that comes back as is (a
+   *  full list) for the caller to treat as a snapshot with no cursor. */
+  listTaskDelta: async (opts?: TaskListOptions, since?: string | null): Promise<TaskDelta | Task[]> => {
+    const body = await j<unknown>(taskDeltaPath(opts, since));
+    if (isTaskDelta(body)) return body;
+    if (Array.isArray(body)) return body as Task[];
+    throw new Error("unexpected /tasks response");
+  },
   /** Single task by id, fresh from the server (bypasses the 2s board poll's
    *  staleness). Used to re-check a task's persisted draft right after the
    *  panel seeds from a possibly-stale polled object — see RunPanel's
@@ -2088,6 +2195,73 @@ export const api = {
     }),
   clearTaskDraft: (taskId: string) =>
     j<Task>(`/tasks/${taskId}/draft`, { method: "DELETE" }),
+  /** Append dictated text to a task's draft in one server transaction
+   *  (docs/plans/agetor-whisper.md §7.4). `retry: false`: a replay after a lost
+   *  response would append the text twice. */
+  appendTaskDraft: (taskId: string, text: string) =>
+    j<Task>(`/tasks/${encodeURIComponent(taskId)}/draft/append`, {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }, { retry: false }),
+
+  // Voice dictation (docs/plans/agetor-whisper.md §3.11). Every route is
+  // desktop-only (`APP`); the CLI token and a phone get 403.
+  getDictation: () => j<DictationStatus>("/dictation"),
+  /** Validates and stores the settings; answers the fresh status. A patch: a
+   *  field left out keeps its stored value, so a caller sends only what it
+   *  changes and can't overwrite an edit made elsewhere. */
+  putDictationSettings: (settings: Partial<DictationSettings>) =>
+    dictationCall(() => j<DictationStatus>("/dictation/settings", { method: "PUT", body: JSON.stringify(settings) })),
+  /** Start or resume a model download. Progress arrives as `dictation_model` events. */
+  startDictationModelDownload: (id: DictationModelId) =>
+    dictationCall(() => j<unknown>(`/dictation/models/${encodeURIComponent(id)}/download`, { method: "POST" })).then(() => undefined),
+  /** Cancel a download; the `.partial` file stays so a retry resumes. */
+  cancelDictationModelDownload: (id: DictationModelId) =>
+    dictationCall(() => j<unknown>(`/dictation/models/${encodeURIComponent(id)}/download`, { method: "DELETE" })).then(() => undefined),
+  /** Unload the model and delete its file and any `.partial`. */
+  removeDictationModel: (id: DictationModelId) =>
+    dictationCall(() => j<unknown>(`/dictation/models/${encodeURIComponent(id)}`, { method: "DELETE" })).then(() => undefined),
+  /** Start the helper and load the model, and reset its idle timer. Fire and
+   *  forget: a failure is swallowed here, because a warm-up that didn't happen
+   *  only means the load runs when the recording stops. An aborted `signal`
+   *  (the recording ended) drops the request, so it holds no connection. */
+  warmDictation: (signal?: AbortSignal): Promise<void> =>
+    j<unknown>("/dictation/warm", { method: "POST", signal }).then(() => undefined, () => undefined),
+  /** Language of the first seconds of a recording (the framed body from
+   *  `encodeDictationBody`). Never rejects: any failure, an aborted `signal`
+   *  included, answers `language: null`, so the final transcribe detects it
+   *  instead. */
+  detectDictationLanguage: (body: Uint8Array, signal?: AbortSignal): Promise<{ language: string | null }> =>
+    j<{ language: string | null }>("/dictation/detect", {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream" },
+      body: body as BodyInit,
+      signal,
+    }, { retry: false }).then(
+      (r) => ({ language: r && typeof r.language === "string" ? r.language : null }),
+      () => ({ language: null }),
+    ),
+  /** Transcribe a finished recording. Rejects with a `DictationApiError` (its
+   *  `code` is the server's `DictationErrorCode`); an aborted `signal` rejects
+   *  with the fetch's own AbortError. `retry: false`: the audio was already
+   *  taken, so a replay would only meet 409 busy. */
+  transcribeDictation: async (
+    body: Uint8Array,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; language: string | null; noSpeech: boolean }> => {
+    return dictationCall(() => j<{ text: string; language: string | null; noSpeech: boolean }>("/dictation/transcribe", {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream" },
+      body: body as BodyInit,
+      signal,
+    }, { retry: false }));
+  },
+  /** Cancel an in-flight transcription by its request id. An unknown id is a 204. */
+  cancelDictationTranscribe: (requestId: string) =>
+    j<unknown>(`/dictation/transcribe/${encodeURIComponent(requestId)}`, { method: "DELETE" }).then(() => undefined),
+  /** Open System Settings → Privacy → Microphone (a no-op on a headless core). */
+  openMicrophoneSettings: () =>
+    j<unknown>("/dictation/open-mic-settings", { method: "POST" }).then(() => undefined),
   /**
    * Open a file or directory with the OS default app. `path` may be absolute
    * or, when `taskId` is supplied, relative to the task's cwd
@@ -2175,8 +2349,9 @@ export const api = {
    *  tag. `url` is typically one of `taskDiffBlobUrl`'s / `pullBlobUrl`'s
    *  token-less outputs; the header is the only credential. Throws an `Error` whose
    *  message distinguishes a missing blob ("missing", 404) from one over
-   *  the server's size cap ("too-large", 413) from any other failure, so
-   *  callers can render a matching empty state. */
+   *  the server's size cap ("too-large", 413) from one the core couldn't read
+   *  ("denied", 403) from any other failure, so callers can render a matching
+   *  empty state. */
   fetchBlobBytes: async (url: string): Promise<ArrayBuffer> => {
     const res = await fetch(url, {
       headers: { "authorization": `Bearer ${API_TOKEN}` },
@@ -2184,6 +2359,7 @@ export const api = {
     if (!res.ok) {
       if (res.status === 404) throw new Error("missing");
       if (res.status === 413) throw new Error("too-large");
+      if (res.status === 403) throw new Error("denied");
       throw new Error(`${res.status} ${res.statusText}`);
     }
     return res.arrayBuffer();
@@ -2237,12 +2413,13 @@ export const api = {
   /** Answer claude's AskUserQuestion (scraper-sourced). One entry per
    *  question in the original tool input, in the same order.
    *
-   *  Mirrors `sendRunInput`'s shape for the custom/free-text answer path —
-   *  that's the only branch capable of a withhold (dismissing the modal then
-   *  delivering the answer as a follow-up turn via `sendInput`; the
-   *  drive-a-numbered-modal path types keys straight into the open modal, no
-   *  paste to withhold). `withheld`/`savedToBacklog`/`reason` are only ever
-   *  present alongside `ok: false`, and only for that free-text path — see
+   *  Mirrors `sendRunInput`'s shape for the withheld outcome. Two paths can
+   *  withhold: the message fallback (dismissing the modal then delivering the
+   *  answer as a follow-up turn via `sendInput`, which some OTHER blocking modal
+   *  can hold), and the drive of a Claude question with previews, when Claude's
+   *  notes field couldn't be confirmed on screen (`notes-abort`: nothing is sent
+   *  and the answer is saved to the Messages tray). `withheld`/`savedToBacklog`/
+   *  `reason` are only ever present alongside `ok: false` — see
    *  `/ask-questions/:id/answer` in server.ts. A request for a card that
    *  another request is still answering is refused 409 (thrown as `ApiError`). */
   skipAskQuestions: (id: string, reason?: string) =>
@@ -2257,6 +2434,8 @@ export const api = {
       withheld?: boolean;
       savedToBacklog?: boolean;
       reason?: string;
+      /** The answer text when saving it to the Messages tray failed. */
+      unsavedAnswer?: string;
       /** Which path delivered (or attempted) the answer: `"drive"` typed it into
        *  the live modal, `"message"` dismissed the modal and sent a follow-up. */
       delivery?: "drive" | "message";
@@ -2270,11 +2449,13 @@ export const api = {
   /** Answer a tmux-pane-scraped REPL prompt. `key` must be one of the
    *  keys advertised on the request — the server validates against the
    *  recorded set before injecting keystrokes via `tmux send-keys`. */
-  answerTmuxPrompt: (id: string, body: { key: string } | { reject: true }) =>
-    j<{ ok: boolean }>(`/tmux-prompts/${id}/answer`, {
+  answerTmuxPrompt: (id: string, body: TmuxPromptAnswerBody) =>
+    // `retry: false`: a replayed answer would type the keys (an Enter, an OAuth
+    // code) into the pane a second time.
+    j<{ ok: boolean; error?: string; held?: boolean }>(`/tmux-prompts/${id}/answer`, {
       method: "POST",
       body: JSON.stringify(body),
-    }),
+    }, { retry: false }),
   /** Answer an fx ACP permission request. `{ optionId }` must be one of the
    *  option ids the request advertised — the server validates against the
    *  recorded set before echoing it back into the ACP RPC reply.
@@ -2306,41 +2487,29 @@ export const api = {
       `/runs/${runId}/rebuild-events${limit ? `?limit=${limit}` : ""}`,
     ),
 
-  /** Fire a native macOS notification via the Bun process. Fire-and-forget
-   *  — the OS handles display. When `taskId` is provided, the Bun side
-   *  encodes it into an `agetor://task/<id>` deep-link so clicking the
-   *  notification opens straight to that task, not just app focus. */
-  notifyOS: (input: {
-    title: string;
-    body?: string;
-    subtitle?: string;
-    silent?: boolean;
-    taskId?: string;
-    /** The event kind; the core uses it for the entry's urgency (sound) and
-     *  for the reason-scoped removals. */
-    kind?: NotificationKind;
-  }) =>
-    j<{ ok: boolean }>("/notifications", {
-      method: "POST",
+  /** Tell the core what the window shows (focus, the open task, its view). The core decides every OS notification from it
+   *  (src/bun/notification-policy.ts); the webview no longer posts or clears one. Fire-and-forget: `lib/presence-report.ts`
+   *  debounces, dedupes and backs off. */
+  reportPresence: (input: { focused: boolean; selectedTaskId: string | null; view: "run-panel" | "pipeline" | null }) =>
+    j<{ ok: boolean }>("/app/presence", {
+      method: "PUT",
       body: JSON.stringify(input),
-    }),
-
-  /** Remove a task's Notification Center entry (the focused-window update
-   *  path: the in-app toast carries the news, so the older entry goes).
-   *  Fire-and-forget like `notifyOS`; callers `.catch(() => {})`. */
-  clearTaskNotification: (taskId: string) =>
-    j<{ ok: boolean }>(`/notifications/${encodeURIComponent(taskId)}`, {
-      method: "DELETE",
     }),
 
   /** App-wide lifecycle event stream. Live-only (no replay) — subscribers
    *  see events from the moment they connect. Used by the toast hook in
    *  App.tsx to surface success / error / pending-input across every task
    *  without subscribing per-task. */
-  subscribeGlobalEvents(onEvent: (e: GlobalEvent) => void): () => void {
+  subscribeGlobalEvents(
+    onEvent: (e: GlobalEvent) => void,
+    /** Connection state of this one stream (the board's poll cadence follows it). */
+    onConnection?: (connected: boolean) => void,
+  ): () => void {
     return openEventStream(
       `${BASE}/events`,
       {
+        onOpen: () => onConnection?.(true),
+        onClose: () => onConnection?.(false),
         onMessage: (data) => {
           try {
             const parsed = JSON.parse(data);
@@ -2421,6 +2590,24 @@ export const api = {
    *  webview can only turn it off. */
   turnOffRemoteAccess: () =>
     j<RemoteAccessStatus>("/remote-access", { method: "DELETE" }, { retry: false }),
+  /** The paired phones and why a row is not trusted. There is no route that pairs a phone or changes its level: only the app's native window does. */
+  getRemoteDevices: () => j<RemoteDevicesResult>("/remote-access/devices"),
+  revokeRemoteDevice: (id: string) =>
+    j<{ ok: true }>(`/remote-access/devices/${encodeURIComponent(id)}`, { method: "DELETE" }, { retry: false }),
+  revokeAllRemoteDevices: () => j<{ ok: true }>("/remote-access/devices", { method: "DELETE" }, { retry: false }),
+  getRemoteLog: (opts: { limit?: number; beforeSeq?: number } = {}) => {
+    const q = new URLSearchParams();
+    if (opts.limit !== undefined) q.set("limit", String(opts.limit));
+    if (opts.beforeSeq !== undefined) q.set("beforeSeq", String(opts.beforeSeq));
+    const qs = q.size > 0 ? `?${q.toString()}` : "";
+    return j<RemoteLogResult>(`/remote-access/log${qs}`);
+  },
+  /** The Mac's Detach button for a phone's terminal on a task. */
+  detachPhoneTerminal: (taskId: string) =>
+    j<{ ok: true; detached: boolean }>(`/tasks/${encodeURIComponent(taskId)}/phone-terminal`, { method: "DELETE" }, { retry: false }),
+  /** The name phones show for this Mac (at most 40 characters). */
+  setMacName: (name: string) =>
+    j<void>("/preferences/remoteMacName", { method: "PUT", body: JSON.stringify({ value: name }) }),
 
   subscribeRun(runId: string, onEvent: (e: RunEvent) => void): () => void {
     return openEventStream(

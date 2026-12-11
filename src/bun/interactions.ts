@@ -1,12 +1,21 @@
 import { randomUUID } from "node:crypto";
-// Lazy cycle: db.ts imports `countPendingForTask`/`pendingCountsByTask` from
-// this module, and this module reads `tasks` back — safe ONLY because both
-// sides touch the other's exports from function bodies (never at module
-// scope). See the matching note at the top of db.ts before adding any
-// top-level use of `tasks` here.
-import { insertCursorAsk, resolveCursorAsk, runs, tasks } from "./db.ts";
+// The registry stays synchronous (the count functions below are read by db.ts's
+// badge-count thunks, and `register*` / `answer*` return values callers use at
+// once). Its database calls go through the async facade: writes whose order
+// matters are posted in call order (the worker answers FIFO) and not awaited,
+// and a failure is logged, never thrown into a registration or an answer.
+import { insertCursorAsk, op, resolveCursorAsk, runs, tasks } from "./db-async.ts";
+import { appendAndEmit } from "./run-emit-queue.ts";
+import { joinAnswerNote, REPLY_TEXT_MAX } from "../shared/answer-note.ts";
 import { questionText } from "../shared/cursor-ask.ts";
+import { noteDecorationChanged } from "./task-decoration-rev.ts";
+import { redactPaneSecrets } from "./claude-prompt-screens.ts";
 import type { RunEvent } from "../shared/types.ts";
+import type {
+  AntigravityAskField,
+  AntigravityElicitation,
+  AntigravityElicitationReply,
+} from "./antigravity-acp.ts";
 
 /**
  * In-process registry for user interactions an agent needs to drive through
@@ -81,8 +90,8 @@ export interface AskQuestion {
    *  `Chat about this`), where typed characters would act as hotkeys; absent
    *  means unknown / the normal layout. */
   hasTypeRow?: boolean;
-  /** OpenCode cards only: whether this field accepts typed free text next to
-   *  (or instead of) its options. Absent on every other source. */
+  /** OpenCode and Antigravity form cards: whether this field accepts typed free
+   *  text next to (or instead of) its options. Absent on every other source. */
   allowCustom?: boolean;
 }
 
@@ -106,8 +115,10 @@ export interface AskQuestionsRequest {
    * ACP `cursor/ask_question` awaiter: the answer route resolves the promise
    * instead of sending keys. `"opencode"` is an OpenCode v2 form: the answer
    * route resolves the driver's awaiter and the driver replies to the server.
+   * `"antigravity"` is an `agy` ACP elicitation form: the same shape, answered
+   * back to the driver's awaiter as the elicitation reply.
    */
-  source?: "scraper" | "cursor" | "opencode";
+  source?: "scraper" | "cursor" | "opencode" | "antigravity";
   /** Cursor tool title (`args.title`). Omitted when the call set none. */
   title?: string;
   /** Raw Cursor tool-call id. Stored for the row key; never a URL segment. */
@@ -124,18 +135,21 @@ export interface AskQuestionsRequest {
   /** Pane fingerprint — used by the scraper for two-tick stability, dup
    *  suppression, and auto-cancel when the modal leaves the pane. */
   fingerprint?: string;
-  /** OpenCode cards only: true when at least one field takes typed free text
-   *  (each question carries its own `allowCustom`). */
+  /** Form cards (OpenCode, Antigravity): true when at least one field takes
+   *  typed free text (each question carries its own `allowCustom`). */
   allowCustom?: boolean;
-  /** OpenCode cards only: Skip may carry a reason the user types. */
+  /** OpenCode cards only: Skip may carry a reason the user types. An
+   *  Antigravity card sets it `false`: an elicitation reply has no words. */
   allowReason?: boolean;
 }
 
 /** What a Cursor ask promise resolves to. The driver turns this into the
  *  nested ACP result. Labels have already been mapped to option ids. */
 export type CursorAskAnswer =
-  | { outcome: "answered"; answers: Array<{ questionId: string; selectedOptionIds: string[]; freeformText?: string }> }
-  | { outcome: "skipped" }
+  | { outcome: "answered"; answers: Array<{ questionId: string; selectedOptionIds: string[] }> }
+  /** `reason` carries every answer when the user typed text (`cursorAskReply`);
+   *  absent on a plain Skip. */
+  | { outcome: "skipped"; reason?: string }
   | { outcome: "cancelled" };
 
 export interface CursorAskQuestionInput {
@@ -247,7 +261,33 @@ export interface TmuxPromptRequest {
    *  reaches a keystroke or a fingerprint. Consumed in the webview through
    *  `tmuxChoiceLabel` (src/mainview/lib/tmux-prompt.ts). */
   hideKeys?: boolean;
+  /** What the card asks of the user. Absent ≡ `"choice"` (one button per
+   *  `choices` row, or the unparsable "answer it in the terminal" card).
+   *  `"enter"` is an Enter-only screen (`Login successful. Press Enter to
+   *  continue…`): no choices, one Continue action that sends a single Enter.
+   *  `"code"` is the OAuth `Paste code here if prompted >` screen: no choices,
+   *  one text box whose value is typed into the pane. Neither is ever
+   *  answered automatically. Both carry empty `choices` and are never
+   *  `unparsable` (docs/architecture/harness-claude-code.md). */
+  answerKind?: "choice" | "enter" | "code";
+  /** True on a card re-registered because the dialog refused the first
+   *  confirm and now shows its "held" footer (`To add it, press ↓ to Yes,
+   *  then Enter`): the user's click did not take, choose again. */
+  held?: boolean;
+  /** Cursor-independent identity of the dialog this card was registered for.
+   *  It travels with the card (SSE, `/interactions/pending`) but no client
+   *  reads it; it holds nothing the card's `paneText` doesn't (the add-dir
+   *  path, or a hash). The card drive
+   *  re-reads the live pane and refuses to send a key unless the dialog on
+   *  screen has this same identity: the fingerprint of a menu includes its
+   *  cursor, which moves. Absent on a card the drive does not re-verify. */
+  identity?: string;
 }
+
+/** Answer sentinels for the two non-choice card kinds. The OAuth code itself
+ *  never enters the registry: the promise resolves with `__code__`. */
+export const TMUX_ENTER_ANSWER = "__enter__";
+export const TMUX_CODE_ANSWER = "__code__";
 
 export interface TmuxPromptAnswer {
   /** Must equal one of the keys advertised on the request. The route
@@ -314,13 +354,19 @@ export interface FxPermissionRequest {
    *  first place — `yolo` auto-allows and never reaches this registry.
    *  Carried through so the UI can tailor copy without having to re-derive
    *  it from the task row. */
-  mode: "auto" | "ask" | "plan";
+  mode: FxPermissionMode;
   /** Which harness raised the card. Absent means fx (every card that
    *  predates OpenCode). */
-  harness?: "fx" | "opencode";
+  harness?: "fx" | "opencode" | "antigravity";
   /** OpenCode cards only: Reject may carry a reason the user types. */
   allowReason?: boolean;
 }
+
+/** The modes a permission card can carry: fx and OpenCode use auto/ask/plan;
+ *  Antigravity adds its own `askAll` and `yolo` ids
+ *  (docs/architecture/harness-antigravity.md). A closed list on purpose: the
+ *  Companion's JSON Schema for this request is generated from it. */
+export type FxPermissionMode = "auto" | "ask" | "plan" | "askAll" | "yolo";
 
 /** `{ optionId }` echoes the user's pick straight back to fx's
  *  `outcome: { outcome: "selected", optionId }`. `{ cancelled: true }` is the
@@ -349,6 +395,13 @@ interface AskQuestionsEntry {
     fields: OpencodeAskField[];
     resolve: (answer: OpencodeAskAnswer) => void;
     answer: Promise<OpencodeAskAnswer>;
+  };
+  /** Antigravity cards only. `key` is the `antigravityAskByRequest` index key. */
+  antigravity?: {
+    key: string;
+    fields: AntigravityAskField[];
+    resolve: (reply: AntigravityElicitationReply) => void;
+    answer: Promise<AntigravityElicitationReply>;
   };
 }
 interface TmuxPromptEntry {
@@ -386,6 +439,11 @@ function opencodeKey(taskId: string, serverId: string): string {
   return `${taskId}\0${serverId}`;
 }
 
+/** `taskId + runId + elicitation request id` → ask card id. The run is part of
+ *  the key because each turn is its own `agy acp` child, whose JSON-RPC ids
+ *  start again at 1. */
+const antigravityAskByRequest = new Map<string, string>();
+
 /** Every removal of a permission card goes through here so the OpenCode
  *  request index never outlives its card. */
 function deleteFxPermission(id: string, entry: FxPermissionEntry): void {
@@ -393,10 +451,11 @@ function deleteFxPermission(id: string, entry: FxPermissionEntry): void {
   if (entry.opencode) opencodePermByRequest.delete(entry.opencode.key);
 }
 
-/** Same for ask cards and the OpenCode form index. */
+/** Same for ask cards and the OpenCode and Antigravity request indexes. */
 function deleteAskEntry(id: string, entry: AskQuestionsEntry): void {
   askQuestions.delete(id);
   if (entry.opencode) opencodeAskByForm.delete(entry.opencode.key);
+  if (entry.antigravity) antigravityAskByRequest.delete(entry.antigravity.key);
 }
 
 /**
@@ -449,24 +508,49 @@ export function recordCursorAskToolResult(args: {
     isError: false,
   });
   const lineUuid = `tool_call:${args.toolCallId}:completed`;
-  let inserted: ReturnType<typeof runs.appendEvent>;
+  // Fire-and-forget by design: callers are sync (cancelPendingForTask, a route
+  // that does not need the row). `appendAndEmit` keeps this run's live sends in
+  // id order; a missing run row (insert throws) is ignored like before.
+  void appendAndEmit(
+    args.runId,
+    () => runs.appendEvent(args.runId, "tool_result", data, lineUuid),
+    (inserted) => {
+      if (inserted == null) return;
+      emitRunEvent({
+        runId: args.runId,
+        taskId: args.taskId,
+        stream: "tool_result",
+        data,
+        ts: inserted.ts,
+        id: inserted.id,
+      });
+    },
+  ).catch(() => { /* a run row that is gone: the card still resolves */ });
+}
+
+function logCursorAskWriteError(err: unknown): void {
+  console.error("[interactions] cursor ask write failed", err);
+}
+
+let cardRegisteredListener: ((taskId: string) => void) | null = null;
+
+/**
+ * A listener called synchronously each time a card is registered for a task
+ * (any kind), so a module that needs the task's harness in a synchronous check
+ * can load it. Returns the previous listener (tests restore it).
+ */
+export function setCardRegisteredListener(fn: ((taskId: string) => void) | null): ((taskId: string) => void) | null {
+  const prev = cardRegisteredListener;
+  cardRegisteredListener = fn;
+  return prev;
+}
+
+function noteCardRegistered(taskId: string): void {
+  noteDecorationChanged(taskId, pipelineParentCache.get(taskId)); // pending count moved (task delta + push)
   try {
-    inserted = runs.appendEvent(args.runId, "tool_result", data, lineUuid);
-  } catch {
-    return;
-  }
-  if (inserted == null) return;
-  try {
-    emitRunEvent({
-      runId: args.runId,
-      taskId: args.taskId,
-      stream: "tool_result",
-      data,
-      ts: inserted.ts,
-      id: inserted.id,
-    });
-  } catch {
-    /* the row is already the record */
+    cardRegisteredListener?.(taskId);
+  } catch (e) {
+    console.error("[interactions] card listener failed", e);
   }
 }
 
@@ -508,6 +592,7 @@ export function setResolvedBroadcaster(fn: ResolveBroadcastFn): ResolveBroadcast
  *  of the maps should call this with the request it removed so the UI
  *  hears about it. */
 function fanoutResolved(req: AnyRequest): void {
+  noteDecorationChanged(req.taskId, req.pipelineParentId ?? pipelineParentCache.get(req.taskId)); // card gone
   broadcastResolved({
     id: req.id,
     taskId: req.taskId,
@@ -517,18 +602,76 @@ function fanoutResolved(req: AnyRequest): void {
   });
 }
 
-/** `tasks.get(taskId)?.pipelineParentId`, as the optional-field spread every
- *  `register*` below stamps onto its request — `undefined` (key omitted, so
- *  existing JSON shapes stay byte-identical) for an ordinary task, an
- *  unknown task id, or when the db can't answer (never throws: a
- *  registration must not fail because of a parent lookup). */
-function pipelineParentFor(taskId: string): { pipelineParentId?: string } {
-  try {
-    const parentId = tasks.get(taskId)?.pipelineParentId;
-    return typeof parentId === "string" && parentId.length > 0 ? { pipelineParentId: parentId } : {};
-  } catch {
-    return {};
-  }
+/** Step task id -> its pipeline parent. A task's `pipelineParentId` is fixed at
+ *  creation, so an entry never goes stale. It is authoritative for every live
+ *  step: the pipeline runner notes each step as it creates it
+ *  (`notePipelineParent`), boot preloads every stored one
+ *  (`preloadPipelineParents`), and a deleted step is dropped
+ *  (`forgetPipelineParent`). Entries of archived steps stay until delete (the
+ *  orchestrator's archive path would have to call `forgetPipelineParent`; an
+ *  unarchive then re-learns the parent by the fallback lookup below). */
+const pipelineParentCache = new Map<string, string>();
+let warnedParentFallback = false;
+
+/** Record a step task's parent. Call before anything can register a card for it. */
+export function notePipelineParent(taskId: string, parentId: string): void {
+  pipelineParentCache.set(taskId, parentId);
+}
+
+/** Every known (step task id, pipeline parent id) pair, for the delta route's
+ *  fold of a step's pending count into its parent's. */
+export function pipelineParentPairs(): IterableIterator<[string, string]> {
+  return pipelineParentCache.entries();
+}
+
+/** Drop a deleted step task's entry. */
+export function forgetPipelineParent(taskId: string): void {
+  pipelineParentCache.delete(taskId);
+}
+
+/** Load every non-archived step -> parent mapping (one query). Boot awaits this
+ *  before the gate opens. */
+export async function preloadPipelineParents(): Promise<number> {
+  const pairs = await op("pipeline.stepParents", []);
+  for (const [stepId, parentId] of pairs) pipelineParentCache.set(stepId, parentId);
+  return pairs.length;
+}
+
+/** Test seam: forget every noted parent. */
+export function clearPipelineParentCacheForTests(): void {
+  pipelineParentCache.clear();
+  warnedParentFallback = false;
+}
+
+/** The optional-field spread every `register*` below stamps onto its request:
+ *  the task's `pipelineParentId` from the cache, synchronously (key omitted, so
+ *  existing JSON shapes stay byte-identical, for an ordinary task).
+ *
+ *  A task the cache does not know is looked up in the database as a FALLBACK
+ *  only: it should not happen (every step is noted at creation or preloaded at
+ *  boot), so it logs once. If the lookup finds a parent, the live card (found by
+ *  `cardId`) is stamped and republished as an "update". Never throws: a
+ *  registration must not fail because of a parent lookup. */
+function pipelineParentFor(taskId: string, cardId: string): { pipelineParentId?: string } {
+  const cached = pipelineParentCache.get(taskId);
+  if (cached !== undefined) return { pipelineParentId: cached };
+  void tasks.get(taskId).then((task) => {
+    const parentId = task?.pipelineParentId;
+    if (typeof parentId !== "string" || parentId.length === 0) return;
+    if (!warnedParentFallback) {
+      warnedParentFallback = true;
+      console.warn("[interactions] a pipeline step registered a card before its parent was noted; stamped by lookup");
+    }
+    pipelineParentCache.set(taskId, parentId);
+    // The card was registered while the parent was unknown, so the pending-count
+    // hook above marked only the step: the parent's folded badge needs a nudge.
+    noteDecorationChanged(taskId, parentId);
+    const live = askQuestions.get(cardId)?.req ?? tmuxPrompts.get(cardId)?.req ?? fxPermissions.get(cardId)?.req;
+    if (!live || live.pipelineParentId !== undefined) return;
+    live.pipelineParentId = parentId;
+    broadcast(live, "update");
+  }).catch(() => { /* a registration must not fail because of a parent lookup */ });
+  return {};
 }
 
 /* ────────────────────────────────────────────────────────────────────────── *
@@ -555,7 +698,7 @@ export function registerScrapedAskQuestions(args: {
     id,
     taskId: args.taskId,
     runId: args.runId,
-    ...pipelineParentFor(args.taskId),
+    ...pipelineParentFor(args.taskId, id),
     questions: args.questions,
     createdAt: Date.now(),
     source: "scraper",
@@ -563,6 +706,7 @@ export function registerScrapedAskQuestions(args: {
   };
   // No awaiter — the answer is driven via send-keys, not a promise resolve.
   askQuestions.set(id, { req, resolve: () => { /* scraper-sourced: no hook promise */ } });
+  noteCardRegistered(req.taskId);
   // The orchestrator's `emit` fan-out has no per-listener try/catch, so a
   // throwing listener must not strand this entry as a phantom pending card.
   try {
@@ -667,7 +811,7 @@ export function registerCursorAskQuestions(args: RegisterCursorAskArgs): {
     id,
     taskId: args.taskId,
     runId: args.runId,
-    ...pipelineParentFor(args.taskId),
+    ...pipelineParentFor(args.taskId, id),
     questions,
     createdAt: Date.now(),
     source: "cursor",
@@ -677,7 +821,9 @@ export function registerCursorAskQuestions(args: RegisterCursorAskArgs): {
     ...(title !== undefined ? { title } : {}),
   };
   if (args.persist !== false) {
-    insertCursorAsk({
+    // Posted now, not awaited: `register*` is sync. The worker answers in call
+    // order, so a later `resolveCursorAsk` always lands after this insert.
+    void insertCursorAsk({
       taskId: args.taskId,
       toolCallId: args.toolCallId,
       runId: args.runId,
@@ -690,13 +836,14 @@ export function registerCursorAskQuestions(args: RegisterCursorAskArgs): {
           options: q.options.map((o) => ({ id: o.id, label: o.label })),
         })),
       },
-    });
+    }).catch(logCursorAskWriteError);
   }
   let resolveCursor!: (answer: CursorAskAnswer) => void;
   const cursorAnswer = new Promise<CursorAskAnswer>((resolve) => {
     resolveCursor = resolve;
   });
   askQuestions.set(id, { req, resolve: () => { /* cursor: the awaiter is resolveCursor */ }, resolveCursor, cursorAnswer });
+  noteCardRegistered(req.taskId);
   cursorAskByTool.set(key, id);
   try {
     broadcast(req);
@@ -713,13 +860,13 @@ export function registerCursorAskQuestions(args: RegisterCursorAskArgs): {
   return { id, req, answer: cursorAnswer };
 }
 
-/** Write the outcome, then resolve the Cursor awaiter. Returns false when
+/** Post the outcome write (the worker applies it in call order), then resolve the Cursor awaiter. Returns false when
  *  the id is unknown or is not a Cursor card. */
 export function answerCursorAsk(id: string, answer: CursorAskAnswer): boolean {
   const entry = askQuestions.get(id);
   if (!entry?.resolveCursor) return false;
   const toolCallId = entry.req.toolCallId;
-  if (toolCallId) resolveCursorAsk(entry.req.taskId, toolCallId, answer.outcome);
+  if (toolCallId) void resolveCursorAsk(entry.req.taskId, toolCallId, answer.outcome).catch(logCursorAskWriteError);
   askQuestions.delete(id);
   cursorAskByTool.delete(cursorAskKey(entry.req.taskId, toolCallId ?? ""));
   entry.resolveCursor(answer);
@@ -780,7 +927,23 @@ export function registerTmuxPrompt(args: {
   /** Display-only: hide the synthetic `N. ` prefixes on the card. See
    *  `TmuxPromptRequest.hideKeys`. */
   hideKeys?: boolean;
+  /** See `TmuxPromptRequest.answerKind`. */
+  answerKind?: "choice" | "enter" | "code";
+  /** See `TmuxPromptRequest.held`. */
+  held?: boolean;
+  /** See `TmuxPromptRequest.identity`. */
+  identity?: string;
 }): { id: string; req: TmuxPromptRequest; answer: Promise<TmuxPromptAnswer> } {
+  // A non-choice card has nothing to pick from and nothing to hand to the
+  // unparsable "answer it in the terminal" branch; mixing them would let the
+  // route's closed allow-list disagree with what the card renders.
+  if (args.answerKind === "enter" || args.answerKind === "code") {
+    if (args.choices.length > 0 || args.unparsable === true) {
+      throw new Error(
+        `registerTmuxPrompt: answerKind '${args.answerKind}' takes no choices and is never unparsable`,
+      );
+    }
+  }
   // Defend the reserved-key namespace — `__external__` / `__cancelled__`
   // must be unambiguously sentinels, not legitimate user keystrokes.
   for (const c of args.choices) {
@@ -808,8 +971,11 @@ export function registerTmuxPrompt(args: {
     id,
     taskId: args.taskId,
     runId: args.runId,
-    ...pipelineParentFor(args.taskId),
-    paneText: args.paneText,
+    ...pipelineParentFor(args.taskId, id),
+    // The ONE point every card's pane text passes through: a code typed into
+    // the OAuth prompt (in the terminal, or echoed back by the pane) must
+    // never be stored, broadcast over SSE or shown on a card.
+    paneText: redactPaneSecrets(args.paneText),
     choices: args.choices,
     cursorIndex: args.cursorIndex,
     nav: args.nav,
@@ -818,9 +984,13 @@ export function registerTmuxPrompt(args: {
     unparsable: args.unparsable,
     confirmKey: args.confirmKey,
     hideKeys: args.hideKeys,
+    ...(args.answerKind && args.answerKind !== "choice" ? { answerKind: args.answerKind } : {}),
+    ...(args.held ? { held: true } : {}),
+    ...(args.identity ? { identity: args.identity } : {}),
   };
   const answer = new Promise<TmuxPromptAnswer>((resolve) => {
     tmuxPrompts.set(id, { req, resolve });
+    noteCardRegistered(req.taskId);
   });
   // The orchestrator's `emit` fan-out has no per-listener try/catch, so a
   // throwing listener must not strand this entry as a phantom pending card.
@@ -892,7 +1062,10 @@ export function registerFxPermission(args: {
   runId: string;
   toolCall: FxPermissionToolCall;
   options: FxPermissionOption[];
-  mode: "auto" | "ask";
+  /** The agetor mode the task runs in (Antigravity passes its own ids, e.g. `askAll`). */
+  mode: FxPermissionMode;
+  /** Antigravity cards pass `"antigravity"`; absent means fx. */
+  harness?: "antigravity";
 }): { id: string; req: FxPermissionRequest; answer: Promise<FxPermissionAnswer> } {
   const id = randomUUID();
   const req: FxPermissionRequest = {
@@ -900,14 +1073,16 @@ export function registerFxPermission(args: {
     id,
     taskId: args.taskId,
     runId: args.runId,
-    ...pipelineParentFor(args.taskId),
+    ...pipelineParentFor(args.taskId, id),
     createdAt: Date.now(),
     toolCall: args.toolCall,
     options: args.options,
     mode: args.mode,
+    ...(args.harness ? { harness: args.harness } : {}),
   };
   const answer = new Promise<FxPermissionAnswer>((resolve) => {
     fxPermissions.set(id, { req, resolve });
+    noteCardRegistered(req.taskId);
   });
   // The orchestrator's `emit` fan-out has no per-listener try/catch, so a
   // throwing listener must not strand this entry as a phantom pending card.
@@ -960,13 +1135,14 @@ export function findFxPermissionById(id: string): FxPermissionRequest | null {
  * same sweep, counts and UI); forms share the ask-questions card.
  *
  * Words: the only strings that ever reach the model through these cards are
- * option values and what the user typed (`normalizeReplyText`). Cancel and
- * Skip-without-reason carry no text at all.
+ * option values, what the user typed (`normalizeReplyText`) and, for a single
+ * choice answered with an option AND a note, the `Notes:` join
+ * (`joinAnswerNote`). Cancel and Skip-without-reason carry no text at all.
  * ────────────────────────────────────────────────────────────────────────── */
 
 /** Longest reason or free-text answer the answer routes accept, in chars
  *  after trimming. */
-export const OPENCODE_REPLY_TEXT_MAX = 4096;
+export const OPENCODE_REPLY_TEXT_MAX = REPLY_TEXT_MAX;
 
 export type OpencodePermissionDecision = "once" | "always" | "reject";
 
@@ -1030,7 +1206,7 @@ export function registerOpencodePermission(args: {
     id,
     taskId: args.taskId,
     runId: args.runId,
-    ...pipelineParentFor(args.taskId),
+    ...pipelineParentFor(args.taskId, id),
     createdAt: Date.now(),
     toolCall: args.toolCall,
     options: opencodePermissionOptions(),
@@ -1053,6 +1229,7 @@ export function registerOpencodePermission(args: {
   };
   fxPermissions.set(id, entry);
   opencodePermByRequest.set(key, id);
+  noteCardRegistered(entry.req.taskId);
   try {
     broadcast(req);
   } catch (err) {
@@ -1126,7 +1303,7 @@ export function registerOpencodeAskQuestions(args: {
     id,
     taskId: args.taskId,
     runId: args.runId,
-    ...pipelineParentFor(args.taskId),
+    ...pipelineParentFor(args.taskId, id),
     questions,
     createdAt: Date.now(),
     source: "opencode",
@@ -1146,6 +1323,7 @@ export function registerOpencodeAskQuestions(args: {
   };
   askQuestions.set(id, entry);
   opencodeAskByForm.set(key, id);
+  noteCardRegistered(entry.req.taskId);
   try {
     broadcast(req);
   } catch (err) {
@@ -1224,21 +1402,29 @@ function stringArray(v: unknown): string[] | null {
   return v.every((s) => typeof s === "string") ? (v as string[]) : null;
 }
 
-/** Turn the answer route's `answers` into OpenCode's `{key: value | values}`
- *  record. Every string in the result is an option value from the card or
- *  text the user typed. Option ids win over labels; a label maps to its
- *  value. A field with no usable answer, an unknown option, free text on a
- *  field that does not take it, or an ambiguous single-select is refused. */
-export function opencodeAskAnswerFromBody(
-  fields: OpencodeAskField[],
+/** One field's validated answer: the option values picked and the typed text. */
+interface FormPick {
+  key: string;
+  values: string[];
+  typed: string | undefined;
+}
+
+/** Read the answer route's `answers` against a form's fields (OpenCode and
+ *  Antigravity cards share this body). Option ids win over labels; a label maps
+ *  to its value. A field with no usable answer, an unknown option, free text on
+ *  a field that does not take it, or an ambiguous single-select is refused. A
+ *  single choice with a pick and text is one typed answer, `Red. Notes: text`
+ *  (`joinAnswerNote`), with no option value. */
+function formPicksFromBody(
+  fields: ReadonlyArray<Pick<OpencodeAskField, "key" | "multiple" | "custom" | "options">>,
   answers: unknown,
-): { ok: true; answer: Record<string, string | string[]> } | { ok: false; error: string } {
+): { ok: true; picks: FormPick[] } | { ok: false; error: string } {
   const list = answers === undefined ? [] : answers;
   if (!Array.isArray(list)) return { ok: false, error: "answers must be an array" };
   if (list.length !== fields.length) {
     return { ok: false, error: "answers required: one entry per question" };
   }
-  const entries: Array<[string, string | string[]]> = [];
+  const picks: FormPick[] = [];
   for (let i = 0; i < fields.length; i++) {
     const field = fields[i]!;
     const raw = list[i];
@@ -1266,22 +1452,182 @@ export function opencodeAskAnswerFromBody(
       }
     }
     values = [...new Set(values)];
-    if (!field.multiple) {
-      if (values.length > 1) return { ok: false, error: `"${field.key}" takes one option` };
-      if (values.length === 1 && typed.text !== undefined) {
-        return { ok: false, error: `"${field.key}" takes an option or typed text, not both` };
-      }
-      const single = values[0] ?? typed.text;
-      if (single === undefined) return { ok: false, error: `answer required for "${field.key}"` };
-      entries.push([field.key, single]);
-    } else {
-      const many = typed.text !== undefined ? [...values, typed.text] : values;
-      if (many.length === 0) return { ok: false, error: `answer required for "${field.key}"` };
-      entries.push([field.key, many]);
+    if (!field.multiple && values.length > 1) {
+      return { ok: false, error: `"${field.key}" takes one option` };
     }
+    if (values.length === 0 && typed.text === undefined) {
+      return { ok: false, error: `answer required for "${field.key}"` };
+    }
+    if (!field.multiple && values.length === 1 && typed.text !== undefined) {
+      // A single choice with a pick and a note: the pick moves into the typed text, so
+      // the OpenCode and Antigravity mappers send one joined answer and no option value.
+      const label = field.options.find((o) => o.value === values[0])?.label ?? values[0]!;
+      const joined = joinAnswerNote(label, typed.text);
+      // The note is capped on its own; the label the join adds must not push the whole over it.
+      if (joined.length > OPENCODE_REPLY_TEXT_MAX) {
+        return { ok: false, error: `custom answer is too long (max ${OPENCODE_REPLY_TEXT_MAX} chars with the option)` };
+      }
+      picks.push({ key: field.key, values: [], typed: joined });
+      continue;
+    }
+    picks.push({ key: field.key, values, typed: typed.text });
   }
+  return { ok: true, picks };
+}
+
+/** Turn the answer route's `answers` into OpenCode's `{key: value | values}`
+ *  record. Every string in the result is an option value from the card or
+ *  text the user typed. */
+export function opencodeAskAnswerFromBody(
+  fields: OpencodeAskField[],
+  answers: unknown,
+): { ok: true; answer: Record<string, string | string[]> } | { ok: false; error: string } {
+  const read = formPicksFromBody(fields, answers);
+  if (!read.ok) return read;
+  const entries = read.picks.map(({ key, values, typed }, i): [string, string | string[]] => {
+    if (!fields[i]!.multiple) return [key, values[0] ?? typed!];
+    return [key, typed !== undefined ? [...values, typed] : values];
+  });
   // fromEntries defines own properties, so a field key like "__proto__" is data.
   return { ok: true, answer: Object.fromEntries(entries) };
+}
+
+/* ────────────────────────────────────────────────────────────────────────── *
+ * Antigravity ACP elicitation forms.
+ *
+ * `agy` asks through `elicitation/create`; the driver parses the schema into
+ * fields and awaits the reply. The card is the OpenCode form shape, answered
+ * with the same body. Nothing is persisted: the awaiter is the turn's own
+ * child process, which does not survive a restart. A dismissed card replies
+ * `cancel`. No reply carries a word the user did not type or pick, except the
+ * `Notes:` joiner of an option plus a note (`joinAnswerNote`).
+ * ────────────────────────────────────────────────────────────────────────── */
+
+export function registerAntigravityAskQuestions(args: {
+  taskId: string;
+  runId: string;
+  elicitation: AntigravityElicitation;
+}): { id: string; req: AskQuestionsRequest; answer: Promise<AntigravityElicitationReply> } {
+  const key = `${args.taskId}\0${args.runId}\0${args.elicitation.requestId}`;
+  const existingId = antigravityAskByRequest.get(key);
+  if (existingId) {
+    const existing = askQuestions.get(existingId);
+    if (existing?.antigravity) return { id: existingId, req: existing.req, answer: existing.antigravity.answer };
+  }
+  const fields = args.elicitation.fields.map((f) => ({ ...f, options: f.options.map((o) => ({ ...o })) }));
+  const questions: AskQuestion[] = fields.map((f) => ({
+    id: f.key,
+    question: f.question,
+    multiSelect: f.multiple,
+    allowCustom: f.custom,
+    options: f.options.map((o) => ({
+      id: o.value,
+      label: o.label,
+      ...(o.description !== undefined ? { description: o.description } : {}),
+    })),
+  }));
+  const id = randomUUID();
+  const req: AskQuestionsRequest = {
+    kind: "ask_questions",
+    id,
+    taskId: args.taskId,
+    runId: args.runId,
+    ...pipelineParentFor(args.taskId, id),
+    questions,
+    createdAt: Date.now(),
+    source: "antigravity",
+    delivery: "live",
+    allowCustom: fields.some((f) => f.custom),
+    allowReason: false,
+    ...(args.elicitation.message ? { title: args.elicitation.message } : {}),
+  };
+  let resolveReply!: (reply: AntigravityElicitationReply) => void;
+  const answer = new Promise<AntigravityElicitationReply>((resolve) => {
+    resolveReply = resolve;
+  });
+  const entry: AskQuestionsEntry = {
+    req,
+    resolve: () => { /* antigravity: the awaiter is antigravity.resolve */ },
+    antigravity: { key, fields, resolve: resolveReply, answer },
+  };
+  askQuestions.set(id, entry);
+  antigravityAskByRequest.set(key, id);
+  noteCardRegistered(req.taskId);
+  try {
+    broadcast(req);
+  } catch (err) {
+    deleteAskEntry(id, entry);
+    try {
+      fanoutResolved(req);
+    } catch {
+      /* the original broadcast error is authoritative */
+    }
+    throw err;
+  }
+  return { id, req, answer };
+}
+
+/** One answer string as the value the field's schema type takes, or null when
+ *  it isn't one. */
+function antigravityValue(type: AntigravityAskField["type"], raw: string): string | number | boolean | null {
+  if (type === "boolean") return raw === "true" ? true : raw === "false" ? false : null;
+  if (type !== "number" && type !== "integer") return raw;
+  const n = Number(raw);
+  if (raw.trim() === "" || !Number.isFinite(n)) return null;
+  return type === "integer" && !Number.isInteger(n) ? null : n;
+}
+
+/** The `content` of an `accept` reply. Typed text goes under the field's
+ *  `otherKey` when `agy` declared one (its `<q>_other`), else under the field
+ *  itself; an unused property is left out. */
+function antigravityContentFrom(
+  fields: AntigravityAskField[],
+  picks: FormPick[],
+): { ok: true; content: Record<string, unknown> } | { ok: false; error: string } {
+  const entries: Array<[string, unknown]> = [];
+  for (let i = 0; i < fields.length; i++) {
+    const field = fields[i]!;
+    const { values, typed } = picks[i]!;
+    const raws = [...values];
+    if (typed !== undefined) {
+      if (field.otherKey !== undefined) entries.push([field.otherKey, typed]);
+      else raws.push(typed);
+    }
+    if (raws.length === 0) continue;
+    const converted = raws.map((raw) => antigravityValue(field.type, raw));
+    if (converted.includes(null)) {
+      return { ok: false, error: `invalid ${field.type} answer for "${field.key}"` };
+    }
+    entries.push([field.key, field.multiple ? converted : converted[0]]);
+  }
+  // fromEntries defines own properties, so a field key like "__proto__" is data.
+  return { ok: true, content: Object.fromEntries(entries) };
+}
+
+/**
+ * Settle an Antigravity ask card from the answer route's body: `{skip: true}`
+ * replies `cancel`, otherwise `answers` (one per question) replies `accept`.
+ * 404 when the id is unknown, already settled or not an Antigravity card; 400
+ * when the answers don't fit the form, which leaves the card open.
+ */
+export function answerAntigravityAsk(
+  id: string,
+  body: { answers?: unknown; skip?: unknown },
+): { ok: true } | { ok: false; status: 400 | 404; error: string } {
+  const entry = askQuestions.get(id);
+  if (!entry?.antigravity) return { ok: false, status: 404, error: "no pending question with this id" };
+  let reply: AntigravityElicitationReply = { action: "cancel" };
+  if (body.skip !== true) {
+    const read = formPicksFromBody(entry.antigravity.fields, body.answers);
+    if (!read.ok) return { ok: false, status: 400, error: read.error };
+    const content = antigravityContentFrom(entry.antigravity.fields, read.picks);
+    if (!content.ok) return { ok: false, status: 400, error: content.error };
+    reply = { action: "accept", content: content.content };
+  }
+  deleteAskEntry(id, entry);
+  entry.antigravity.resolve(reply);
+  fanoutResolved(entry.req);
+  return { ok: true };
 }
 
 /* ────────────────────────────────────────────────────────────────────────── *
@@ -1305,11 +1651,13 @@ export function cancelPendingForTask(taskId: string, reason: string): void {
     if (entry.opencode) {
       // No text of our own: the driver turns this into a dismissal.
       entry.opencode.resolve({ outcome: "cancelled" });
+    } else if (entry.antigravity) {
+      entry.antigravity.resolve({ action: "cancel" });
     } else if (entry.resolveCursor) {
       const toolCallId = entry.req.toolCallId;
       if (toolCallId) {
         cursorAskByTool.delete(cursorAskKey(taskId, toolCallId));
-        resolveCursorAsk(taskId, toolCallId, "cancelled");
+        void resolveCursorAsk(taskId, toolCallId, "cancelled").catch(logCursorAskWriteError);
         recordCursorAskToolResult({
           taskId,
           runId: entry.req.runId,
@@ -1389,6 +1737,7 @@ export const __testing = {
     return prev;
   },
   opencodeIndexSizes: () => ({ perm: opencodePermByRequest.size, ask: opencodeAskByForm.size }),
+  antigravityIndexSize: () => antigravityAskByRequest.size,
   askQuestionsSize: () => askQuestions.size,
   tmuxPromptsSize: () => tmuxPrompts.size,
   fxPermissionsSize: () => fxPermissions.size,
@@ -1402,6 +1751,7 @@ export const __testing = {
     cursorAskByTool.clear();
     opencodePermByRequest.clear();
     opencodeAskByForm.clear();
+    antigravityAskByRequest.clear();
     opencodeAskClaimGate = null;
     tmuxPrompts.clear();
     fxPermissions.clear();

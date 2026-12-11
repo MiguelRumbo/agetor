@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { DndContext, type DragEndEvent, PointerSensor, useSensor, useSensors } from "@dnd-kit/core";
+import { DndContext, type DragEndEvent, KeyboardSensor, PointerSensor, useSensor, useSensors } from "@dnd-kit/core";
 import {
   AlertTriangle,
   Archive,
@@ -8,18 +8,15 @@ import {
   CheckCircle2,
   CircleDot,
   Copy,
-  FolderGit2,
   FolderOpen,
   Folder,
   GitBranch,
   GitCompare,
   GitPullRequest,
-  Import,
   Mail,
   MailOpen,
   Play,
   PlayCircle,
-  Settings,
   Square,
   TimerOff,
   Trash2,
@@ -28,18 +25,15 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { api, type AgentModelMap, type HarnessModelMap } from "@/lib/api";
-import { Button } from "@/components/ui/button";
-import { clampFontSizePercent, COLUMNS, USAGE_SUPPORTED_KINDS, type AgentStatus, type ColumnId, type GlobalEvent, type Harness, type HarnessLimitState, type HarnessQuota, type HarnessStack, type Project, type Task, type TaskType } from "../shared/types.ts";
+import { api, ApiError, type AgentModelMap, type HarnessModelMap } from "@/lib/api";
+import { clampFontSizePercent, COLUMNS, describeArchiveUncommittedChanges, isArchiveUncommittedChanges, type AgentStatus, type AppMenuAction, type ColumnId, type GlobalEvent, type Harness, type HarnessLimitState, type HarnessQuota, type HarnessStack, type Project, type Task, type TaskListOptions, type TaskType } from "../shared/types.ts";
 import { parseIssueUrl } from "../shared/issue-task.ts";
-import { AgentIcon } from "@/components/kanban/AgentIcon";
 import { Column } from "@/components/kanban/Column";
 import { ContextMenu, type ContextMenuItem, type ContextMenuLeafItem } from "@/components/ui/context-menu";
 import { DiffDialog } from "@/components/kanban/DiffDialog";
 import { GitHubDialog, type GitHubItemDetailPrefill, type GitHubPullPrefill } from "@/components/kanban/GitHubDialog";
-import { UsageMeter } from "@/components/usage/UsageMeter";
-import { UsagePopover } from "@/components/usage/UsagePopover";
-import { visibleTopbarAgents } from "@/lib/usage";
+import { AppBar } from "@/components/app-bar/AppBar";
+import { isAppMenuAction, isSettingsShortcut, MENU_ACTION_BLOCKING_LAYERS } from "@/lib/app-menu";
 import { KanbanFilters } from "@/components/kanban/KanbanFilters";
 import { isMacPlatform } from "@/lib/platform";
 import { activeLeaveGuard } from "@/lib/leave-guard";
@@ -64,15 +58,21 @@ import { WelcomeDialog } from "@/components/onboarding/WelcomeDialog";
 import { OnboardingChecklist } from "@/components/onboarding/OnboardingChecklist";
 import type { UpdateSnapshot } from "@/lib/api";
 import { useConfirm } from "@/components/ui/confirm";
+import { BOARD_KEYBOARD_CODES, BOARD_SCREEN_READER_INSTRUCTIONS, boardKeyboardCoordinates, isBoardCancelInProgress, makeBoardAnnouncements, setBoardDragging } from "@/lib/board-keyboard";
 import { toast } from "sonner";
 import { Toaster } from "@/components/ui/sonner";
+import { createPresenceReporter, type PresenceReport, type PresenceReporter } from "@/lib/presence-report";
 import { dismissPending, dismissTaskToast, hasPendingToast, notifyFilesSent, notifyWaitingInput, toastApiError, toastError, toastFxAutoResumeExhausted, toastFxAutoResumeFired, toastHarnessExhausted, toastHarnessSwap, toastHarnessUnusable, toastPending, toastPipelineReview, toastSendFailed, toastSessionEnded, toastSuccess, toastUnknownCommand, type ToastArgs } from "@/lib/toasts";
 import { PendingInputTracker } from "@/lib/pending-input-tracker";
 import { runStatusToastKind } from "@/lib/run-status-toast";
 import { OwedPipelineAlerts } from "@/lib/owed-pipeline-alerts";
 import { findTaskById } from "@/lib/notification-open";
 import { publishCloneProgress } from "@/lib/clone-progress";
+import { DictationProvider } from "@/components/dictation/DictationProvider";
+import { applyDictationModelEvent } from "@/lib/dictation/store";
 import { publishBackgroundStatus } from "@/lib/background";
+import { publishRemoteChanged, remoteActionToast } from "@/lib/remote-access-store";
+import { applyPhoneTerminalEvent, seedPhoneTerminals } from "@/lib/phone-terminal";
 import { QuitConfirmDialog } from "@/components/QuitConfirmDialog";
 import type { QuitRequestEvent } from "@/lib/quit-dialog";
 import { publishPipelineGlobalEvent } from "@/lib/pipeline-events";
@@ -89,10 +89,10 @@ import { autoEnabledToastText, opencodeSessionsFoundText } from "@/lib/import-se
 import { ONBOARDING_DISMISSED_PREF, deriveOnboardingSteps, resolveOnboardingVisibility } from "@/lib/onboarding";
 import type { SettingsSectionId } from "@/lib/settings-dialog-view";
 import { reconcileById } from "@/lib/reconcile";
+import { createTaskDeltaClient, type TaskDeltaClient } from "@/lib/task-delta-client";
 import { parseStickyUserMessagesPreference, STICKY_USER_MESSAGES_PREF } from "@/lib/user-message-display";
 import { FX_AUTO_RESUME_DELAY_PREF, FX_AUTO_RESUME_PREF } from "@/lib/fx-auto-resume-prefs";
 import { parseFxAutoResumePrefs } from "../shared/fx-recovery.ts";
-import iconUrl from "../assets/agetor.iconset/icon_32x32@2x.png";
 import { t as tr, tColumn, getLocale, setLocale } from "@/lib/i18n";
 
 /** The `pipelineParentId` a `GlobalEvent` carries when it concerns a hidden
@@ -287,26 +287,12 @@ function AppInner() {
   // the webview's first fetch can race the sweep's own first probe).
   const [harnessModels, setHarnessModels] = useState<HarnessModelMap["byHarness"]>({});
   const [discoveryReady, setDiscoveryReady] = useState(false);
-  // Per-harness quota/usage snapshots for the topbar chip mini-bar + popover
-  // (D2). Seeded once on boot via `getAllUsage`, kept current afterwards by
+  // Per-harness quota/usage snapshots for the app bar's Harnesses button and
+  // panel (D2). Seeded once on boot via `getAllUsage`, kept current afterwards by
   // the `harness_usage` AppEvent (see the `subscribeAppEvents` handler
   // below) — no polling here, the Bun-side poller drives freshness.
   const [usage, setUsage] = useState<Record<string, HarnessQuota>>({});
   const [selected, setSelected] = useState<Task | null>(null);
-  // One-shot "land on this subagent's tab" request for the run panel — set
-  // by the pipeline run view's satellite details ("Open transcript"), see
-  // `RunPanel`'s `focusSubagent` prop. `taskId` is the step task the request
-  // targets; `consumed` flips once the panel has actually selected the tab
-  // (`onFocusSubagentConsumed` below) — tracked HERE, in App state, rather
-  // than in a ref inside `RunPanelBody`, so a body remount can never replay
-  // an already-honoured nonce. The request stays non-null (consumed or not)
-  // for as long as that step task is the open panel — that's what keeps the
-  // panel's subagent tab strip visible for a finished helper — and is
-  // cleared the moment the panel closes or opens a different task (M-A2).
-  const [focusSubagent, setFocusSubagent] = useState<{ taskId: string; id: string; nonce: number; consumed: boolean } | null>(null);
-  const onFocusSubagentConsumed = useCallback((nonce: number) => {
-    setFocusSubagent((cur) => (cur && cur.nonce === nonce && !cur.consumed ? { ...cur, consumed: true } : cur));
-  }, []);
   // Full-page view — see `AppView`'s doc comment above.
   const [view, setView] = useState<AppView>({ kind: "board" });
   const [diffTask, setDiffTask] = useState<Task | null>(null);
@@ -337,6 +323,16 @@ function AppInner() {
   // pipeline subagent satellite), cleared on every close/other open path so a
   // later "Manage agents…" or gear open lands on the plain list.
   const [settingsInitialAgentId, setSettingsInitialAgentId] = useState<string | null>(null);
+  // Harness stack whose swap-history subpage Settings should open on — set
+  // only by the Harnesses panel's "Swap history" link, cleared by every other
+  // Settings entry point and on close (same rule as the agent id above).
+  const [settingsInitialStackHistoryId, setSettingsInitialStackHistoryId] = useState<string | null>(null);
+  // Bumped by `runMenuAction`: the app bar closes its Harnesses panel when a
+  // menu action takes over the screen.
+  const [appBarDismissNonce, setAppBarDismissNonce] = useState(0);
+  // `runMenuAction` is declared far below the app-events effect that calls
+  // it; the ref keeps that effect's deps (and its subscription) stable.
+  const runMenuActionRef = useRef<(action: AppMenuAction) => void>(() => {});
   // --- Onboarding (docs/plans/onboarding-first-run.md) ---------------------
   // Server preference mirror. `undefined` = never fetched OR never set;
   // `resolveOnboardingVisibility` treats those the same (both gate on
@@ -358,6 +354,10 @@ function AppInner() {
   // the welcome dialog for a beat before the first real fetch lands (same
   // class of bug the boot-splash minimum-dwell guards against elsewhere).
   const [tasksLoaded, setTasksLoaded] = useState(false);
+  // A successful `/tasks` poll that included archived tasks has landed. The
+  // board poll skips the archive unless a view needs it, and onboarding is
+  // one: "created a task" / "ran a task" must count archived tasks.
+  const [tasksWithArchivedLoaded, setTasksWithArchivedLoaded] = useState(false);
   // First successful `/projects` fetch — mirrors `tasksLoaded`/
   // `harnessesLoaded`. Onboarding's "project" step needs a live projects
   // list (added mid-session via NewTaskForm) to ever be able to check off,
@@ -396,7 +396,14 @@ function AppInner() {
   // SettingsDialog so new-harness HOME suggestions point under the current
   // data dir instead of always hard-coding the prod tree.
   const [dataDir, setDataDir] = useState<string>("");
-  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
+  // Pointer drags need a 6 px move, so a click still opens the card. The
+  // keyboard sensor makes the board usable without a mouse: Space picks a card
+  // up, ← → move it between columns, Space drops, Escape cancels
+  // (`lib/board-keyboard.ts`). Both end in the one `onDragEnd` below.
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(KeyboardSensor, { keyboardCodes: BOARD_KEYBOARD_CODES, coordinateGetter: boardKeyboardCoordinates }),
+  );
   const confirm = useConfirm();
 
   // True while the pipeline canvas editor has unsaved changes — set via the
@@ -486,27 +493,17 @@ function AppInner() {
   }, [confirm, switchView]);
   /** What a step-resolving pipeline landing (`openPipelineAttention`,
    *  `openPipelineStep`) does to the run panel once its view switch
-   *  commits: with a `step`, open that step (keeping a pending subagent-
-   *  focus request only if it's for that same step); without one (nothing
-   *  needs the user, or the row isn't polled in yet), close a leftover
-   *  panel from ANOTHER task but keep a step panel of this same pipeline
-   *  (`parentId`) — and its subagent-focus request — open, so a toast or
-   *  OS-notification click about the pipeline the user is already reading
-   *  never closes the step under them.
-   *  `tasksRef` is declared further down; it's only read inside the
-   *  callback, by which time it exists. Stable identity. */
+   *  commits: with a `step`, open that step; without one (nothing needs the
+   *  user, or the row isn't polled in yet), close a leftover panel from
+   *  ANOTHER task but keep a step panel of this same pipeline (`parentId`)
+   *  open, so a toast or OS-notification click about the pipeline the user is
+   *  already reading never closes the step under them. Stable identity. */
   const landOnPipeline = useCallback((parentId: string, step: Task | null) => {
     if (step) {
-      setFocusSubagent((f) => (f && f.taskId === step.id ? f : null));
       setSelected(step);
       return;
     }
     setSelected((cur) => (cur && cur.pipelineParentId === parentId ? cur : null));
-    setFocusSubagent((f) => {
-      if (!f) return f;
-      const row = tasksRef.current.find((t) => t.id === f.taskId);
-      return row?.pipelineParentId === parentId ? f : null;
-    });
   }, []);
   /** Switch the app-level `view` to a pipeline TASK's live run view — the
    *  card-open / context-menu / RunPanel-strip destination for a pipeline
@@ -539,7 +536,6 @@ function AppInner() {
       ...(gateFocusNonce !== undefined ? { gateFocusNonce } : {}),
     }, () => {
       if (opts?.fromBoardCard) recordBoardDeparture(taskId);
-      setFocusSubagent(null);
       setSelected(null);
     });
   }, [navigate]);
@@ -622,9 +618,6 @@ function AppInner() {
       openPipelineRun(t.id);
       return;
     }
-    // A plain open never carries a subagent-focus request — clear any
-    // stale one so it can't force the tab strip on the wrong task (M-A2).
-    setFocusSubagent(null);
     setSelected(t);
   }, [openPipelineRun]);
   /** A board card's body and its Open buttons (`TaskCard`'s `onOpen`):
@@ -761,45 +754,54 @@ function AppInner() {
   // pollers below (task-details-blank-while-session-restores.md §3.1/§3.4):
   // a tick is skipped while the previous poll of the same kind hasn't
   // resolved yet, so a slow request never stacks with the next tick's.
-  const refreshPollInFlightRef = useRef(false);
   const refreshAgentsPollInFlightRef = useRef(false);
   const refreshProjectsPollInFlightRef = useRef(false);
-  // Ids the last SUCCESSFUL `/tasks` poll listed — the "previous list" for
-  // the in-app toast sweep in `refresh()` below. A task that simply hasn't
-  // been polled yet (just created, not in this set) is never swept.
-  const polledTaskIdsRef = useRef<Set<string> | null>(null);
+  // What the next `/tasks` poll asks for (`TaskListArchived`). Written by the
+  // effect beside `taskMenu` below, read by `refresh()` (stable identity, so
+  // through a ref). Starts at `exclude` so the boot poll never ships the
+  // archive; that effect switches to the full list when a view needs it.
+  const taskListOptsRef = useRef<TaskListOptions>({ archived: "exclude" });
 
-  /** Re-list tasks. Returns the fetched list so callers that need to inspect a
-   *  task right after a mutation don't have to issue a second GET. `null` on
-   *  failure — the last good snapshot stays rendered and the poll retries. */
-  const refresh = useCallback(async (): Promise<Task[] | null> => {
-    try {
-      const list = await api.listTasks();
-      // `list` (unreconciled) is what callers get back for immediate reads
-      // (e.g. re-checking a just-created task's branch); the reconciled,
-      // identity-preserving version is what actually lands in state.
-      setTasks((prev) => reconcileById(prev, list, (t) => t.id, taskReconcileCacheRef.current));
-      // Gates onboarding visibility (see `resolveOnboardingVisibility`'s
-      // `loaded` input) — set unconditionally on every success, cheap no-op
-      // once already true.
-      setTasksLoaded(true);
-      // Toast-slot sweep (after a SUCCESSFUL poll only): a task whose toast
-      // can no longer be acted on — archived, or listed by the previous poll
-      // and gone from this one — must not keep an in-app toast up. O(n);
-      // `dismissTaskToast` is a Map lookup and a no-op on an empty slot.
-      const prevIds = polledTaskIdsRef.current;
-      const nextIds = new Set<string>();
-      for (const t of list) {
-        nextIds.add(t.id);
-        if (t.archivedAt != null) dismissTaskToast(t.id);
-      }
-      if (prevIds) {
-        for (const id of prevIds) if (!nextIds.has(id)) dismissTaskToast(id);
-      }
-      polledTaskIdsRef.current = nextIds;
-      return list;
-    } catch { return null; /* keep last good snapshot; retry next tick */ }
-  }, []);
+  // The board's delta refresh (`lib/task-delta-client.ts`): owns the cursor,
+  // the one-in-flight rule and the held server list. `refresh()` below, the
+  // 2 s / 15 s safety poll and the `tasks-changed` push all go through it, so
+  // there is never more than one `/tasks` request in flight.
+  const taskDeltaRef = useRef<TaskDeltaClient | null>(null);
+  if (taskDeltaRef.current === null) {
+    taskDeltaRef.current = createTaskDeltaClient({
+      fetch: (opts, since) => api.listTaskDelta(opts, since),
+      getOpts: () => taskListOptsRef.current,
+      cache: taskReconcileCacheRef.current,
+      commit: (list) => {
+        setTasks(list);
+        // Gates onboarding visibility (see `resolveOnboardingVisibility`'s
+        // `loaded` input) - set on every success, cheap no-op once true.
+        setTasksLoaded(true);
+      },
+      onApplied: ({ vanishedIds, archivedIds, opts }) => {
+        // Onboarding's steps count archived tasks too, so they wait for a poll
+        // that carried them (see `onboardingVisibility`'s `loaded`).
+        if (opts.archived === "include") setTasksWithArchivedLoaded(true);
+        // Toast-slot sweep (after a SUCCESSFUL fetch only): a task whose toast
+        // can no longer be acted on - archived, or listed by the previous fetch
+        // and gone from this one (a delta's `removedIds` included) - must not
+        // keep an in-app toast up. `dismissTaskToast` is a Map lookup and a
+        // no-op on an empty slot. A task never fetched is never swept.
+        for (const id of archivedIds) dismissTaskToast(id);
+        for (const id of vanishedIds) dismissTaskToast(id);
+      },
+    });
+  }
+
+  /** Re-list tasks (a delta fetch, or a snapshot when the cursor is unusable).
+   *  Returns the merged list so callers that need to inspect a task right after
+   *  a mutation don't have to issue a second GET; a call during a fetch gets the
+   *  follow-up fetch's list. `null` on failure - the last good snapshot stays
+   *  rendered and the next trigger retries. */
+  const refresh = useCallback(
+    (): Promise<Task[] | null> => taskDeltaRef.current!.refresh(),
+    [],
+  );
   const refreshAgents = useCallback(async () => {
     try {
       const payload = await api.listHarnesses();
@@ -814,7 +816,7 @@ function AppInner() {
       setHarnessLimitStates((prev) => reconcileById(prev, payload.limitStates ?? [], (s) => `${s.harnessId}\u0000${s.model ?? ""}`));
       setAgents((prev) => reconcileById(prev, payload.statuses, (a) => a.harnessId));
       // Harness rows (carries `enabled`) are already fetched here for the
-      // header's status dots — onboarding's harness step reuses this same
+      // app bar's Harnesses button and panel — onboarding's harness step reuses this same
       // state instead of a second fetch, but needs to distinguish "not
       // loaded yet" from "loaded, zero harnesses" (the latter can't
       // actually happen — built-ins are always seeded — but the checklist
@@ -894,10 +896,10 @@ function AppInner() {
     void refreshAgentModels();
     void refreshHarnessModels();
     void refreshProjects();
-    // Seed the topbar usage tracker with whatever the Bun side last
-    // persisted, so chips show a meter immediately on boot rather than
-    // waiting for the next poll or SSE push. Best-effort — a failure here
-    // just means chips render without a mini-bar until the first
+    // Seed the usage tracker (the app bar's Harnesses button and panel) with
+    // whatever the Bun side last persisted, so the meter shows immediately on
+    // boot rather than waiting for the next poll or SSE push. Best-effort — a
+    // failure here just means the bar renders without a meter until the first
     // `harness_usage` event arrives.
     api.getAllUsage()
       .then((list) => setUsage(Object.fromEntries(list.map((q) => [q.harnessId, q]))))
@@ -936,35 +938,32 @@ function AppInner() {
     // bug previously fixed there.
     const t = setInterval(() => {
       if (!document.hidden) {
-        // Skip this tick if the previous `refresh()` poll is still in
-        // flight — see `refreshPollInFlightRef`'s comment above.
-        if (!refreshPollInFlightRef.current) {
-          refreshPollInFlightRef.current = true;
-          void refresh().finally(() => { refreshPollInFlightRef.current = false; });
+        // The controller skips the tick while a fetch is in flight and until
+        // its interval has elapsed (15 s with the global stream connected,
+        // 2 s without; the push does the real work while connected).
+        taskDeltaRef.current!.poll();
+      }
+    }, 2000);
+    const a = setInterval(() => {
+      if (!document.hidden) {
+        if (!refreshAgentsPollInFlightRef.current) {
+          refreshAgentsPollInFlightRef.current = true;
+          void refreshAgents().finally(() => { refreshAgentsPollInFlightRef.current = false; });
         }
-        // Same guard, its own ref — a slow `/projects` fetch must not stack
-        // with the next 2s tick either.
+        // Projects rarely change outside user actions (which refresh
+        // immediately) or window return (`onVisible`), so a 60s backstop
+        // replaces the former unconditional 2s `/projects` poll.
         if (!refreshProjectsPollInFlightRef.current) {
           refreshProjectsPollInFlightRef.current = true;
           void refreshProjects().finally(() => { refreshProjectsPollInFlightRef.current = false; });
         }
       }
-    }, 2000);
-    const a = setInterval(() => {
-      if (!document.hidden && !refreshAgentsPollInFlightRef.current) {
-        refreshAgentsPollInFlightRef.current = true;
-        void refreshAgents().finally(() => { refreshAgentsPollInFlightRef.current = false; });
-      }
-    }, 15_000);
+    }, 60_000);
     const onVisible = () => {
       if (document.hidden) return;
-      // Route through the same in-flight guard the interval poll uses — a
-      // focus/visibility event landing mid-poll must not stack a second
-      // `/tasks` request on top of one already in flight.
-      if (!refreshPollInFlightRef.current) {
-        refreshPollInFlightRef.current = true;
-        void refresh().finally(() => { refreshPollInFlightRef.current = false; });
-      }
+      // The controller coalesces a focus/visibility refresh landing mid-fetch
+      // into one follow-up, never a second parallel `/tasks` request.
+      void refresh();
       if (!refreshProjectsPollInFlightRef.current) {
         refreshProjectsPollInFlightRef.current = true;
         void refreshProjects().finally(() => { refreshProjectsPollInFlightRef.current = false; });
@@ -1084,15 +1083,6 @@ function AppInner() {
     }
   }, [tasks, selected, navigate]);
 
-  // Backstop for the explicit clears in `openTask`/`onClose`: a subagent
-  // focus request is only ever meaningful for the step task it was raised
-  // for, so any switch of the open panel to a different task (or to none)
-  // drops it (M-A2). Keyed on `selected?.id`, not `selected`, so a poll's
-  // identity refresh of the same task doesn't touch it.
-  useEffect(() => {
-    if (focusSubagent && selected?.id !== focusSubagent.taskId) setFocusSubagent(null);
-  }, [selected?.id, focusSubagent]);
-
   // Once the user opens a task's panel, any "Waiting on you" toast for that
   // task is noise — they're already looking at the prompt. Clearing it also
   // removes one more high-z-index click target that could otherwise sit on
@@ -1114,14 +1104,14 @@ function AppInner() {
   }, [selected?.id]);
 
   // Opening the full-page pipeline run view counts as opening the parent
-  // task (D6a/D16, plan §8 Q1): its OS Notification Center entry goes (the
-  // `/seen` route only covers the run panel and "Mark as read") and so does
-  // its in-app toast slot. Keyed on the viewed run's task id so a poll
-  // re-render of the same view doesn't re-fire.
+  // task (D6a/D16, plan §8 Q1): its in-app toast slot goes, and the presence
+  // report below tells the core, which removes its OS Notification Center
+  // entry (the `/seen` route only covers the run panel and "Mark as read").
+  // Keyed on the viewed run's task id so a poll re-render of the same view
+  // doesn't re-fire.
   const runViewTaskId = view.kind === "pipeline-run" ? view.taskId : null;
   useEffect(() => {
     if (!runViewTaskId) return;
-    api.clearTaskNotification(runViewTaskId).catch(() => {});
     dismissTaskToast(runViewTaskId);
   }, [runViewTaskId]);
 
@@ -1283,22 +1273,39 @@ function AppInner() {
     for (const id of owedPipelineAlertsRef.current.parentIds()) settleOwedPipelineAlert(id);
   }, [tasks, settleOwedPipelineAlert]);
 
-  // Window focus (D6d): the window the user is looking at may already show
-  // the open task (panel or pipeline run view) while a newer Notification
-  // Center entry for it arrived in the background — returning focus clears
-  // it. Deliberately does NOT mark the task seen and leaves in-app toasts
-  // alone. Reads refs so the listener binds once; the server maps a step id
-  // to its pipeline parent.
-  useEffect(() => {
-    const onFocus = () => {
-      const openId = selectedIdRef.current;
-      if (openId) api.clearTaskNotification(openId).catch(() => {});
-      const v = viewRef.current;
-      if (v.kind === "pipeline-run") api.clearTaskNotification(v.taskId).catch(() => {});
-    };
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
+  // What the window shows, reported to the core (`PUT /app/presence`): focus, the open task and its view. The core's notification
+  // policy decides every OS notification from it (src/bun/notification-policy.ts, grill D5): nothing for the task the window shows,
+  // the older entry cleared when focus returns to an open task (D6d) or a task is opened, a post for everything else. The webview
+  // only keeps its in-app toasts. Reads refs so the listeners bind once; `lib/presence-report.ts` debounces and dedupes.
+  const presenceReporterRef = useRef<PresenceReporter | null>(null);
+  const readPresence = useCallback((): PresenceReport => {
+    const v = viewRef.current;
+    if (v.kind === "pipeline-run") return { focused: document.hasFocus(), selectedTaskId: v.taskId, view: "pipeline" };
+    const id = selectedIdRef.current;
+    return { focused: document.hasFocus(), selectedTaskId: id, view: id ? "run-panel" : null };
   }, []);
+  useEffect(() => {
+    const reporter = createPresenceReporter({ send: (p) => api.reportPresence(p) });
+    presenceReporterRef.current = reporter;
+    const onFocusChange = () => {
+      reporter.update(readPresence());
+      reporter.flush();
+    };
+    reporter.update(readPresence());
+    window.addEventListener("focus", onFocusChange);
+    window.addEventListener("blur", onFocusChange);
+    document.addEventListener("visibilitychange", onFocusChange);
+    return () => {
+      window.removeEventListener("focus", onFocusChange);
+      window.removeEventListener("blur", onFocusChange);
+      document.removeEventListener("visibilitychange", onFocusChange);
+      reporter.dispose();
+      presenceReporterRef.current = null;
+    };
+  }, [readPresence]);
+  useEffect(() => {
+    presenceReporterRef.current?.update(readPresence());
+  }, [selected?.id, runViewTaskId, readPresence]);
 
   // Cmd/Ctrl+F while no task details panel is open focuses the board's
   // free-text search box and selects its contents so typing replaces the
@@ -1375,6 +1382,12 @@ function AppInner() {
         setUsage((prev) => ({ ...prev, [ev.quota.harnessId]: ev.quota }));
         return;
       }
+      if (ev.type === "menu_action") {
+        // A native menu item ("Settings…", the Go menu). The core sends the
+        // action id only; an unknown id (a newer core) is ignored.
+        if (isAppMenuAction(ev.action)) runMenuActionRef.current(ev.action);
+        return;
+      }
       if (ev.type === "claude_sessions_found") {
         const n = ev.count;
         toast(`${n} Claude Code session${n === 1 ? "" : "s"} found outside Agetor — Review`, {
@@ -1390,7 +1403,7 @@ function AppInner() {
       }
       if (ev.type === "harnesses_auto_enabled") {
         // D-14: built-in harnesses turned on because their CLI is installed.
-        // Reload the header's harness state so the new rows show at once.
+        // Reload the app bar's harness state so the new rows show at once.
         const text = autoEnabledToastText(ev.harnessIds, ev.labels);
         void refreshAgents();
         if (text) {
@@ -1400,6 +1413,7 @@ function AppInner() {
               onClick: () => {
                 setSettingsInitialSection("harnesses");
                 setSettingsInitialAgentId(null);
+                setSettingsInitialStackHistoryId(null);
                 setSettingsOpen(true);
               },
             },
@@ -1415,6 +1429,12 @@ function AppInner() {
         // Forwarded to the module store CloneProjectDialog subscribes to —
         // never opens its own event stream (see clone-progress.ts for why).
         publishCloneProgress(ev);
+        return;
+      }
+      if (ev.type === "dictation_model") {
+        // A dictation model's download progress: folded into the dictation
+        // store the setup panel reads, never a stream of its own.
+        applyDictationModelEvent(ev);
         return;
       }
       if (ev.type === "agent_models_changed") {
@@ -1449,9 +1469,16 @@ function AppInner() {
         }
         void (async () => {
           try {
-            const list = await api.listTasks();
-            setTasks(list);
-            const found = findTaskById(list, ev.taskId);
+            // The same refresh path as the board; only a task the board's
+            // filter hides (archived) needs the unfiltered list.
+            let list = await refresh();
+            let found = list ? findTaskById(list, ev.taskId) : undefined;
+            if (!found) {
+              list = await api.listTasks();
+              setTasks(list);
+              found = findTaskById(list, ev.taskId);
+            }
+            if (!list) return;
             if (found) {
               // `tasksRef` only catches up with `setTasks` after the next
               // commit, so the resolver reads the list just fetched.
@@ -1465,10 +1492,23 @@ function AppInner() {
         })();
         return;
       }
+      if (ev.type === "phone_terminal") {
+        // A phone's terminal attached to a task or detached: the run panel's banner reads this module store.
+        applyPhoneTerminalEvent(ev);
+        publishRemoteChanged();
+        return;
+      }
+      if (ev.type === "remote_action") {
+        // A phone allowed, approved or decided something, or a device was paired or revoked: say so, and let Settings refresh.
+        toast.message(remoteActionToast(ev));
+        publishRemoteChanged();
+        return;
+      }
       if (ev.type === "background_changed") {
         // Forwarded to the module store the Settings background section
         // subscribes to — never opens its own event stream.
         publishBackgroundStatus(ev.status);
+        publishRemoteChanged();
         return;
       }
       if (ev.type !== "quit_request") return;
@@ -1476,6 +1516,15 @@ function AppInner() {
     });
     return cancel;
   }, [refreshAgents, refreshAgentModels, refreshHarnessModels, openTask, openPipelineAttention]);
+
+  // The phone terminals attached right now (a banner for one attached before this window opened), read once; live changes arrive as
+  // `phone_terminal` app events, handled in the single subscription above.
+  useEffect(() => {
+    void api
+      .getRemoteAccess()
+      .then((s) => seedPhoneTerminals(s.attachedTerminals ?? []))
+      .catch(() => undefined);
+  }, []);
 
   // App-wide lifecycle subscription. Drives toasts + native notifications.
   //
@@ -1496,7 +1545,7 @@ function AppInner() {
   const pipelineGateRef = useRef(new Map<string, { runStartedAt: number | null; seqs: number[] }>());
   useEffect(() => {
     /** Refetch just one pipeline parent and merge the three fields the
-     *  board's `PipelineBadge`, the card's column and the "needs input"
+     *  card's pipeline hat, the card's column and the "needs input"
      *  glow read — never the whole snapshot (a wholesale replace would
      *  revert a concurrent optimistic patch, same rule `mergeTaskFields`'s
      *  doc comment states). A failed refetch just leaves the 2s `/tasks`
@@ -1547,6 +1596,14 @@ function AppInner() {
           error: ev.status === "error" ? ev.message : null,
           lastCheckedAt: ev.ts,
         });
+        return;
+      }
+      // The delta-refresh trigger (`tasks-changed`) carries no task: the board
+      // fetches its delta (a no-op when the cursor is already held) and the
+      // toast logic below never sees it. Skipped while the window is hidden;
+      // the visibility handler refreshes on return.
+      if (ev.kind === "tasks-changed") {
+        if (!document.hidden) taskDeltaRef.current!.notify(ev.cursor);
         return;
       }
       // "Already looking at it" — the run panel is open on the task, OR the
@@ -1780,8 +1837,8 @@ function AppInner() {
       }
       // Pipeline run-state changes ride their own kind (D12,
       // `docs/plans/pipelines.md`). The event only carries a status/active-
-      // step-ids summary, not the full `PipelineRunState` the board's
-      // `PipelineBadge` and an open run view need, so the parent is
+      // step-ids summary, not the full `PipelineRunState` the card's
+      // pipeline hat and an open run view need, so the parent is
       // refetched (coalesced per parent, see `refetchPipelineParent`) and
       // only its run-derived fields merged in.
       if (ev.kind === "pipeline") {
@@ -1888,8 +1945,16 @@ function AppInner() {
         }
       }
     };
-    const cancel = api.subscribeGlobalEvents(handle);
-    return cancel;
+    const cancel = api.subscribeGlobalEvents(handle, (connected) => {
+      taskDeltaRef.current!.setConnected(connected);
+      // A (re)connect: pushes sent while the stream was down are lost, so
+      // catch up now rather than at the next safety tick.
+      if (connected) void refresh();
+    });
+    return () => {
+      cancel();
+      taskDeltaRef.current!.setConnected(false);
+    };
     // `openTask`, `openPipelineStep`, `openPipelineAttention`,
     // `mergeTaskFields`, `raisePipelineNeedsYou` and `settleOwedPipelineAlert`
     // all have stable identities (the first three read
@@ -1897,10 +1962,10 @@ function AppInner() {
     // directly — see `viewRef`'s doc comment above) — listing them doesn't
     // cause a resubscribe, it just keeps this effect honest about what it
     // closes over.
-  }, [openTask, openPipelineStep, openPipelineAttention, mergeTaskFields, raisePipelineNeedsYou, raisePipelineReview, settleOwedPipelineAlert]);
+  }, [openTask, openPipelineStep, openPipelineAttention, mergeTaskFields, raisePipelineNeedsYou, raisePipelineReview, settleOwedPipelineAlert, refresh]);
 
   // Hidden pipeline STEP tasks never count toward anything user-facing (D11,
-  // `docs/plans/pipelines.md`) — the header's "N of M tasks" count and the
+  // `docs/plans/pipelines.md`) — the board filter row's "N of M tasks" count and the
   // harness filter's option set (m4) must both be computed over this, not
   // the raw `tasks` state, or a running pipeline's hidden steps would
   // silently inflate the total and spam the harness filter with ids the
@@ -1918,7 +1983,7 @@ function AppInner() {
     return tasks.filter((t) => {
       // Hidden pipeline STEP tasks never appear as their own board cards
       // (D11, `docs/plans/pipelines.md`) — they're driven entirely from the
-      // pipeline run view, opened via the parent's `PipelineBadge`. `tasks`
+      // pipeline run view, opened via the parent card's pipeline hat. `tasks`
       // state itself still holds them (the run panel's `selected`-sync
       // effect and `GET /tasks/:id/pipeline` both need the full list/row).
       if (t.pipelineParentId != null) return false;
@@ -1973,7 +2038,10 @@ function AppInner() {
       // projects) must have resolved at least once — otherwise the checklist
       // can flash the compact "some steps missing" strip for an existing
       // user whose harnesses/projects just haven't loaded yet on a slow boot.
-      loaded: prefsLoaded && tasksLoaded && harnessesLoaded && projectsLoaded,
+      // A dismissed checklist never reads the steps; otherwise they need a
+      // task list that includes archived tasks (`tasksWithArchivedLoaded`).
+      loaded: prefsLoaded && tasksLoaded && harnessesLoaded && projectsLoaded
+        && (onboardingDismissedPref === "true" || tasksWithArchivedLoaded),
       steps: onboardingSteps,
       taskCount: tasks.length,
       welcomeAcknowledged,
@@ -1982,6 +2050,7 @@ function AppInner() {
       onboardingDismissedPref,
       prefsLoaded,
       tasksLoaded,
+      tasksWithArchivedLoaded,
       harnessesLoaded,
       projectsLoaded,
       onboardingSteps,
@@ -2017,6 +2086,23 @@ function AppInner() {
   const openSettingsHarnesses = useCallback(() => {
     setSettingsInitialSection("harnesses");
     setSettingsInitialAgentId(null);
+    setSettingsInitialStackHistoryId(null);
+    setSettingsOpen(true);
+  }, []);
+  /** The app bar's Settings button and the native "Settings…" item: the plain
+   *  open, landing on General. */
+  const openSettings = useCallback(() => {
+    setSettingsInitialSection(undefined);
+    setSettingsInitialAgentId(null);
+    setSettingsInitialStackHistoryId(null);
+    setSettingsOpen(true);
+  }, []);
+  /** The Harnesses panel's "Swap history": Settings → Harnesses, on that
+   *  stack's history subpage. */
+  const openStackHistory = useCallback((stackId: string) => {
+    setSettingsInitialSection("harnesses");
+    setSettingsInitialAgentId(null);
+    setSettingsInitialStackHistoryId(stackId);
     setSettingsOpen(true);
   }, []);
   // `profileId` deep-links to that profile's edit subpage; no argument opens
@@ -2026,10 +2112,11 @@ function AppInner() {
   const openSettingsAgents = useCallback((profileId?: string) => {
     setSettingsInitialSection("agents");
     setSettingsInitialAgentId(typeof profileId === "string" ? profileId : null);
+    setSettingsInitialStackHistoryId(null);
     setSettingsOpen(true);
   }, []);
   /** Switch the app-level `view` to the full-page pipelines list — the
-   *  header's Pipelines button (m2: routed through `navigate` so leaving a
+   *  app bar's Pipelines button (m2: routed through `navigate` so leaving a
    *  dirty editor confirms first). */
   const openPipelinesPage = useCallback(() => {
     navigate({ kind: "pipelines", pipelineId: null, editing: false });
@@ -2042,9 +2129,80 @@ function AppInner() {
   const onSettingsOpenPipelines = useCallback((id: string | null, editing: boolean) => {
     setSettingsOpen(false);
     setSettingsInitialAgentId(null);
+    setSettingsInitialStackHistoryId(null);
     setSettingsInitialSection(undefined);
     navigate({ kind: "pipelines", pipelineId: id, editing });
   }, [navigate]);
+  const openGitDialog = useCallback(() => setGithubOpen(true), []);
+  const openImportSessions = useCallback(() => setImportSessionsOpen(true), []);
+  const openWorktrees = useCallback(() => setWorktreesOpen(true), []);
+  /** The Harnesses panel's refresh: force-refresh one account's usage and
+   *  merge the snapshot (the `harness_usage` event would also deliver it). */
+  const refreshHarnessUsage = useCallback(async (harnessId: string) => {
+    const fresh = await api.refreshHarnessUsage(harnessId);
+    setUsage((prev) => ({ ...prev, [fresh.harnessId]: fresh }));
+  }, []);
+  /** A failover task listed in the Harnesses panel: open it like a
+   *  notification click does (`open_task`) — a pipeline step through its run
+   *  view, anything else in the run panel — fetching the list first when the
+   *  2 s poll hasn't picked the task up. */
+  const openFailoverTask = useCallback((taskId: string) => {
+    void (async () => {
+      try {
+        let task: Task | null = findTaskById(tasksRef.current, taskId);
+        if (!task) {
+          const fresh = await refresh();
+          task = fresh ? findTaskById(fresh, taskId) : null;
+        }
+        if (!task) return;
+        if (task.pipelineParentId) openPipelineStep(task.pipelineParentId, task.id);
+        else openTask(task);
+      } catch {
+        // Best-effort, like the `open_task` handler: no-op on a fetch failure.
+      }
+    })();
+  }, [refresh, openPipelineStep, openTask]);
+  /** The ONE place a native-menu action (and ⌘,) runs in the webview. A modal
+   *  dialog owns the screen, so the action is a no-op while one is open (the
+   *  same reason a click on the bar is blocked by its overlay). Every action is
+   *  an idempotent "open", never a toggle, so a ⌘, that reaches both the page
+   *  and the native menu cannot flip anything back. */
+  const runMenuAction = useCallback((action: AppMenuAction) => {
+    if (document.querySelector(MENU_ACTION_BLOCKING_LAYERS)) return;
+    setAppBarDismissNonce((n) => n + 1);
+    switch (action) {
+      case "settings":
+        openSettings();
+        break;
+      case "pipelines":
+        openPipelinesPage();
+        break;
+      case "worktrees":
+        setWorktreesOpen(true);
+        break;
+      case "git":
+        setGithubOpen(true);
+        break;
+      case "import-sessions":
+        setImportSessionsOpen(true);
+        break;
+    }
+  }, [openSettings, openPipelinesPage]);
+  runMenuActionRef.current = runMenuAction;
+  // ⌘, (Ctrl+, off macOS) opens Settings from anywhere in the page. The native
+  // menu item carries the same accelerator; both paths end in `runMenuAction`.
+  useEffect(() => {
+    const isMac = isMacPlatform();
+    const onKey = (e: KeyboardEvent) => {
+      if (!isSettingsShortcut(e, isMac)) return;
+      // A modal layer owns the keyboard: leave the chord alone.
+      if (document.querySelector(MENU_ACTION_BLOCKING_LAYERS)) return;
+      e.preventDefault();
+      runMenuAction("settings");
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [runMenuAction]);
   const onFocusNewTask = useCallback(() => {
     setNewTaskFocusNonce((n) => n + 1);
   }, []);
@@ -2070,12 +2228,36 @@ function AppInner() {
     setError(e instanceof Error ? e.message : String(e));
   }, []);
 
+  // `data-board-drag` on <body> while a card is held: the run panel's document
+  // Escape handler leaves the key to dnd-kit's cancel instead of also closing.
+  //
+  // dnd-kit's `RestoreFocus` re-focuses the card after any keyboard drag that
+  // ends with focus elsewhere, which would undo a cancel caused by a press
+  // elsewhere or focus moving on (Cmd/Ctrl+F to the board search). Such a
+  // cancel comes from `cancelBoardDrag` and turns the restore off in the same
+  // batched update that ends the drag; Escape and Tab keep it on, so a card
+  // that remounted under the same id while held gets focus back. The next drag
+  // turns it back on: a drop into another column remounts the card, and that
+  // one needs the restore.
+  const [restoreFocus, setRestoreFocus] = useState(true);
+  const onDragStart = useCallback(() => {
+    setBoardDragging(true);
+    setRestoreFocus(true);
+  }, []);
+  const onDragCancel = useCallback(() => {
+    setBoardDragging(false);
+    setRestoreFocus(!isBoardCancelInProgress());
+  }, []);
   const onDragEnd = useCallback(async (e: DragEndEvent) => {
+    setBoardDragging(false);
     const id = String(e.active.id);
     const col = e.over?.id as ColumnId | undefined;
     if (!col) return;
     const t = tasksRef.current.find((x) => x.id === id);
     if (!t || t.column === col) return;
+    // Re-read: the task may have been archived while the card was held, and an
+    // archived task never moves columns (its card can't be dragged).
+    if (t.archivedAt != null) return;
     // A pipeline PARENT's column mirrors its run while that run is in
     // progress (the server 409s any other column patch). Once the run
     // status is `done`, dropping the card on Done is the same park the
@@ -2095,6 +2277,18 @@ function AppInner() {
       await refresh();
     }
   }, [refresh, surfaceError]);
+
+  // Live-region wording for a keyboard drag: task titles and column labels,
+  // never dnd-kit's default of the draggable id (a task UUID). Lookups read
+  // `tasksRef`, so this is built once and `DndContext`'s props stay stable.
+  const boardAccessibility = useMemo(() => ({
+    announcements: makeBoardAnnouncements(
+      (id) => tasksRef.current.find((t) => t.id === id)?.title ?? "",
+      (id) => COLUMNS.find((c) => c.id === id)?.label ?? "",
+    ),
+    screenReaderInstructions: { draggable: BOARD_SCREEN_READER_INSTRUCTIONS },
+    restoreFocus,
+  }), [restoreFocus]);
 
   // `startTask` materializes the worktree, which can re-pin the branch when a
   // create-time uniqueness race is only detectable once the branch actually
@@ -2152,6 +2346,24 @@ function AppInner() {
       surfaceError(e);
     }
   }, [surfaceError, refresh]);
+  // Stop from the board: the card's Stop button and the task menu's Stop both
+  // come through here, so stopping a pipeline PARENT always asks first (its
+  // Stop cancels live steps and dismisses a pending review). Every other
+  // task keeps the one-click Stop. `TaskCard` has no stop logic of its own.
+  const stopFromBoard = useCallback((t: Task) => {
+    if (!t.pipelineId) {
+      void cancel(t);
+      return;
+    }
+    void confirm({
+      title: "Stop this pipeline?",
+      description: "Live steps will be cancelled and the pending review dismissed. History is kept.",
+      confirmLabel: "Stop",
+      variant: "destructive",
+    }).then((ok) => {
+      if (ok) void cancel(t);
+    });
+  }, [cancel, confirm]);
   const markDone = useCallback(async (t: Task) => {
     setTasks((cur) => cur.map((x) => (x.id === t.id ? { ...x, column: "done" } : x)));
     try {
@@ -2189,11 +2401,34 @@ function AppInner() {
       });
       if (!ok) return;
     }
+    const base = active ? { force: true, stopRun: true } : {};
     const now = Date.now();
-    setTasks((cur) => cur.map((x) => (x.id === t.id ? { ...x, archivedAt: now } : x)));
+    const setArchivedAt = (archivedAt: number | null) =>
+      setTasks((cur) => cur.map((x) => (x.id === t.id ? { ...x, archivedAt } : x)));
+    setArchivedAt(now);
     try {
       setError(null);
-      await api.archiveTask(t.id, active ? { force: true, stopRun: true } : undefined);
+      try {
+        await api.archiveTask(t.id, active ? base : undefined);
+      } catch (e) {
+        // Archive removes the worktree; the core refused because that would
+        // discard uncommitted work. Nothing changed server-side, so the card
+        // comes back while the user decides.
+        if (!(e instanceof ApiError && e.status === 409 && isArchiveUncommittedChanges(e.body))) throw e;
+        setArchivedAt(t.archivedAt);
+        const ok = await confirm({
+          title: `Discard uncommitted changes in "${t.title}"?`,
+          description: describeArchiveUncommittedChanges(e.body.repositories),
+          confirmLabel: "Discard & archive",
+          variant: "destructive",
+        });
+        if (!ok) {
+          await refresh();
+          return;
+        }
+        setArchivedAt(now);
+        await api.archiveTask(t.id, { ...base, forceWorktree: true });
+      }
       dismissTaskToast(t.id);
       clearSelectedStepOf(t.id);
       await refresh();
@@ -2443,6 +2678,45 @@ function AppInner() {
     if (taskMenu && !tasks.some((t) => t.id === taskMenu.task.id)) setTaskMenu(null);
   }, [taskMenu, tasks]);
 
+  // What the `/tasks` poll fetches (`taskListOptsRef`, read by `refresh()`).
+  // The Active board view leaves archived tasks on the server; a view that
+  // shows or counts them asks for the full list: the All/Archived board
+  // views, the Worktrees dialog (archived worktrees link to their task) and
+  // onboarding until it is dismissed (its steps count archived tasks).
+  // Whatever is open is kept by id whatever its archive state, so archiving
+  // the open task, or opening an archived one, never reads as the task
+  // vanishing (the selection effect closes the panel on a vanished id).
+  const needsArchivedTasks = archivedView !== "active"
+    || worktreesOpen
+    || (prefsLoaded && onboardingDismissedPref !== "true");
+  const keepTaskIds = [
+    selected?.id,
+    view.kind === "pipeline-run" ? view.taskId : undefined,
+    diffTask?.id,
+    taskMenu?.task.id,
+  ].filter((id): id is string => !!id);
+  const keepTaskIdsKey = keepTaskIds.join(",");
+  useEffect(() => {
+    taskListOptsRef.current = needsArchivedTasks
+      ? { archived: "include" }
+      : { archived: "exclude", keep: keepTaskIdsKey ? keepTaskIdsKey.split(",") : [] };
+  }, [needsArchivedTasks, keepTaskIdsKey]);
+  // Any change of the filter key (back to Active, a kept archived task opening
+  // or closing) refetches at once instead of waiting for a push or the safety
+  // poll. An ACTIVE task opening or closing leaves the key unchanged, so the
+  // controller does nothing then. `tasks` is a dep because the key depends on
+  // the held list (a kept task turning archived changes it).
+  useEffect(() => {
+    taskDeltaRef.current!.filterChanged();
+  }, [needsArchivedTasks, keepTaskIdsKey, tasks]);
+  // Fetch right away when archived tasks become needed, so switching the
+  // board to All/Archived or opening Worktrees doesn't wait for the next
+  // tick (declared after the effect above, so the ref is already updated).
+  // A newly kept id needs no refetch: that task is already in the list.
+  useEffect(() => {
+    if (needsArchivedTasks) void refresh();
+  }, [needsArchivedTasks, refresh]);
+
   // Exhaustive dispatch from a `TaskMenuAction` (buildTaskContextMenu's pure
   // output) to the real App.tsx handler. State-transition actions target the
   // LIVE task (e.g. `cancel` needs the current `runId`); field-derived ones
@@ -2453,7 +2727,6 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
     const t = tasksRef.current.find((x) => x.id === snapshot.id) ?? snapshot;
     switch (action) {
       case "open":
-        setFocusSubagent(null);
         setSelected(t);
         break;
       case "open-pipeline":
@@ -2466,7 +2739,7 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
         void start(t);
         break;
       case "stop":
-        void cancel(t);
+        stopFromBoard(t);
         break;
       case "resume-recovery":
         void api.resumeFxRecovery(t.id).catch((e: unknown) => {
@@ -2560,7 +2833,21 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
         return exhaustive;
       }
     }
-  }, [start, cancel, markDone, archive, unarchive, openInFinder, viewPullRequest, viewIssue, markRead, markUnread, copyToClipboard, del, openPipelineRun, reviewPipelineFromBoard]);
+  }, [start, stopFromBoard, markDone, archive, unarchive, openInFinder, viewPullRequest, viewIssue, markRead, markUnread, copyToClipboard, del, openPipelineRun, reviewPipelineFromBoard]);
+
+  const handleCloseRunPanel = useCallback(() => {
+    setSelected(null);
+  }, []);
+
+  const handleOpenPullRequest = useCallback((prefill: GitHubPullPrefill) => {
+    setGithubPullPrefill(prefill);
+    setGithubItemDetailPrefill(null);
+    setGithubOpen(true);
+  }, []);
+
+  const handleCloseDiffDialog = useCallback(() => {
+    setDiffTask(null);
+  }, []);
 
   // Maps `buildTaskContextMenu`'s pure entries onto the primitive's
   // `ContextMenuItem[]`, inserting a separator whenever the group changes
@@ -2622,150 +2909,45 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
     openPipelinesPage();
   }, [closeGithubDialog, openPipelinesPage]);
 
+  /** The launch dialogs' "Manage agents…" row: the inner issue/PR dialog has
+   *  already closed itself, so this closes the Git dialog beneath and only THEN
+   *  opens Settings → Agents (same ordering as `openPipelinesFromGit`). */
+  const openSettingsAgentsFromGit = useCallback(() => {
+    closeGithubDialog();
+    openSettingsAgents();
+  }, [closeGithubDialog, openSettingsAgents]);
+
   return (
     <div className="flex h-screen w-screen flex-col bg-background text-foreground">
-      {/* Top app bar sits on the same row as the macOS traffic lights (see
-          titleBarStyle: "hiddenInset" in src/bun/index.ts). `pl-20` clears the
-          traffic-light cluster (≈64px wide + the 8px x-offset configured on
-          the BrowserWindow). The bar itself is a drag region; the icon + h1
-          inside have no click handlers, but if one is ever added the target
-          must be wrapped in `electrobun-webkit-app-region-no-drag` or the
-          mousedown will be swallowed by the window-move handler. */}
-      {/* Double-click zooms the window — Electrobun's drag-region preload
-          fires startWindowMove on mousedown but doesn't preventDefault, so
-          React's synthesized dblclick still arrives. Guard against zooming
-          when the click originates on a no-drag child (Settings, agent
-          badges) to match AppKit's title-bar behavior — clicking a control
-          there shouldn't zoom. */}
-      <header
-        className="electrobun-webkit-app-region-drag flex h-10 shrink-0 items-center justify-between border-b border-border/60 pl-20 pr-4"
-        onDoubleClick={(e) => {
-          if ((e.target as Element).closest(".electrobun-webkit-app-region-no-drag")) return;
-          void api.toggleWindowZoom().catch(() => {});
-        }}
-      >
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2">
-            <img src={iconUrl} alt="" className="block size-7 shrink-0 -translate-y-0.5 object-contain" />
-            <h1 className="font-geist text-base font-semibold leading-none tracking-tight">Agetor</h1>
-          </div>
-          <div className="electrobun-webkit-app-region-no-drag flex items-center gap-2 text-xs text-muted-foreground">
-            {visibleTopbarAgents(agents, harnesses).map((a) => {
-              const harness = harnesses.find((h) => h.id === a.harnessId);
-              const displayName = harness?.label ?? a.harnessId;
-              const q = usage[a.harnessId];
-              const loggedOut = a.available && a.loggedIn === false;
-              const dot = (
-                <span
-                  className={
-                    "inline-block size-1.5 rounded-full " +
-                    (!a.available ? "bg-danger-solid" : loggedOut ? "bg-warning-solid" : "bg-success-solid")
-                  }
-                />
-              );
-              // Every chip is clickable: with a snapshot the popover shows
-              // meters; without one it explains WHY there's no data (kind
-              // unsupported / first poll pending) instead of silently
-              // rendering a bare chip — "no bar and no explanation" reads as
-              // broken.
-              const kindSupported = (USAGE_SUPPORTED_KINDS as readonly string[]).includes(a.kind);
-              const placeholder = !kindSupported
-                ? { message: "Usage tracking isn't supported for this harness yet.", canRefresh: false }
-                : { message: "No usage data yet — the first poll runs shortly, or refresh now.", canRefresh: true };
-              const chip = (
-                <span
-                  className="flex items-center gap-1"
-                  title={loggedOut ? (a.authHelp ?? "Not logged in") : (a.reason ?? a.path ?? "")}
-                >
-                  <AgentIcon kind={a.kind} className="size-3" />
-                  {displayName}
-                  {q && <UsageMeter quota={q} />}
-                  {dot}
-                </span>
-              );
-              return (
-                <UsagePopover
-                  key={a.harnessId}
-                  quota={q ?? null}
-                  harnessLabel={displayName}
-                  placeholder={placeholder}
-                  onRefresh={async () => {
-                    const fresh = await api.refreshHarnessUsage(a.harnessId);
-                    setUsage((prev) => ({ ...prev, [fresh.harnessId]: fresh }));
-                  }}
-                >
-                  {chip}
-                </UsagePopover>
-              );
-            })}
-          </div>
-        </div>
-        <div className="electrobun-webkit-app-region-no-drag flex items-center gap-2">
-          <span className="text-xs text-muted-foreground">
-            {/* m4: counted over `nonStepTasks`, not raw `tasks` — a hidden
-                pipeline step must not inflate the total. */}
-            {visibleTasks.length === nonStepTasks.length
-              ? `${nonStepTasks.length} tasks`
-              : `${visibleTasks.length} of ${nonStepTasks.length} tasks`}
-          </span>
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={() => setGithubOpen(true)}
-            aria-label="Git"
-            title={tr("Git pull requests and issues (GitHub, GitLab, Bitbucket)")}
-          >
-            <GitPullRequest className="size-4" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={() => setImportSessionsOpen(true)}
-            aria-label={tr("Import Claude Code sessions and OpenCode sessions")}
-            title={tr("Import Claude Code sessions and OpenCode sessions")}
-            data-testid="import-claude-sessions-open"
-          >
-            <Import className="size-4" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={() => setWorktreesOpen(true)}
-            aria-label={tr("Worktrees")}
-            title={tr("Worktrees")}
-          >
-            <FolderGit2 className="size-4" />
-          </Button>
-          <Button
-            variant={view.kind === "pipelines" || view.kind === "pipeline-run" ? "secondary" : "ghost"}
-            size="icon"
-            data-testid="pipelines-button"
-            onClick={openPipelinesPage}
-            aria-label={tr("Pipelines")}
-            title={tr("Pipelines")}
-          >
-            <Workflow className="size-4" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={() => setSettingsOpen(true)}
-            aria-label={tr("Settings")}
-            title={tr("Settings")}
-          >
-            <Settings className="size-4" />
-          </Button>
-        </div>
-      </header>
+      {/* The window app bar (components/app-bar/AppBar.tsx): logo, the
+          Harnesses button and panel, and the actions. Its layout, drag
+          regions, zoom pinning and collapse ladder are documented there and
+          in docs/architecture/app-bar.md. */}
+      <AppBar
+        agents={agents}
+        harnesses={harnesses}
+        stacks={harnessStacks}
+        limitStates={harnessLimitStates}
+        usage={usage}
+        tasks={tasks}
+        pipelinesActive={view.kind === "pipelines" || view.kind === "pipeline-run"}
+        dismissNonce={appBarDismissNonce}
+        onOpenGit={openGitDialog}
+        onOpenImportSessions={openImportSessions}
+        onOpenWorktrees={openWorktrees}
+        onOpenPipelines={openPipelinesPage}
+        onOpenSettings={openSettings}
+        onOpenHarnessSettings={openSettingsHarnesses}
+        onOpenStackHistory={openStackHistory}
+        onOpenFailoverTask={openFailoverTask}
+        onRefreshUsage={refreshHarnessUsage}
+      />
       <div className="flex min-h-0 flex-1">
         <NewTaskForm
         stacks={harnessStacks}
           agents={agents}
           harnesses={harnesses}
-          profiles={profiles}
           onOpenSettingsAgents={openSettingsAgents}
-          pipelines={pipelines}
-          pipelinesLoaded={pipelinesLoaded}
           onOpenPipelines={openPipelinesPage}
           agentModels={agentModels}
           harnessModels={harnessModels}
@@ -2777,7 +2959,7 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
               // "Run task" creates the row in `ready` (so it's briefly visible in
               // that column even when the agent starts immediately afterward),
               // then asks the orchestrator to start it — which moves the card to
-              // `running`. "To backlog" just queues with no auto-start.
+              // `running`. "Add to backlog" just queues with no auto-start.
               const created = await api.createTask({
                 ...input,
                 column: start ? "ready" : "backlog",
@@ -2821,6 +3003,7 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
           <CoreBusyBanner />
           <ErrorToast error={error} onDismiss={() => setError(null)} />
           <Toaster panelOpen={panelMounted} />
+          <DictationProvider />
           <AnimatePresence mode="wait">
             {view.kind === "board" && (
               <motion.div
@@ -2862,6 +3045,9 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
                   projects={projects}
                   harnesses={harnesses}
                   taskAgentIds={taskAgentIds}
+                  // m4: counted over `nonStepTasks`, not raw `tasks` — a hidden
+                  // pipeline step must not inflate the total.
+                  taskCount={{ visible: visibleTasks.length, total: nonStepTasks.length }}
                 />
                 {/* Kanban gets all remaining vertical space and scrolls horizontally
                     on its own — the bottom bar stays anchored regardless of column
@@ -2878,7 +3064,7 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
                     className="kanban-scroll absolute inset-0 overflow-x-scroll"
                     onScroll={(e) => saveBoardScroll(e.currentTarget.scrollLeft, e.currentTarget.scrollTop)}
                   >
-                    <DndContext sensors={sensors} onDragEnd={onDragEnd}>
+                    <DndContext sensors={sensors} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={onDragCancel} accessibility={boardAccessibility}>
                       <div className="flex gap-3 p-4">
                         {visibleColumns.map((c) => (
                           <Column
@@ -2890,18 +3076,15 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
                             stacks={harnessStacks}
                             limitStates={harnessLimitStates}
                             onStart={start}
-                            onCancel={cancel}
-                            onDelete={del}
+                            onCancel={stopFromBoard}
                             onOpen={openTaskFromBoard}
                             onOpenAttention={openAttention}
                             onReviewPipeline={reviewPipelineFromBoard}
-                            onDiff={setDiffTask}
                             onMarkDone={markDone}
-                            onArchive={archive}
-                            onUnarchive={unarchive}
                             emptyHint={onboardingVisibility.showChecklist ? EMPTY_COLUMN_HINT[c.id] : undefined}
                             selectedTaskId={selected?.id ?? null}
                             onContextMenu={openTaskMenu}
+                            menuTaskId={taskMenu?.task.id ?? null}
                           />
                         ))}
                       </div>
@@ -2915,8 +3098,12 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
                       visually centered over the viewport regardless of how far
                       the board is scrolled horizontally. */}
                   {onboardingVisibility.showChecklist && tasks.length === 0 && (
-                    <div className="pointer-events-none absolute inset-x-0 top-6 z-10 flex justify-center px-4">
-                      <div className="pointer-events-auto">
+                    <div className="pointer-events-none absolute inset-x-0 top-6 bottom-6 z-10 flex justify-center px-4">
+                      {/* A short window (or the full harness/login guidance)
+                          must scroll inside the card, never push the board past
+                          the viewport. `max-h-full` resolves against the
+                          fixed top/bottom wrapper. */}
+                      <div className="pointer-events-auto max-h-full overflow-y-auto overscroll-contain">
                         <OnboardingChecklist
                           steps={onboardingSteps}
                           statuses={agents}
@@ -2937,6 +3124,9 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
             {view.kind === "pipelines" && !view.editing && (
               <motion.div
                 key={viewMountKey(view)}
+                // The page's Escape goes back to the board (the listener above), so a recording in another field yields that key to
+                // it unless focus is in a text field (lib/dictation/escape-layer.ts, R6-M1).
+                data-escape-page=""
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -8 }}
@@ -2995,6 +3185,7 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
             {view.kind === "pipeline-run" && (
               <motion.div
                 key={viewMountKey(view)}
+                data-escape-page=""
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -8 }}
@@ -3007,10 +3198,7 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
                   focusGateSeq={view.gateSeq ?? null}
                   focusGateNonce={view.gateFocusNonce ?? null}
                   onMarkDone={markDone}
-                  onOpenTask={(t, opts) => {
-                    setFocusSubagent(opts?.subagentId ? { taskId: t.id, id: opts.subagentId, nonce: Date.now(), consumed: false } : null);
-                    setSelected(t);
-                  }}
+                  onOpenTask={setSelected}
                   onOpenSettingsAgents={openSettingsAgents}
                   onBack={() => setView({ kind: "board" })}
                   homeDir={homeDir || null}
@@ -3036,31 +3224,22 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
         onRefreshModels={onRefreshModels}
         homeDir={homeDir}
         onTaskFieldsChanged={mergeTaskFields}
-        onClose={() => {
-          setSelected(null);
-          // A closed panel has no tab to land on — drop the request so it
-          // can't force the strip open on the next task (M-A2).
-          setFocusSubagent(null);
-        }}
+        onClose={handleCloseRunPanel}
         onShowDiff={setDiffTask}
         onArchive={archive}
         onUnarchive={unarchive}
-        onOpenPullRequest={(prefill) => {
-          setGithubPullPrefill(prefill);
-          setGithubItemDetailPrefill(null);
-          setGithubOpen(true);
-        }}
+        onOpenPullRequest={handleOpenPullRequest}
         onViewPullRequest={viewPullRequest}
         onViewIssue={viewIssue}
-        onOpenPipeline={(parentTaskId) => openPipelineRun(parentTaskId)}
-        focusSubagent={focusSubagent}
-        onFocusSubagentConsumed={onFocusSubagentConsumed}
+        onOpenPipeline={openPipelineRun}
       />
-      <DiffDialog
-        open={!!diffTask}
-        task={diffTask ? (tasks.find((t) => t.id === diffTask.id) ?? diffTask) : null}
-        onClose={() => setDiffTask(null)}
-      />
+      {diffTask && (
+        <DiffDialog
+          open
+          task={tasks.find((t) => t.id === diffTask.id) ?? diffTask}
+          onClose={handleCloseDiffDialog}
+        />
+      )}
       <ContextMenu
         open={taskMenu != null}
         x={taskMenu?.x ?? 0}
@@ -3082,6 +3261,7 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
           setSettingsOpen(true);
         }}
         onOpenPipelines={openPipelinesFromGit}
+        onOpenSettingsAgents={openSettingsAgentsFromGit}
       />
       <QuitConfirmDialog request={quitRequest} onClose={() => setQuitRequest(null)} />
       <ImportSessionsDialog
@@ -3142,6 +3322,7 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
           // on General instead of wherever onboarding last sent it.
           setSettingsInitialSection(undefined);
           setSettingsInitialAgentId(null);
+          setSettingsInitialStackHistoryId(null);
           // Reflects a "Show getting started guide" replay (General section
           // writes the pref server-side, then calls this same onClose) —
           // simplest correct option without threading a dedicated callback
@@ -3158,6 +3339,7 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
         dataDir={dataDir}
         initialSection={settingsInitialSection}
         initialAgentProfileId={settingsInitialAgentId}
+        initialStackHistoryId={settingsInitialStackHistoryId}
         onOpenPipelines={onSettingsOpenPipelines}
       />
       <TmuxInstallDialog

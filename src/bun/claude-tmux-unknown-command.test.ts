@@ -1,8 +1,17 @@
-import { test, expect } from "bun:test";
+import { test, expect, afterEach } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+
+// A turn slot / sendTurn the test starts is the code under test: a rejection of
+// it is a failure, not noise. Collected here, asserted empty after every test
+// (an empty `.catch(() => {})` would hide it).
+const backgroundErrors: unknown[] = [];
+const noteBackgroundError = (e: unknown): void => { backgroundErrors.push(e); };
+afterEach(() => {
+  expect(backgroundErrors.splice(0)).toEqual([]);
+});
 
 // Pre-set AGETOR_DATA_DIR before claude-tmux.ts's transitive db.ts import.
 process.env.AGETOR_DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-tmux-unknown-cmd-"));
@@ -180,11 +189,12 @@ test("signalUnknownCommand: does NOT clear scrape/death timers (session stays al
   // signalUnknownCommand must leave them untouched so the session keeps
   // being polled/scraped for the NEXT turn.
   const scrapeTimer = setInterval(() => {}, 1_000_000);
-  const deathTimer = setInterval(() => {}, 1_000_000);
+  const rawDeathTimer = setInterval(() => {}, 1_000_000);
+  const deathTimer = { stop: () => clearInterval(rawDeathTimer) };
   state.scrapeTimer = scrapeTimer;
   state.deathTimer = deathTimer;
   try {
-    __forTest.pushTurnSlot(state, rec.onChunk);
+    void __forTest.pushTurnSlot(state, rec.onChunk).catch(noteBackgroundError);
     state.pendingSlashToken = "/skill-creator";
 
     signalUnknownCommand(state);
@@ -193,7 +203,7 @@ test("signalUnknownCommand: does NOT clear scrape/death timers (session stays al
     expect(state.deathTimer).toBe(deathTimer);
   } finally {
     clearInterval(scrapeTimer);
-    clearInterval(deathTimer);
+    clearInterval(rawDeathTimer);
     __forTest.uninstallSession(taskId);
   }
 });

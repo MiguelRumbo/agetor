@@ -28,7 +28,8 @@
  * (`INLINE_SQL_OUTSIDE_DB`).
  */
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -234,6 +235,8 @@ function invocationTable(s: Seed): Record<string, Invocation[]> {
   const anchor = { maxEvents: 3000, maxBytes: 16 * 1024 * 1024 };
   return {
     "runs.events": [{ label: "events(runId)", run: () => runs.events(s.runId) }],
+    "runs.mainTextEvents": [{ label: "mainTextEvents(runId)", run: () => runs.mainTextEvents(s.runId) }],
+    "runs.firstMainStatusData": [{ label: "firstMainStatusData(runId)", run: () => runs.firstMainStatusData(s.runId) }],
     "runs.lastEventData": [{ label: "lastEventData(runId)", run: () => runs.lastEventData(s.runId) }],
     "runs.lastToolUseData": [{ label: "lastToolUseData(runId)", run: () => runs.lastToolUseData(s.runId) }],
     "runs.mainUserRows": [{ label: "mainUserRows(runId)", run: () => runs.mainUserRows(s.runId) }],
@@ -294,6 +297,7 @@ function invocationTable(s: Seed): Record<string, Invocation[]> {
     "runs.hasEventsBefore": [
       { label: "hasEventsBefore(taskId, id)", run: () => runs.hasEventsBefore(s.taskId, s.lastEventId) },
     ],
+    "runs.eventById": [{ label: "eventById(taskId, id)", run: () => runs.eventById(s.taskId, s.lastEventId) }],
     "runs.lastUserEventId": [
       { label: "lastUserEventId(taskId)", run: () => runs.lastUserEventId(s.taskId) },
       { label: "lastUserEventId(taskId, beforeId)", run: () => runs.lastUserEventId(s.taskId, s.lastEventId) },
@@ -310,6 +314,22 @@ function invocationTable(s: Seed): Record<string, Invocation[]> {
       {
         label: "appendEvent with an explicit ts",
         run: () => runs.appendEvent(s.runId, "status", "plan-guard append ts", null, null, 1_700_000_000_000),
+      },
+    ],
+    "runs.appendEvents": [
+      {
+        label: "appendEvents batch (keyed, unkeyed, subagent)",
+        run: () =>
+          runs.appendEvents(s.runId, [
+            { stream: "status", data: "plan-guard batch 0" },
+            { stream: "assistant", data: "plan-guard batch 1", lineUuid: `pg-${randomUUID()}`, subagentId: s.subagentId },
+          ]),
+      },
+    ],
+    "runs.firstStatusDataWithPrefixes": [
+      {
+        label: "firstStatusDataWithPrefixes(runIds, prefixes)",
+        run: () => runs.firstStatusDataWithPrefixes([s.runId, s.runId], ["opencode 2.x · server=", "opencode 1.x · server="]),
       },
     ],
     "runs.seenLineUuidsForTask": [
@@ -557,13 +577,41 @@ describe("run_events query-plan guard", () => {
     return sqls.flatMap((sql) => explain(sql));
   }
 
+  /** Whether this process's SQLite treats an index on an expression as covering
+   *  for a query that names the expression's column. Newer planners do (3.50.2,
+   *  3.51.0 and 3.54.1 checked); the older system SQLite that bun:sqlite loads on
+   *  a macOS 15 CI runner plans the same SEARCH as `USING INDEX` (one table
+   *  lookup per row). Probed on a private in-memory copy of the index's shape,
+   *  so the assertion follows the library rather than a guessed version. */
+  function plansExpressionIndexAsCovering(): boolean {
+    const probe = new Database(":memory:");
+    try {
+      probe.run("CREATE TABLE t (a TEXT, b TEXT, c TEXT, d TEXT)");
+      probe.run("CREATE UNIQUE INDEX t_abc ON t(a, IFNULL(b, ''), c) WHERE c IS NOT NULL");
+      const rows = probe
+        .query<{ detail: string }, [string, string]>("EXPLAIN QUERY PLAN SELECT c FROM t WHERE a = ? AND IFNULL(b, '') = ? AND c IS NOT NULL")
+        .all("x", "y");
+      return rows.some((r) => r.detail.includes("USING COVERING INDEX t_abc"));
+    } finally {
+      probe.close();
+    }
+  }
+
   test("seenLineUuidsForSubagent / hasLineUuidPrefixForSubagent use the covering (run_id, IFNULL(subagent_id), line_uuid) index", () => {
+    const covering = plansExpressionIndexAsCovering();
     for (const method of ["runs.seenLineUuidsForSubagent", "runs.hasLineUuidPrefixForSubagent"]) {
       const plan = planOf(method);
       expect(
-        plan.some((d) => d.includes("USING COVERING INDEX run_events_run_sub_line_uuid")),
-        `${method}: expected USING COVERING INDEX run_events_run_sub_line_uuid, plan was:\n${plan.join("\n")}`,
+        plan.some((d) => d.includes("USING INDEX run_events_run_sub_line_uuid (run_id=? AND <expr>=?")
+          || d.includes("USING COVERING INDEX run_events_run_sub_line_uuid (run_id=? AND <expr>=?")),
+        `${method}: expected a SEARCH of run_events_run_sub_line_uuid on (run_id, IFNULL(subagent_id)), plan was:\n${plan.join("\n")}`,
       ).toBe(true);
+      if (covering) {
+        expect(
+          plan.some((d) => d.includes("USING COVERING INDEX run_events_run_sub_line_uuid")),
+          `${method}: this SQLite covers expression indexes, so expected USING COVERING INDEX run_events_run_sub_line_uuid, plan was:\n${plan.join("\n")}`,
+        ).toBe(true);
+      }
       expect(
         plan.some((d) => /^SEARCH (e|run_events) /.test(d)),
         `${method}: run_events must be SEARCHed, plan was:\n${plan.join("\n")}`,
@@ -635,5 +683,51 @@ describe("run_events reads outside db.ts", () => {
       if (/FROM run_events/i.test(normalized) || /JOIN run_events/i.test(normalized)) offenders.push(file);
     }
     expect(offenders, `move these run_events reads into db.ts: ${offenders.join(", ")}`).toEqual([]);
+  });
+});
+
+/**
+ * The toString() sweep above sees only methods of the db-core modules. A named
+ * op (`src/bun/db-core/ops/*.ts`, run whole inside the database worker) can
+ * carry its own SQL, which that sweep never reaches. So every SQL string
+ * literal in the op files that names `run_events` is planned here too, and the
+ * set of op files allowed to hold one is pinned: a new one must be added on
+ * purpose, with its plan checked by this test.
+ */
+describe("run_events SQL inside db-core/ops", () => {
+  // File -> why it may name run_events. Reads belong in db-core/runs.ts.
+  const OPS_FILES_WITH_RUN_EVENTS_SQL: Record<string, string> = {
+    "orchestrator-ops.ts": "orchestrator.orphanRuns: a plain INSERT of the orphaned status line (no read path)",
+  };
+
+  async function opSqlLiterals(): Promise<{ file: string; sql: string }[]> {
+    const dir = path.join(import.meta.dir, "db-core", "ops");
+    const out: { file: string; sql: string }[] = [];
+    for (const file of readdirSync(dir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))) {
+      const src = await Bun.file(path.join(dir, file)).text();
+      // Template literals and plain "..." / '...' string literals alike.
+      for (const m of src.matchAll(/`([^`]*)`|"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'/g)) {
+        const sql = m[1] ?? m[2] ?? m[3] ?? "";
+        if (/\brun_events\b/.test(sql) && /\b(SELECT|INSERT|UPDATE|DELETE)\b/i.test(sql)) out.push({ file, sql });
+      }
+    }
+    return out;
+  }
+
+  test("only the pinned op files hold run_events SQL, and the sweep is not vacuous", async () => {
+    const literals = await opSqlLiterals();
+    const files = [...new Set(literals.map((l) => l.file))].sort();
+    expect(files).toEqual(Object.keys(OPS_FILES_WITH_RUN_EVENTS_SQL).sort());
+  });
+
+  test("no run_events statement in an op SCANs run_events", async () => {
+    const failures: string[] = [];
+    for (const { file, sql } of await opSqlLiterals()) {
+      const names = runEventsNames(sql);
+      for (const detail of explain(sql)) {
+        if (isRunEventsScan(detail, names)) failures.push(`${file}: full scan of run_events — "${detail}" in: ${sql.replace(/\s+/g, " ")}`);
+      }
+    }
+    expect(failures, failures.join("\n")).toEqual([]);
   });
 });

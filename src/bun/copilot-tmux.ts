@@ -11,9 +11,16 @@ import {
 } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import path from "node:path";
-import { dataDir } from "./db.ts";
+import { dataDir } from "./db-path.ts";
+import { buildWindowsCaptureArgv } from "./capture-command.ts";
+import { IS_WINDOWS } from "./platform.ts";
 import { resolveTmuxBin, tmuxSocketArgs, spawnTmuxNewSession } from "./tmux-resolution.ts";
-import { createDeathProbe } from "./session-liveness.ts";
+import {
+  createAdaptiveDeathWatch,
+  createDeathProbe,
+  type AdaptiveDeathWatchHandle,
+} from "./session-liveness.ts";
+import { isControlSessionAlive, subscribeSessionGone } from "./tmux-control.ts";
 import { isPlainDirBelow, openReadNoFollow, readTextNoFollow } from "./no-follow.ts";
 import {
   FX_USAGE_STATUS_PREFIX,
@@ -39,7 +46,7 @@ import {
  * Driver that hosts a single `copilot --output-format json` turn (GitHub
  * Copilot CLI) inside a per-task tmux session and exposes structured
  * streaming by tailing the newline-delimited JSON event log Copilot writes
- * to stdout. Structurally a clone of `antigravity-tmux.ts` with three
+ * to stdout. Structurally a clone of the retired `agy -p` tmux driver (Antigravity now runs over ACP) with three
  * differences (docs/plans/github-copilot-harness.md §3.1):
  *
  *   - the prompt rides on STDIN (`< promptfile`, codex-style), not argv;
@@ -167,11 +174,26 @@ export function shouldUnsetAllowAll(mode: string | null | undefined, env: Readon
 export function buildCopilotShellCommand(input: CopilotShellCommandInput): string[] {
   if (input.argv.length === 0) throw new Error("copilot argv is empty");
   const guards: string[] = [];
+  const unset: string[] = [];
   for (const name of input.stripClassicTokens) {
     if (!ENV_NAME_RE.test(name)) throw new Error(`invalid env var name for token guard: ${name}`);
     guards.push(`case "\${${name}-}" in ghp_*) unset ${name};; esac;`);
   }
-  if (input.unsetAllowAll) guards.push("unset COPILOT_ALLOW_ALL;");
+  if (input.unsetAllowAll) {
+    guards.push("unset COPILOT_ALLOW_ALL;");
+    unset.push("COPILOT_ALLOW_ALL");
+  }
+  if (IS_WINDOWS) {
+    return buildWindowsCaptureArgv({
+      argv: input.argv,
+      stdinPath: input.promptPath,
+      stdoutPath: input.logPath,
+      stderrPath: input.logPath,
+      exitCodePath: input.exitPath,
+      stripClassicTokens: input.stripClassicTokens,
+      unset,
+    });
+  }
   const script =
     (guards.length > 0 ? guards.join(" ") + " " : "") +
     `"$@" < ${sq(input.promptPath)} > ${sq(input.logPath)} 2>&1; echo $? > ${sq(input.exitPath)}`;
@@ -730,7 +752,7 @@ interface CopilotSessionState {
   nextLineIndex: number;
   watcher: FSWatcher | null;
   pollTimer: ReturnType<typeof setInterval> | null;
-  deathTimer: ReturnType<typeof setInterval> | null;
+  deathTimer: AdaptiveDeathWatchHandle | null;
   seenLineUuids: Set<string>;
   onChunk: ChunkHandler;
   ctx: CopilotMapCtx;
@@ -755,7 +777,7 @@ const DEATH_GRACE_MS = 250;
 function disposeCopilotState(state: CopilotSessionState): void {
   if (state.watcher) { try { state.watcher.close(); } catch { /* noop */ } state.watcher = null; }
   if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
-  if (state.deathTimer) { clearInterval(state.deathTimer); state.deathTimer = null; }
+  if (state.deathTimer) { state.deathTimer.stop(); state.deathTimer = null; }
 }
 
 function onChunkDedup(
@@ -914,39 +936,37 @@ function startCopilotTailer(state: CopilotSessionState): Promise<number> {
       sessionName: state.sessionName,
       authoritative: sessionLiveness,
       resolvePid: panePidFor,
+      controlKnownAlive: isControlSessionAlive,
     });
     let misses = 0;
-    let tickInFlight = false;
-    state.deathTimer = setInterval(() => {
-      if (tickInFlight || state.resolved || state.finishing || state.killed) return;
-      tickInFlight = true;
-      void (async () => {
-        try {
-          const liveness = await probe.probe();
-          const outcome = deathTickOutcome({
-            liveness,
-            logFresh: liveness === "gone" && fileWrittenWithin(state.logPath, DEATH_JSONL_QUIET_MS),
-            misses,
-            threshold: DEATH_MISS_THRESHOLD,
-          });
-          if (outcome === "reset") { misses = 0; return; }
-          if (outcome === "wait") { misses++; return; }
-          if (state.deathTimer) { clearInterval(state.deathTimer); state.deathTimer = null; }
-          setTimeout(() => {
-            if (state.resolved || state.finishing || state.killed) return;
-            flushCopilotLog(state);
-            if (state.lastCode === null && readCopilotExitCode(state.runId) === null) {
-              state.onChunk("status", `${SESSION_DIED_STATUS_PREFIX}GitHub Copilot session vanished mid-turn`);
-            }
-            void finishCopilotTurn(state, { waitForExit: false });
-          }, DEATH_GRACE_MS);
-        } catch {
-          // ignore
-        } finally {
-          tickInFlight = false;
-        }
-      })();
-    }, DEATH_POLL_MS);
+    state.deathTimer = createAdaptiveDeathWatch({
+      sessionName: state.sessionName,
+      pollMs: DEATH_POLL_MS,
+      controlKnownAlive: isControlSessionAlive,
+      subscribeSessionGone,
+      onTick: async () => {
+        if (state.resolved || state.finishing || state.killed) return "stop";
+        const liveness = await probe.probe();
+        const outcome = deathTickOutcome({
+          liveness,
+          logFresh: liveness === "gone" && fileWrittenWithin(state.logPath, DEATH_JSONL_QUIET_MS),
+          misses,
+          threshold: DEATH_MISS_THRESHOLD,
+        });
+        if (outcome === "reset") { misses = 0; return "ok"; }
+        if (outcome === "wait") { misses++; return "fast"; }
+        state.deathTimer = null;
+        setTimeout(() => {
+          if (state.resolved || state.finishing || state.killed) return;
+          flushCopilotLog(state);
+          if (state.lastCode === null && readCopilotExitCode(state.runId) === null) {
+            state.onChunk("status", `${SESSION_DIED_STATUS_PREFIX}GitHub Copilot session vanished mid-turn`);
+          }
+          void finishCopilotTurn(state, { waitForExit: false });
+        }, DEATH_GRACE_MS);
+        return "stop";
+      },
+    });
   });
 }
 

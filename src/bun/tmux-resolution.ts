@@ -1,50 +1,118 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { dataDir, preferences } from "./db.ts";
+import { dataDir, preferences } from "./db-async.ts";
 import { childEnv, coreSpawn } from "./core-spawn.ts";
+import { IS_WINDOWS, pathListSeparator } from "./platform.ts";
 
 export const TMUX_SOURCE_KEY = "tmux_source";
 export type TmuxSource = "system" | "bundled";
 
+/** The executable name of the tmux-compatible binary on this host. Windows
+ *  has no native tmux; psmux (https://github.com/psmux/psmux) speaks tmux's
+ *  command language over ConPTY and ships `tmux.exe`/`psmux.exe` aliases, so
+ *  the same drivers run unchanged. */
+export const TMUX_BIN_NAME = IS_WINDOWS ? "tmux.exe" : "tmux";
+
 /**
  * Where the bundled tmux lives at runtime. Two locations:
- *   - packaged: <bun>/../Resources/app/bin/tmux (inside the .app)
- *   - dev:     <repo>/vendor/tmux/arm64/tmux
+ *   - packaged: <bun>/../Resources/app/bin/tmux(.exe)
+ *   - dev:     <repo>/vendor/tmux/<arch>/tmux(.exe)
  * The first match wins; if neither exists we still return the packaged path
  * so callers get a deterministic, debuggable error ("ENOENT <expected path>")
  * instead of a generic "tmux: command not found".
+ *
+ * The Windows vendor directory is `win32-x64` (Electrobun's official Windows
+ * target) and holds psmux's `tmux.exe`; the file itself is named `tmux.exe`
+ * so the rest of the drivers don't need a platform branch.
  */
+let cachedBundledTmuxKey: string | null = null;
+let cachedBundledTmuxValue = "";
+
+function bundledVendorDir(): string {
+  return IS_WINDOWS ? "win32-x64" : "arm64";
+}
+
 export function bundledTmuxPath(): string {
+  const key = `${process.execPath}\0${process.cwd()}`;
+  if (cachedBundledTmuxKey === key && existsSync(cachedBundledTmuxValue)) {
+    return cachedBundledTmuxValue;
+  }
+  cachedBundledTmuxKey = null;
   const packaged = path.join(
     path.dirname(process.execPath),
     "..",
     "Resources",
     "app",
     "bin",
-    "tmux",
+    TMUX_BIN_NAME,
   );
-  if (existsSync(packaged)) return packaged;
-  const dev = path.join(process.cwd(), "vendor", "tmux", "arm64", "tmux");
-  if (existsSync(dev)) return dev;
+  if (existsSync(packaged)) {
+    cachedBundledTmuxKey = key;
+    cachedBundledTmuxValue = packaged;
+    return packaged;
+  }
+  const dev = path.join(process.cwd(), "vendor", "tmux", bundledVendorDir(), TMUX_BIN_NAME);
+  if (existsSync(dev)) {
+    cachedBundledTmuxKey = key;
+    cachedBundledTmuxValue = dev;
+    return dev;
+  }
   return packaged;
 }
 
-// Cache the resolved source between writes. Without this, every call to
-// resolveTmuxBin() — which fires from inside `tmux(...)` in claude-tmux.ts
-// for has-session checks, paste-buffer + send-keys, status probes — does a
-// synchronous SQLite read. Preferences only change when setTmuxSource()
-// runs, so the cache invalidates from a single point.
+// Cache the resolved source between writes. `resolveTmuxBin()` fires from inside
+// `tmux(...)` in claude-tmux.ts for has-session checks, paste-buffer + send-keys
+// and status probes, and must stay synchronous, so it reads this cache. The
+// preference only changes when setTmuxSource() runs, so the cache is loaded once
+// (`loadTmuxSource`, awaited by `ensureDisclaimedServer` at boot, ahead of every
+// tmux command) and updated from that single point.
 let cachedSource: TmuxSource | null = null;
+let loadingSource: Promise<TmuxSource> | null = null;
 
-export function getTmuxSource(): TmuxSource {
-  if (cachedSource !== null) return cachedSource;
-  cachedSource = preferences.get(TMUX_SOURCE_KEY) === "bundled" ? "bundled" : "system";
-  return cachedSource;
+/** Read the stored source into the cache (once; later calls return the cache). */
+export function loadTmuxSource(): Promise<TmuxSource> {
+  if (cachedSource !== null) return Promise.resolve(cachedSource);
+  loadingSource ??= preferences.get(TMUX_SOURCE_KEY).then((v) => {
+    // A set that landed while the read was in flight wins.
+    cachedSource ??= v === "bundled" ? "bundled" : "system";
+    return cachedSource;
+  }).finally(() => {
+    loadingSource = null;
+  });
+  return loadingSource;
 }
 
-export function setTmuxSource(source: TmuxSource): void {
-  preferences.set(TMUX_SOURCE_KEY, source);
+/** The current source. Before the first load completes this answers "system"
+ *  and starts the load, so the next call is right; boot awaits `loadTmuxSource`
+ *  first, so no tmux command runs on the wrong binary. */
+export function getTmuxSource(): TmuxSource {
+  if (cachedSource !== null) return cachedSource;
+  void loadTmuxSource().catch((err) => console.error("[agetor] tmux source load failed:", err));
+  return "system";
+}
+
+const tmuxSourceChangeHooks = new Set<() => void>();
+const tmuxServerLiveHooks = new Set<(sessionName?: string) => void>();
+
+/** Register a listener invoked whenever `setTmuxSource` changes the binary
+ *  preference (used by `tmux-control.ts` without introducing a cycle). */
+export function registerTmuxSourceChangeHook(fn: () => void): void {
+  tmuxSourceChangeHooks.add(fn);
+}
+
+/** Register a listener invoked whenever `spawnTmuxNewSession` starts a session
+ *  successfully (used by `tmux-control.ts` without introducing a cycle). */
+export function registerTmuxServerLiveHook(fn: (sessionName?: string) => void): void {
+  tmuxServerLiveHooks.add(fn);
+}
+
+export async function setTmuxSource(source: TmuxSource): Promise<void> {
+  // The cache moves first so a tmux command issued meanwhile uses the new binary.
   cachedSource = source;
+  for (const fn of tmuxSourceChangeHooks) {
+    try { fn(); } catch { /* best-effort */ }
+  }
+  await preferences.set(TMUX_SOURCE_KEY, source);
 }
 
 /**
@@ -59,11 +127,30 @@ export function setTmuxSource(source: TmuxSource): void {
  * spawn will then surface the same "Executable not found in $PATH" error
  * the user would have seen, but from a deterministic codepath.
  */
+let cachedSystemTmuxPathEnv: string | undefined;
+let cachedSystemTmuxBin: string | null = null;
+
 export function resolveTmuxBin(): string {
   const override = process.env.AGETOR_TMUX_BIN;
   if (override) return override;
   if (getTmuxSource() === "bundled") return bundledTmuxPath();
-  return Bun.which("tmux", { PATH: process.env.PATH }) ?? "tmux";
+  const pathEnv = process.env.PATH;
+  if (cachedSystemTmuxBin !== null && cachedSystemTmuxPathEnv === pathEnv) {
+    if (existsSync(cachedSystemTmuxBin)) return cachedSystemTmuxBin;
+    cachedSystemTmuxBin = null;
+  }
+  // On Windows the binary may be installed as either `tmux.exe` or `psmux.exe`
+  // (psmux's installer adds both aliases); try `tmux` first so an actual tmux
+  // from MSYS2/Cygwin still wins, then psmux.
+  for (const name of IS_WINDOWS ? ["tmux", "psmux"] : ["tmux"]) {
+    const found = Bun.which(name, { PATH: pathEnv });
+    if (found) {
+      cachedSystemTmuxPathEnv = pathEnv;
+      cachedSystemTmuxBin = found;
+      return found;
+    }
+  }
+  return "tmux";
 }
 
 /** True when the bundled binary is actually present on disk. */
@@ -72,10 +159,10 @@ export function bundledTmuxAvailable(): boolean {
 }
 
 /**
- * macOS's system terminfo database. Present on every supported macOS and the
+ * The system terminfo database. Present on every supported macOS/Linux; the
  * second — fallback — entry of the runtime `TERMINFO_DIRS` built below, so a
  * `TERM` the vendored five-entry DB doesn't carry (a custom Terminal profile)
- * still resolves.
+ * still resolves. Windows has no terminfo database and psmux does not use one.
  */
 export const SYSTEM_TERMINFO_DIR = "/usr/share/terminfo";
 
@@ -98,8 +185,9 @@ export const SYSTEM_TERMINFO_DIR = "/usr/share/terminfo";
  * shell command (where the env must live, not on osascript).
  */
 export function terminfoDirsFor(binPath: string, systemDir = SYSTEM_TERMINFO_DIR): string | null {
+  if (IS_WINDOWS) return null;
   const dirs = [path.join(path.dirname(binPath), "terminfo"), systemDir].filter((d) => existsSync(d));
-  return dirs.length ? dirs.join(":") : null;
+  return dirs.length ? dirs.join(pathListSeparator()) : null;
 }
 
 /** True when `bin` resolves to the same file as `bundledTmuxPath()` (packaged
@@ -111,9 +199,9 @@ export function isBundledTmuxBin(bin: string): boolean {
 
 /**
  * Env for a tmux CLIENT spawn: `childEnv()` semantics (the live environment,
- * master API token scrubbed) plus a `TERMINFO_DIRS` override —
- * but ONLY when the resolved binary is the bundled one. System tmux keeps its
- * own lookup untouched.
+ * master API token scrubbed) plus a `TERMINFO_DIRS` override — but ONLY when
+ * the resolved binary is the bundled one. System tmux keeps its own lookup
+ * untouched.
  *
  * The computed dirs are PREPENDED to any existing `TERMINFO_DIRS`, which is
  * never replaced, so a user's own setting stays further down the search path.
@@ -132,16 +220,16 @@ export function tmuxEnv(
   if (!isBundledTmuxBin(bin)) return env;
   const dirs = terminfoDirsFor(bin);
   if (!dirs) return env;
-  env.TERMINFO_DIRS = env.TERMINFO_DIRS ? `${dirs}:${env.TERMINFO_DIRS}` : dirs;
+  env.TERMINFO_DIRS = env.TERMINFO_DIRS ? `${dirs}${pathListSeparator()}${env.TERMINFO_DIRS}` : dirs;
   return env;
 }
 
 /**
  * Derive a stable per-instance tmux socket name from the data dir — pure so
- * it's unit-testable without touching env/preferences. `~/.agetor` ->
- * `"agetor"`, `~/.agetor-dev` -> `"agetor-dev"`: strip leading dot(s) off
- * the basename, replace any char outside `[A-Za-z0-9_-]` with `-`, and fall
- * back to `"agetor"` if that leaves nothing.
+ * it's unit-testable without touching env/preferences. `~/.agetor` -> `"agetor"`,
+ * `~/.agetor-dev` -> `"agetor-dev"`: strip leading dot(s) off the basename,
+ * replace any char outside `[A-Za-z0-9_-]` with `-`, and fall back to
+ * `"agetor"` if that leaves nothing.
  */
 export function deriveTmuxSocketName(dataDirPath: string): string {
   const base = path.basename(dataDirPath).replace(/^\.+/, "");
@@ -154,7 +242,7 @@ export function deriveTmuxSocketName(dataDirPath: string): string {
 
 /**
  * Which tmux server socket to talk to, or `null` for tmux's own default
- * socket (`/tmp/tmux-<uid>/default`).
+ * socket (on Windows, psmux's default under `%USERPROFILE%\.psmux`).
  *
  * This exists because of a real incident: `bun test` (including a zombie
  * agent dogfooding agetor on itself) ran on the user's shared default tmux
@@ -243,6 +331,9 @@ export function __resetTmuxServerEnvClearedForTest(): void {
  */
 export async function ensureDisclaimedServer(): Promise<void> {
   try {
+    // The stored tmux source decides the binary, so it is read before the first
+    // resolve (this runs before any other tmux command at boot).
+    await loadTmuxSource().catch((err) => console.error("[agetor] tmux source load failed:", err));
     const bin = resolveTmuxBin();
     const argv = buildEnsureServerArgv(bin);
     // Ignore stdio rather than pipe: `start-server` emits nothing and this is
@@ -266,11 +357,17 @@ export async function ensureDisclaimedServer(): Promise<void> {
       // drops it (a no-op when absent). Once per process: the server is
       // long-lived, so repeating it before every new session would only add
       // an exec per launch. Best effort like the rest of this function.
-      const clear = coreSpawn(
-        [bin, ...tmuxSocketArgs(), "set-environment", "-g", "-u", "AGETOR_API_TOKEN"],
-        { stdin: "ignore", stdout: "ignore", stderr: "ignore", env: tmuxEnv(bin) },
-      );
-      await clear.exited;
+      //
+      // psmux has no *global* environment (`set-environment -g` targets a
+      // session named "default" and fails); the API token is already absent
+      // from the server because every core spawn goes through `childEnv`.
+      if (!IS_WINDOWS) {
+        const clear = coreSpawn(
+          [bin, ...tmuxSocketArgs(), "set-environment", "-g", "-u", "AGETOR_API_TOKEN"],
+          { stdin: "ignore", stdout: "ignore", stderr: "ignore", env: tmuxEnv(bin) },
+        );
+        await clear.exited;
+      }
     }
   } catch {
     // Best-effort — swallow. See doc comment above.
@@ -312,6 +409,14 @@ export async function spawnTmuxNewSession(
       new Response(proc.stderr).text(),
     ]);
     const status = await proc.exited;
+    if (status === 0) {
+      // Extract `-s <name>` when present so control mode tracks the new session.
+      const sIdx = args.indexOf("-s");
+      const created = sIdx >= 0 && sIdx + 1 < args.length ? args[sIdx + 1] : undefined;
+      for (const fn of tmuxServerLiveHooks) {
+        try { fn(created); } catch { /* best-effort */ }
+      }
+    }
     return { status, stderr: stderr.trim() };
   } catch (e) {
     return { status: null, stderr: (e as Error).message };

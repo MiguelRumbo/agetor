@@ -6,14 +6,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { migrate } from "./migrate.ts";
 import { migrations } from "./migrations/index.ts";
-import rollbackRetention from "./migrations/down/094_retain_run_usage.sql" with { type: "text" };
-import rollback from "./migrations/down/093_run_usage.sql" with { type: "text" };
+import rollbackRetention from "./migrations/down/101_retain_run_usage.sql" with { type: "text" };
+import rollback from "./migrations/down/100_run_usage.sql" with { type: "text" };
 import type { Run, Task } from "../shared/types.ts";
 import pkg from "../../package.json" with { type: "json" };
 
-test("migration 093 preserves fork telemetry from 087 and supports rollback and reapplication", () => {
+test("migration 100 (fork 093) preserves fork telemetry from 087 and supports rollback and reapplication", () => {
   using db = new Database(":memory:");
-  const telemetry = migrations.find((migration) => migration.id === "093_run_usage")!;
+  const telemetry = migrations.find((migration) => migration.id === "100_run_usage")!;
   migrate(db, migrations.slice(0, migrations.findIndex((migration) => migration.id.startsWith("087_"))));
   migrate(db, [{ id: "087_run_usage", sql: telemetry.sql }]);
   db.run(`INSERT INTO tasks (id, title, prompt, agent, workdir, "column", created_at, updated_at)
@@ -23,7 +23,9 @@ test("migration 093 preserves fork telemetry from 087 and supports rollback and 
     VALUES ('run', 'task', 'codex', 42, 1)`);
   expect(migrate(db, migrations)).toEqual([
     "087_harness_stacks_fix_round", "088_harness_orphaned_copies", "089_harness_mirror_sources",
-    "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "094_retain_run_usage",
+    "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs",
+    "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency",
+    "098_antigravity_acp", "099_pipeline_helpers", "101_retain_run_usage",
   ]);
   expect(db.query("SELECT input FROM run_usage").get()).toEqual({ input: 42 });
   db.exec(rollbackRetention);
@@ -31,13 +33,14 @@ test("migration 093 preserves fork telemetry from 087 and supports rollback and 
   db.exec(rollback);
   expect(db.query("SELECT id FROM runs").get()).toEqual({ id: "run" });
   expect(db.query("SELECT name FROM sqlite_master WHERE name = 'run_usage'").get()).toBeNull();
-  expect(migrate(db, migrations)).toEqual(["093_run_usage", "094_retain_run_usage"]);
+  expect(migrate(db, migrations)).toEqual(["100_run_usage", "101_retain_run_usage"]);
 });
 
 test("settlement records provider telemetry and exposes it through the CLI and SSE", async () => {
   const { agentProfiles, db, pipelines, runs, runUsage, tasks } = await import("./db.ts");
   const { createTask } = await import("./orchestrator.ts");
-  const { antigravityLogPath } = await import("./antigravity-tmux.ts");
+  // Settlement fires through the async facade, as in production.
+  const asyncDb = await import("./db-async.ts");
   const { startApiServer } = await import("./server.ts");
   const { CLI_TOKEN } = await import("./api-config.ts");
   const { newStep } = await import("../shared/pipeline.ts");
@@ -53,7 +56,6 @@ test("settlement records provider telemetry and exposes it through the CLI and S
     name: `Usage fixture ${randomUUID()}`, graph: { steps: [step], edges: [], startStepId: step.id }, maxSteps: 3,
   });
   const taskIds: string[] = [];
-  let agyLog: string | undefined;
   const server = startApiServer();
   const controller = new AbortController();
   const reader = (await fetch(`http://127.0.0.1:${server.port}/events`, {
@@ -104,11 +106,11 @@ test("settlement records provider telemetry and exposes it through the CLI and S
     fixture("claude-subagent.jsonl", path.join(project, claude.claudeSessionId!, "subagents", "agent-fixture.jsonl"));
     fixture("claude-subagent.meta.json", path.join(project, claude.claudeSessionId!, "subagents", "agent-fixture.meta.json"));
     fixture("codex.jsonl", path.join(root, "sessions", "2026", "01", "01", `rollout-fixture-${codex.codexSessionId}.jsonl`));
-    agyLog = antigravityLogPath(agy.id);
-    fixture("antigravity.jsonl", agyLog);
+    // Antigravity runs over ACP since the upstream sync and writes no log the
+    // collector can read yet: its run gets a row with null counters.
     const expected = new Set([claude.id, codex.id, agy.id, missing.id]);
     for (const id of expected) {
-      runs.update(id, { status: "succeeded", endedAt: Date.parse("2026-01-01T00:00:20Z"), exitCode: 0 });
+      await asyncDb.runs.update(id, { status: "succeeded", endedAt: Date.parse("2026-01-01T00:00:20Z"), exitCode: 0 });
     }
     const timeout = setTimeout(() => controller.abort(), 4000);
     try {
@@ -141,13 +143,13 @@ test("settlement records provider telemetry and exposes it through the CLI and S
       { model: "codex-example", input: 70, cacheRead: 25, output: 20, reasoning: 5 },
     ]);
     expect(runUsage.listForRun(agy.id)).toMatchObject([
-      { model: "agy-example", input: 8, cacheRead: 4, output: 4, reasoning: 2 },
+      { input: null, output: null, reasoning: null },
     ]);
     expect(runUsage.listForRun(missing.id)).toMatchObject([
       { input: null, output: null, reasoning: null },
     ]);
     expect(runUsage.summaryForRun(codex.id)?.total).toBe(90);
-    expect(runUsage.summaryForRun(agy.id)?.total).toBe(14);
+    expect(runUsage.summaryForRun(agy.id)?.total).toBeNull();
 
     const cli = async (...args: string[]) => {
       // The CLI discovers this in-process server through the normal credential file.
@@ -199,7 +201,6 @@ test("settlement records provider telemetry and exposes it through the CLI and S
     pipelines.delete(pipeline.id);
     agentProfiles.delete(profile.id);
     agentProfiles.delete(persona.id);
-    if (agyLog) rmSync(agyLog, { force: true });
     rmSync(root, { recursive: true, force: true });
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];

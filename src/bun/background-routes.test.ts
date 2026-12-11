@@ -100,8 +100,8 @@ beforeEach(async () => {
   // background.ts keeps a short "just registered → starting" grace in memory;
   // a registration from an earlier test must not leak into this one.
   (await import("./background.ts")).__testing.resetStartGrace();
-  rmSync(FAKE_FILE, { force: true });
-  rmSync(SUPERVISOR_FILE, { force: true });
+  if (FAKE_FILE) rmSync(FAKE_FILE, { force: true });
+  if (SUPERVISOR_FILE) rmSync(SUPERVISOR_FILE, { force: true });
   preferences.set(REMOTE_ACCESS_PREF_KEY, "off");
   shutdownRequests.length = 0;
   nativeQuits = 0;
@@ -111,7 +111,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
-  rmSync(SUPERVISOR_FILE, { force: true });
+  if (SUPERVISOR_FILE) rmSync(SUPERVISOR_FILE, { force: true });
 });
 
 // -- helpers ----------------------------------------------------------------
@@ -446,10 +446,10 @@ describe("/remote-access", () => {
     for (const token of [master, cli]) {
       const res = await req(NATIVE, "GET", "/remote-access", { token });
       expect(res.status).toBe(200);
-      expect((await res.json()) as RemoteAccessStatus).toEqual({ enabled: false, preview: true });
+      expect((await res.json()) as RemoteAccessStatus).toMatchObject({ enabled: false, preview: true });
     }
     preferences.set(REMOTE_ACCESS_PREF_KEY, "on");
-    expect((await (await req(NATIVE, "GET", "/remote-access", { token: cli })).json()) as RemoteAccessStatus).toEqual({
+    expect((await (await req(NATIVE, "GET", "/remote-access", { token: cli })).json()) as RemoteAccessStatus).toMatchObject({
       enabled: true,
       preview: true,
     });
@@ -459,7 +459,7 @@ describe("/remote-access", () => {
     preferences.set(REMOTE_ACCESS_PREF_KEY, "on");
     const res = await req(NATIVE, "DELETE", "/remote-access", { token: cli });
     expect(res.status).toBe(200);
-    expect((await res.json()) as RemoteAccessStatus).toEqual({ enabled: false, preview: true });
+    expect((await res.json()) as RemoteAccessStatus).toMatchObject({ enabled: false, preview: true });
     expect(preferences.get(REMOTE_ACCESS_PREF_KEY)).toBe("off");
   });
 

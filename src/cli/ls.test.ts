@@ -27,7 +27,7 @@ const realOutputSnapshot = { ...realOutput };
 let currentClient: AgetorClient | null = null;
 const outputs: string[] = [];
 
-mock.module("./context.ts", () => ({
+void mock.module("./context.ts", () => ({
   ...realContextSnapshot,
   getClient: async () => {
     if (!currentClient) throw new Error("no fake client set for this test");
@@ -35,7 +35,7 @@ mock.module("./context.ts", () => ({
   },
 }));
 
-mock.module("./output.ts", () => ({
+void mock.module("./output.ts", () => ({
   ...realOutputSnapshot,
   c: {
     dim: (s: string) => s,
@@ -55,8 +55,8 @@ mock.module("./output.ts", () => ({
 }));
 
 afterAll(() => {
-  mock.module("./context.ts", () => realContextSnapshot);
-  mock.module("./output.ts", () => realOutputSnapshot);
+  void mock.module("./context.ts", () => realContextSnapshot);
+  void mock.module("./output.ts", () => realOutputSnapshot);
 });
 
 const { cmdLs } = await import("./commands/ls.ts");
@@ -495,6 +495,29 @@ test("cmdLs --steps: also lists pipeline step tasks — `↳ `-prefixed title, p
   expect(stepRow.trimStart().startsWith("○")).toBe(true); // a step keeps its own column glyph
 });
 
+test("cmdLs: helper tasks are hidden by default, and --steps marks them as helpers, never as steps", async () => {
+  const rows = [
+    task({ id: "parent01", title: "Parent", pipelineId: "pipe-1" }),
+    task({
+      id: "helpaaaa",
+      title: "Review",
+      pipelineParentId: "parent01",
+      pipelineStepId: null,
+      helperOfTaskId: "stepaaaa-1234",
+    }),
+  ];
+  currentClient = makeClient(rows);
+  await cmdLs([], flags);
+  expect(outputs[0]!.split("\n").length).toBe(2); // header + only the parent row
+
+  outputs.length = 0;
+  await cmdLs(["--steps"], flags);
+  const helperRow = outputs[0]!.split("\n").find((l) => l.includes("helpaaaa"))!;
+  expect(helperRow).toContain("↳ Review");
+  expect(helperRow).toContain("helper of stepaaaa");
+  expect(helperRow).not.toContain("step of");
+});
+
 test("cmdLs: a plain task keeps its column glyph (no `»`) and no `↳`", async () => {
   currentClient = makeClient([task({ id: "t1", title: "Plain", column: "running" })]);
   await cmdLs([], flags);
@@ -627,4 +650,25 @@ test("a multi task left with one repository still shows its repository count (ro
   expect(text).toContain("1 repo");
   expect(text).not.toContain("1 repos");
   expect(outputs.filter((l) => l.includes(" repo")).length).toBe(1);
+});
+
+test("archive flags pick the server-side filter: exclude by default, only for --archived, include for --all", async () => {
+  const seen: unknown[] = [];
+  currentClient = {
+    listTasks: async (opts?: unknown) => {
+      seen.push(opts);
+      return [];
+    },
+  } as unknown as AgetorClient;
+  await cmdLs([], flags);
+  await cmdLs(["--archived"], flags);
+  await cmdLs(["--all"], flags);
+  expect(seen).toEqual([{ archived: "exclude" }, { archived: "only" }, { archived: "include" }]);
+});
+
+test("an older core that ignores ?archived= still gets the client-side archive filter", async () => {
+  currentClient = makeClient([task({ id: "live-task-0001", title: "live one" }), task({ id: "arch-task-0002", title: "gone one", archivedAt: 5 })]);
+  await cmdLs([], flags);
+  expect(outputs.join("\n")).toContain("live one");
+  expect(outputs.join("\n")).not.toContain("gone one");
 });

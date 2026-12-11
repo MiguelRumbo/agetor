@@ -5,15 +5,20 @@ import {
   readSync as fsReadSync,
   closeSync as fsCloseSync,
   statSync as fsStatSync,
+  unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { open } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { createHash } from "node:crypto";
-import { runs, tasks } from "./db.ts";
+import { createHash, randomUUID } from "node:crypto";
+import { IS_WINDOWS } from "./platform.ts";
+import { directWindowsArgv } from "./windows-command.ts";
+import { runs, tasks } from "./db-async.ts";
 import { effectiveClaudeConfigDir } from "./harness-discovery.ts";
 import { beginLagLabel } from "./event-loop-lag.ts";
 import { attachSubagentWatcher, detachWatcherFor, orphanRunningSubagents, subagentActivityWithin, type SubagentWatcherHandle } from "./claude-subagents.ts";
+import { setClaudePanePidResolver } from "./claude-tool-shells.ts";
 import { ensureInstalledForCwd } from "./hook-installer.ts";
 import {
   activeTmuxPromptsForTask,
@@ -24,11 +29,24 @@ import {
   resolveScrapedAskQuestions,
   type AskQuestion,
   type TmuxPromptChoice,
+  type TmuxPromptRequest,
 } from "./interactions.ts";
 import { resolveTmuxBin, tmuxSocketArgs, ensureDisclaimedServer, tmuxEnv } from "./tmux-resolution.ts";
 import { coreSpawn } from "./core-spawn.ts";
-import { createDeathProbe } from "./session-liveness.ts";
-import { detectAskModal, isLossyAskPane, parseModalPane, type AskModalKind, type DriveStep, type NavKey, type ParsedQuestionPane } from "./claude-questions.ts";
+import {
+  createAdaptiveDeathWatch,
+  createDeathProbe,
+  type AdaptiveDeathWatchHandle,
+} from "./session-liveness.ts";
+import {
+  CONTROL_SESSION_NAME,
+  getControlSessionWindowActivitySec,
+  isControlSessionAlive,
+  notifyTmuxServerLive,
+  runViaTmuxControlClient,
+  subscribeSessionGone,
+} from "./tmux-control.ts";
+import { detectAskModal, reviewCursorOnSubmit, isLossyAskPane, parseModalPane, readQuestionNotesField, type AskModalKind, type DriveStep, type NavKey, type NotesField, type ParsedQuestionPane } from "./claude-questions.ts";
 
 /**
  * Driver that hosts Claude Code's interactive REPL inside a per-task tmux
@@ -62,6 +80,18 @@ import { imageSourceMetaPath } from "../shared/attachments.ts";
 import { sanitizeToolResultAttachments } from "../shared/sent-files.ts";
 import { compactionStatusLine, isCompactionNotice } from "../shared/compaction.ts";
 import { openReadNoFollow, READ_NOFOLLOW } from "./no-follow.ts";
+import {
+  ENTER_HINT_FOOTER_RE,
+  HELD_FOOTER_RE,
+  matchAddDirAutoTrust,
+  matchEnterOnlyScreen,
+  matchPasteCodeScreen,
+  matchThemePicker,
+  parseAddDirDialog,
+  redactPaneSecrets,
+  type AddDirFooter,
+  type AutoTrustDirectory,
+} from "./claude-prompt-screens.ts";
 
 /**
  * Stream chunk callback. `lineUuid` is the JSONL line's `uuid` field (claude
@@ -288,12 +318,16 @@ function activeRunProbeSafe(taskId: string): string | null {
  * again for its terminal one — the callee needs the body to tell the two
  * apart instead of treating every naming of the id as a completion receipt.
  */
-let backgroundTaskSettledFn:
-  | ((taskId: string, agentId: string, body: string, lineTimestampMs?: number | null) => void)
-  | null = null;
+type BackgroundTaskSettledFn = (
+  taskId: string,
+  agentId: string,
+  body: string,
+  lineTimestampMs?: number | null,
+) => void | Promise<void>;
+let backgroundTaskSettledFn: BackgroundTaskSettledFn | null = null;
 export function setBackgroundTaskSettledHandler(
-  fn: ((taskId: string, agentId: string, body: string, lineTimestampMs?: number | null) => void) | null,
-): ((taskId: string, agentId: string, body: string, lineTimestampMs?: number | null) => void) | null {
+  fn: BackgroundTaskSettledFn | null,
+): BackgroundTaskSettledFn | null {
   const prev = backgroundTaskSettledFn;
   backgroundTaskSettledFn = fn;
   return prev;
@@ -310,7 +344,14 @@ function fireBackgroundTaskSettled(
   lineTimestampMs: number | null = null,
 ): void {
   try {
-    backgroundTaskSettledFn?.(taskId, agentId, body, lineTimestampMs);
+    // The handler's DB work is async: the tailer does not wait for it (and its
+    // own ordering is the handler's concern), but a rejection must be logged.
+    const pending = backgroundTaskSettledFn?.(taskId, agentId, body, lineTimestampMs);
+    if (pending) {
+      void pending.catch((e: unknown) => {
+        console.error(`[claude-tmux] background-task-settled hook rejected for task ${taskId}:`, e);
+      });
+    }
   } catch (e) {
     console.error(`[claude-tmux] background-task-settled hook threw for task ${taskId}:`, e);
   }
@@ -429,9 +470,9 @@ export interface ClaudeLaunchOptions {
   /**
    * Agetor permission mode for this task (see AGENT_OPTIONS in
    * shared/types.ts). Drives `--permission-mode` / `--dangerously-skip-
-   * permissions` on the claude launch argv. (agetor no longer installs any
-   * PreToolUse hook or MCP server, so this no longer influences settings
-   * installation — see `ensureInstalledForCwd` in hook-installer.ts.)
+   * permissions` on the claude launch argv. (agetor installs no PreToolUse
+   * hook and writes no MCP server into settings, so this no longer influences
+   * settings installation — see `ensureInstalledForCwd` in hook-installer.ts.)
    */
   mode: string | null;
   /**
@@ -448,6 +489,25 @@ export interface ClaudeLaunchOptions {
    *  keeps the pre-stack behavior: the notice is not carded and claude's own
    *  auto-continue keeps the turn in flight. See `SessionState.harnessFailover`. */
   harnessFailover?: boolean;
+  /**
+   * The directories this spawn passed to claude as `--add-dir` (a multi-
+   * repository task's checkouts), present only while the "Auto-trust a task's
+   * repositories" preference is on. Claude 2.1.326 asks `Adding a new
+   * directory:` for each one it has not trusted, on every launch and every
+   * `--resume`; the boot poller answers that dialog itself, and only for a
+   * path in this list (`matchAddDirAutoTrust`). Empty/absent: every such
+   * dialog is a card.
+   */
+  autoTrustDirectories?: AutoTrustDirectory[];
+  /**
+   * Called once, with `sessionId`, when claude's session JSONL is on disk: at
+   * once on a `--resume` of an existing session, or as soon as a fresh boot
+   * wrote it. Never called when the boot times out. `agents.ts` hands the
+   * orchestrator's `onSessionId` here so a run records its claude session id
+   * only once the session exists, never a never-created one (a retry would
+   * `--resume` it and claude exits 1).
+   */
+  onSessionFileReady?: (sessionId: string) => void;
 }
 
 /* ────────────────────────────────────────────────────────────────────────── *
@@ -609,6 +669,10 @@ export function pinClaudeConfigDir(
   const own = processEnv.CLAUDE_CONFIG_DIR;
   const { CLAUDE_CONFIG_DIR: _blank, ...rest } = env;
   if (nonBlankRootValue(own)) return { argv: [...argv], env: { ...rest, CLAUDE_CONFIG_DIR: own } };
+  // Windows has no `/usr/bin/env`; pass an explicit empty value, which the
+  // CLI treats as unset (all of agetor's own resolvers do too). The tmux
+  // server may otherwise hand the pane a stale config dir captured at boot.
+  if (IS_WINDOWS) return { argv: [...argv], env: { ...rest, CLAUDE_CONFIG_DIR: "" } };
   // `env` execs claude in place, so the pane's pid is still claude's.
   return { argv: ["/usr/bin/env", "-u", "CLAUDE_CONFIG_DIR", ...argv], env: rest };
 }
@@ -1273,7 +1337,7 @@ export function mapJsonlEventToChunks(
  * the previous value lets that case suppress the chunk when nothing
  * actually changed.
  */
-function mapParsedEventToChunks(
+export function mapParsedEventToChunks(
   evt: ParsedJsonlEvent,
   onChunk: ChunkHandler,
   includeUuidForApiError = false,
@@ -1653,6 +1717,10 @@ interface RunResult {
   ok: boolean;
   stdout: string;
   stderr: string;
+  /** Set by the control-mode path when a mutation (`paste-buffer`,
+   *  `send-keys`, …) was written but its acknowledgement was lost: the
+   *  outcome is unknown, so callers must not replay it (see tmux-control.ts). */
+  unacknowledged?: boolean;
 }
 
 /** Run a one-shot tmux command. Never throws — callers check `ok`. Always
@@ -1672,10 +1740,31 @@ interface RunResult {
  *  not run with Agetor's TCC identity; `childEnv()` also keeps the master API
  *  token out of the client's env. */
 async function tmux(args: string[], opts: { stdinText?: string } = {}): Promise<RunResult> {
+  // Fast zero-fork path via the persistent `tmux -C` control-mode client.
+  // Returns `null` when the command/binary isn't eligible (e.g. `new-session`,
+  // `load-buffer` with stdin, fake test scripts, or no live server yet), in
+  // which case we fall through transparently to one-shot `coreSpawn`.
+  const viaControl = await runViaTmuxControlClient(args, opts);
+  if (viaControl !== null) return viaControl;
+  // psmux's `load-buffer -` prepends a UTF-8 BOM to stdin (it reads the pipe
+  // through a text layer), which would become part of the agent prompt. A
+  // buffer loaded from a file is byte-clean, so Windows writes the text to a
+  // short-lived file and passes that path instead. POSIX keeps the stdin path.
+  let spawnArgs = args;
+  let tempBufferPath: string | undefined;
+  if (IS_WINDOWS && opts.stdinText !== undefined && args[0] === "load-buffer") {
+    const dash = args.indexOf("-");
+    if (dash >= 0) {
+      tempBufferPath = path.join(tmpdir(), `agetor-tmux-buffer-${randomUUID()}.txt`);
+      writeFileSync(tempBufferPath, opts.stdinText, "utf8");
+      spawnArgs = [...args];
+      spawnArgs[dash] = tempBufferPath;
+    }
+  }
   try {
     const bin = resolveTmuxBin();
-    const proc = coreSpawn([bin, ...tmuxSocketArgs(), ...args], {
-      stdin: opts.stdinText !== undefined
+    const proc = coreSpawn([bin, ...tmuxSocketArgs(), ...spawnArgs], {
+      stdin: opts.stdinText !== undefined && tempBufferPath === undefined
         ? new TextEncoder().encode(opts.stdinText)
         : "ignore",
       stdout: "pipe",
@@ -1689,6 +1778,14 @@ async function tmux(args: string[], opts: { stdinText?: string } = {}): Promise<
       new Response(proc.stderr).text(),
     ]);
     const exitCode = await proc.exited;
+    if (exitCode === 0) {
+      let createdSession: string | undefined;
+      if (args[0] === "new-session") {
+        const sIdx = args.indexOf("-s");
+        if (sIdx >= 0 && sIdx + 1 < args.length) createdSession = args[sIdx + 1];
+      }
+      notifyTmuxServerLive(createdSession);
+    }
     return {
       ok: exitCode === 0,
       stdout: stdout.trim(),
@@ -1696,6 +1793,10 @@ async function tmux(args: string[], opts: { stdinText?: string } = {}): Promise<
     };
   } catch (e) {
     return { ok: false, stdout: "", stderr: (e as Error).message };
+  } finally {
+    if (tempBufferPath) {
+      try { unlinkSync(tempBufferPath); } catch { /* best-effort */ }
+    }
   }
 }
 
@@ -1704,6 +1805,9 @@ async function tmux(args: string[], opts: { stdinText?: string } = {}): Promise<
  *  and can report a live, unrelated session as "exists" (empirically proven
  *  on this task's sibling `agetor-<id>` names). */
 export async function sessionExists(taskId: string): Promise<boolean> {
+  // An e2e fake pane (only ever registered under AGETOR_CLAUDE_DRIVER=fake)
+  // stands in for the tmux session its card is answered through.
+  if (process.env.AGETOR_CLAUDE_DRIVER === "fake" && fakePromptPanes.has(taskId)) return true;
   return (await tmux(["has-session", "-t", "=" + sessionNameFor(taskId)])).ok;
 }
 
@@ -1857,6 +1961,49 @@ export async function probeSessionActivity(taskId: string): Promise<{ attached: 
   return parseSessionActivityLine(lines[0] ?? "");
 }
 
+/**
+ * Pure parser for `list-sessions -F '#{session_name}\t#{session_attached}:#{session_activity}'`
+ * used by `probeAllSessionActivities`.
+ */
+export function parseAllSessionActivities(
+  stdout: string,
+): Map<string, { attached: boolean; activityAt: number }> {
+  const map = new Map<string, { attached: boolean; activityAt: number }>();
+  for (const rawLine of stdout.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const tab = line.indexOf("\t");
+    if (tab <= 0) continue;
+    const name = line.slice(0, tab);
+    if (name === CONTROL_SESSION_NAME) continue;
+    const parsed = parseSessionActivityLine(line.slice(tab + 1));
+    if (parsed) map.set(name, parsed);
+  }
+  return map;
+}
+
+/**
+ * Batched single-spawn activity probe for ALL live tmux sessions on Agetor's
+ * socket. Lets `reapIdleSessions` check every non-in-memory task in O(1)
+ * subprocess spawns instead of spawning `tmux list-sessions` once per past
+ * Claude task. Returns an empty map when no tmux server is running, and `null`
+ * only on an unexpected tmux error.
+ */
+export async function probeAllSessionActivities(): Promise<
+  Map<string, { attached: boolean; activityAt: number }> | null
+> {
+  const r = await tmux(["list-sessions", "-F", "#{session_name}\t#{session_attached}:#{session_activity}"]);
+  if (!r.ok) {
+    if (/no server running|error connecting/i.test(r.stderr)) return new Map();
+    if (!probeFailureWarned) {
+      probeFailureWarned = true;
+      console.warn(`[agetor] probeAllSessionActivities: tmux list-sessions failed: ${r.stderr.trim()}`);
+    }
+    return null;
+  }
+  return parseAllSessionActivities(r.stdout);
+}
+
 /** Tri-state liveness of a tmux session — the safe signal for the death watch. */
 export type SessionLiveness = "alive" | "gone" | "unreachable";
 
@@ -1942,6 +2089,10 @@ export async function sessionLiveness(name: string): Promise<SessionLiveness> {
  * `kill(pid, 0)` syscall per tick instead of forking a tmux client — see
  * `createDeathProbe` in session-liveness.ts.
  */
+// The tool-shell probe (`claude-tool-shells.ts`) finds a task's claude
+// process through this; it can't import this module (see its header).
+setClaudePanePidResolver((taskId) => panePidFor(sessionNameFor(taskId)));
+
 export async function panePidFor(name: string): Promise<number | null> {
   const r = await tmux(["list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}"]);
   if (!r.ok) return null;
@@ -2063,15 +2214,22 @@ function resetStallClock(state: SessionState): void {
  *  alive, so the check keeps running even when fs.watch goes quiet. Emits on
  *  the active turn's chunk handler (falling back to the last known one), the
  *  same routing `signalSessionDeath` uses. */
-function checkTurnStall(state: SessionState): void {
+async function checkTurnStall(state: SessionState): Promise<void> {
   const thresholdMs = turnStallMs();
   const quietMs = Date.now() - Math.max(state.lastJsonlAppendAt, state.stallFloorAt);
+  const inFlight = turnInFlight(state);
+  // The subagent probe (an async DB read plus a stat per running row) runs only
+  // when the outcome could depend on it: a turn in flight whose transcript has
+  // been quiet past the threshold. Same laziness as the old thunk.
+  const subagentsFresh = inFlight && quietMs >= thresholdMs
+    ? await subagentActivityWithin(state.taskId, thresholdMs)
+    : false;
   const outcome = stallTickOutcome({
-    turnInFlight: turnInFlight(state),
+    turnInFlight: inFlight,
     quietMs,
     thresholdMs,
     fired: state.stallFired,
-    subagentsFresh: () => subagentActivityWithin(state.taskId, thresholdMs),
+    subagentsFresh: () => subagentsFresh,
   });
   if (outcome === "none") return;
   if (outcome === "clear-silent") {
@@ -2087,7 +2245,9 @@ function checkTurnStall(state: SessionState): void {
   state.stallFired = true;
   // Include the last visible pane lines so the run log answers "stuck on
   // WHAT?" without the user having to attach to tmux themselves.
-  const pane = (state.scrapeLastPaneText ?? "").split("\n").slice(-12).join("\n").trim();
+  // Masked before the excerpt is cut: an OAuth code can wrap onto lines whose
+  // prompt line is above the cut.
+  const pane = redactPaneSecrets(state.scrapeLastPaneText ?? "").split("\n").slice(-12).join("\n").trim();
   onChunk?.(
     "status",
     `${TURN_STALLED_STATUS_PREFIX}no transcript activity for ${Math.round(quietMs / 60_000)}m while a turn is in flight — `
@@ -2179,8 +2339,13 @@ export function getCurrentPermissionMode(taskId: string): string | null {
  * (docs/plans/model-effort-local-command-turns.md §10) waits out that
  * guard too — up to `PASTE_MODAL_GRACE_MS` (default 1500ms) — before
  * either the guarded paste lands or is withheld and this click's op
- * becomes current. The server route at `server.ts:1420` awaits this
- * Promise, so the modal-click HTTP response inherits the wait.
+ * becomes current. `answerTmuxPromptInPane` shares this serialization, so the
+ * modal-click HTTP response inherits the same wait.
+ *
+ * NOTE (docs/plans/claude-enter-to-confirm-prompts.md T9): production answers a
+ * card through `answerTmuxPromptInPane`, which re-reads the live pane before
+ * every key; this registered-cursor variant is kept only as the unit seam for
+ * the shared walk + `confirmKey` choreography. Do not add a production caller.
  */
 export async function dismissTmuxPrompt(
   taskId: string,
@@ -2296,6 +2461,369 @@ async function walkCursor(
     if (!stillCurrent()) return false;
   }
   return true;
+}
+
+/* ────────────────────────────────────────────────────────────────────────── *
+ * Card drive: answering a `tmux_prompt` card from a live read of the pane
+ * ────────────────────────────────────────────────────────────────────────── */
+
+/** What a card answer asks the drive to do. `code` carries the user's OAuth
+ *  code; it exists only as a function argument here (never logged, thrown or
+ *  returned). */
+export type PromptAction =
+  | { kind: "choice"; key: string }
+  | { kind: "enter" }
+  | { kind: "code"; code: string }
+  /** Escape, on any card kind, only while the live pane still shows the card. */
+  | { kind: "reject" };
+
+/** `recarded`: the dialog refused the confirm, the old card was settled and a
+ *  fresh one (`held: true`) registered in its place. */
+export type PromptDriveResult =
+  | { ok: true; recarded?: boolean }
+  | { ok: false; reason: "no-session" | "dialog-changed" | "wrong-kind" | "send-failed" | "field-not-empty" };
+
+/** The pane the drive reads and types into: tmux, or the e2e fake pane. */
+interface CardPaneIo {
+  /** The live pane text, or `null` when it cannot be read. */
+  capture(): Promise<string | null>;
+  key(name: string): Promise<boolean>;
+  literal(text: string): Promise<boolean>;
+}
+
+/** A fake pane for e2e: honoured only under `AGETOR_CLAUDE_DRIVER=fake`. */
+interface FakePromptPane { text: string; onKeys: (keys: string[]) => void }
+const fakePromptPanes = new Map<string, FakePromptPane>();
+
+/** Wait after the confirm before checking the dialog left (claude repaints). */
+const CARD_VERIFY_DELAY_MS = 700;
+/** Gap between keys on an add-dir dialog: the same 150 ms as
+ *  `STARTUP_CONFIRM_KEY_GAP_MS` (a literal here, that const is declared further
+ *  down this module). */
+const ADD_DIR_KEY_GAP_MS = 150;
+
+/**
+ * Register a fake pane for `taskId` and card it through the SAME matcher chain
+ * the real scraper uses, so an e2e exercises the real answer route, closed
+ * allow-list, matchers and card. No-op unless `AGETOR_CLAUDE_DRIVER=fake`.
+ * `onKeys` receives every key name (and typed text) the card drive sends.
+ */
+export async function registerFakePromptPane(taskId: string, pane: FakePromptPane): Promise<void> {
+  if (process.env.AGETOR_CLAUDE_DRIVER !== "fake") return;
+  fakePromptPanes.set(taskId, pane);
+  const runId = (await tasks.get(taskId))?.runId;
+  // The pane may have been cleared (the turn killed) while the row was read.
+  if (!runId || fakePromptPanes.get(taskId) !== pane) return;
+  const lines = pane.text.split("\n");
+  const tail = redactPaneSecrets(lines.slice(Math.max(0, lines.length - SCRAPE_TAIL_LINES)).join("\n"));
+  const match = pickScrapeMatch(tail, { paneWorking: false, paneIdle: false, watchdogArmed: false, boot: true });
+  if (!match) return;
+  registerTmuxPrompt({
+    taskId,
+    runId,
+    paneText: match.paneText,
+    choices: match.choices,
+    cursorIndex: match.cursorIndex,
+    nav: match.nav,
+    fingerprint: match.fingerprint,
+    unparsable: match.unparsable,
+    confirmKey: match.confirmKey,
+    hideKeys: match.hideKeys,
+    answerKind: match.answerKind,
+    identity: identityOf(match),
+  });
+}
+
+/** Drop the fake pane (the fake turn finished or was killed). */
+export function clearFakePromptPane(taskId: string): void {
+  fakePromptPanes.delete(taskId);
+}
+
+/**
+ * e2e stand-in for Claude's native AskUserQuestion modal: honoured only under
+ * `AGETOR_CLAUDE_DRIVER=fake`. `registerFakeAskQuestions` registers a REAL
+ * `scraper` card through `registerScrapedAskQuestions` (so the e2e exercises the
+ * real card, the real answer route and the real `planAskAnswers`), and
+ * `driveAskAnswers` hands the plan it would have typed into tmux to `onDrive`
+ * instead. `onDrive` answers like the real driver: `true`, `"typed-abort"` or
+ * `"notes-abort"`. See `FAKE_CLAUDE_ASK_PROMPT_MARKER` in agents.ts.
+ */
+type FakeAskDrive = (plan: { steps: DriveStep[]; confirmsReview: boolean }) => boolean | "typed-abort" | "notes-abort";
+const fakeAskDrives = new Map<string, FakeAskDrive>();
+
+/** `stillWanted` is asked again after the task read: a Stop that lands during it has
+ *  already cleared the fake card, and registering now would bring it back. */
+export async function registerFakeAskQuestions(
+  taskId: string,
+  questions: AskQuestion[],
+  onDrive: FakeAskDrive,
+  stillWanted: () => boolean,
+): Promise<void> {
+  if (process.env.AGETOR_CLAUDE_DRIVER !== "fake") return;
+  const runId = (await tasks.get(taskId))?.runId;
+  if (!runId || !stillWanted()) return;
+  fakeAskDrives.set(taskId, onDrive);
+  registerScrapedAskQuestions({ taskId, runId, questions, fingerprint: `fake-ask-${runId}` });
+}
+
+/** Drop the fake question card's drive (the fake turn finished or was killed). */
+export function clearFakeAskQuestions(taskId: string): void {
+  fakeAskDrives.delete(taskId);
+}
+
+function realPaneIo(state: SessionState): CardPaneIo {
+  return {
+    capture: async () => {
+      const r = await tmux(["capture-pane", "-p", "-t", state.sessionName]);
+      return r.ok ? r.stdout : null;
+    },
+    key: async (name) => {
+      bumpKeystroke(state);
+      return (await tmux(["send-keys", "-t", state.sessionName, name])).ok;
+    },
+    literal: async (text) => {
+      bumpKeystroke(state);
+      return (await tmux(["send-keys", "-t", state.sessionName, "-l", "--", text])).ok;
+    },
+  };
+}
+
+function fakePaneIo(pane: FakePromptPane): CardPaneIo {
+  return {
+    capture: async () => pane.text,
+    key: async (name) => { pane.onKeys([name]); return true; },
+    literal: async (text) => { pane.onKeys([text]); return true; },
+  };
+}
+
+/**
+ * Answer a `tmux_prompt` card by typing into its pane. The ONLY path the answer
+ * route uses to send keys for a card, and every key is computed from a LIVE
+ * read taken inside the task's `queueTmuxOp` chain (so no paste can slip between
+ * the read and the keys): the pane is re-captured, re-matched, and the dialog on
+ * screen must have the same cursor-free identity as the one the card was
+ * registered for, else nothing is sent (`dialog-changed`, which the route maps
+ * to a 409 and the card refreshes). Arrows come from the live cursor, never the
+ * registered one, and never from an unreadable cursor (the two-row select wraps
+ * onto "No, exit").
+ *
+ * - `choice`: arrows to the picked row, then Enter (or the card's `confirmKey`).
+ *   On the add-dir family the keys are ≥150 ms apart, a held dialog is waited
+ *   out for its arm window, and if the dialog is still there after the confirm
+ *   the card is replaced by a `held: true` one.
+ * - `enter`: exactly one Enter, only when the live pane is the same Enter-only
+ *   screen. Never sent automatically.
+ * - `code`: only on an `answerKind: "code"` card whose live pane still shows
+ *   the OAuth prompt with an EMPTY field (`field-not-empty` otherwise: typing
+ *   would append to what is there, a retry after a failed Enter included); the
+ *   text goes in with `send-keys -l -- …`, the pane is read again, and Enter
+ *   goes only if the same prompt is still there. The code is never in a thrown
+ *   message, a log line, a chunk or the result.
+ * - `reject`: Escape, on any card kind, only while the live pane still shows
+ *   the card (an Escape on a changed pane would interrupt claude's turn).
+ *
+ * On success the "just answered" stamp goes on the session that received the
+ * keys, never on whatever session the task has by the time the route resumes.
+ */
+export async function answerTmuxPromptInPane(
+  pending: TmuxPromptRequest,
+  action: PromptAction,
+): Promise<PromptDriveResult> {
+  const fake = process.env.AGETOR_CLAUDE_DRIVER === "fake" ? fakePromptPanes.get(pending.taskId) : undefined;
+  const state = sessions.get(pending.taskId);
+  if (!fake && !state) return { ok: false, reason: "no-session" };
+  if (action.kind !== "reject" && action.kind !== (pending.answerKind ?? "choice")) return { ok: false, reason: "wrong-kind" };
+  let result: PromptDriveResult = { ok: false, reason: "send-failed" };
+  if (fake) {
+    try {
+      result = await driveCard(pending, action, fakePaneIo(fake), () => fakePromptPanes.get(pending.taskId) === fake);
+    } catch {
+      result = { ok: false, reason: "send-failed" };
+    }
+    if (result.ok && state) stampAnswered(state, pending.fingerprint);
+    return result;
+  }
+  await queueTmuxOp(pending.taskId, async (stillCurrent) => {
+    try {
+      result = await driveCard(pending, action, realPaneIo(state!), stillCurrent);
+    } catch {
+      // Deliberately no message: a thrown error could carry the typed code.
+      result = { ok: false, reason: "send-failed" };
+    }
+  }, state);
+  // The session that received the keys, even if the task has respawned since.
+  if (result.ok) stampAnswered(state!, pending.fingerprint);
+  return result;
+}
+
+/**
+ * Whether the live pane (redacted tail) still shows the dialog `pending` was
+ * registered for: the same fingerprint for the footer-less shapes (Enter-only,
+ * OAuth code, unparsable), the same cursor-free identity for a parsed menu.
+ */
+function liveShowsPendingCard(pending: TmuxPromptRequest, tail: string): boolean {
+  const kind = pending.answerKind ?? "choice";
+  if (kind === "enter") return matchEnterOnlyScreen(tail)?.fingerprint === pending.fingerprint;
+  if (kind === "code") return matchPasteCodeScreen(tail)?.fingerprint === pending.fingerprint;
+  if (pending.choices.length === 0) {
+    // An unparsable card: its own matcher, either arm (the watchdog arm carded
+    // a stuck turn's pane, which still shows working chrome).
+    return matchUnparsableModal(tail, true)?.fingerprint === pending.fingerprint;
+  }
+  const match = pickScrapeMatch(tail, {
+    paneWorking: paneShowsClaudeWorking(tail),
+    paneIdle: paneShowsIdleInputBox(tail),
+    watchdogArmed: false,
+    boot: true,
+  });
+  if (!match || match.answerKind === "enter" || match.answerKind === "code" || match.unparsable) return false;
+  return pending.identity
+    ? identityOf(match) === pending.identity
+    : match.choices.map((c) => c.label).join("\u0001") === pending.choices.map((c) => c.label).join("\u0001");
+}
+
+async function driveCard(
+  pending: TmuxPromptRequest,
+  action: PromptAction,
+  io: CardPaneIo,
+  stillCurrent: () => boolean,
+): Promise<PromptDriveResult> {
+  const live = await io.capture();
+  if (live === null) return { ok: false, reason: "dialog-changed" };
+  // The capture awaited: the session may have been disposed or superseded.
+  if (!stillCurrent()) return { ok: false, reason: "send-failed" };
+  const lines = live.split("\n");
+  // Masked exactly as at registration, so the card's fingerprint compares.
+  const tail = redactPaneSecrets(lines.slice(Math.max(0, lines.length - SCRAPE_TAIL_LINES)).join("\n"));
+
+  if (action.kind === "reject") {
+    if (!liveShowsPendingCard(pending, tail)) return { ok: false, reason: "dialog-changed" };
+    if (!stillCurrent()) return { ok: false, reason: "send-failed" };
+    return (await io.key("Escape")) ? { ok: true } : { ok: false, reason: "send-failed" };
+  }
+
+  if (action.kind === "enter") {
+    const screen = matchEnterOnlyScreen(tail);
+    if (!screen || screen.fingerprint !== pending.fingerprint) return { ok: false, reason: "dialog-changed" };
+    return (await io.key("Enter")) ? { ok: true } : { ok: false, reason: "send-failed" };
+  }
+
+  if (action.kind === "code") {
+    const screen = matchPasteCodeScreen(tail);
+    if (!screen || screen.fingerprint !== pending.fingerprint) return { ok: false, reason: "dialog-changed" };
+    // Typing appends: never add a code to whatever is already in the field (a
+    // code typed in the terminal, or this card's own earlier attempt whose
+    // Enter failed). The user clears it in the terminal and answers again.
+    if (screen.filled) return { ok: false, reason: "field-not-empty" };
+    if (!(await io.literal(escapeTypedTrailingSemicolon(action.code)))) return { ok: false, reason: "send-failed" };
+    await Bun.sleep(STARTUP_CONFIRM_KEY_GAP_MS);
+    if (!stillCurrent()) return { ok: false, reason: "send-failed" };
+    // Enter only into the same prompt (now filled, which the masked
+    // fingerprint ignores): the pane may have moved on while the code went in.
+    const typed = await io.capture();
+    if (typed === null || !stillCurrent()) return { ok: false, reason: "send-failed" };
+    const typedLines = typed.split("\n");
+    const again = matchPasteCodeScreen(redactPaneSecrets(typedLines.slice(Math.max(0, typedLines.length - SCRAPE_TAIL_LINES)).join("\n")));
+    if (!again || again.fingerprint !== pending.fingerprint) return { ok: false, reason: "send-failed" };
+    return (await io.key("Enter")) ? { ok: true } : { ok: false, reason: "send-failed" };
+  }
+
+  // choice
+  const match = pickScrapeMatch(tail, {
+    paneWorking: paneShowsClaudeWorking(tail),
+    paneIdle: paneShowsIdleInputBox(tail),
+    watchdogArmed: false,
+    boot: true,
+  });
+  if (!match || match.answerKind === "enter" || match.answerKind === "code" || match.unparsable) {
+    return { ok: false, reason: "dialog-changed" };
+  }
+  const sameDialog = pending.identity
+    ? identityOf(match) === pending.identity
+    : match.choices.map((c) => c.label).join("\u0001") === pending.choices.map((c) => c.label).join("\u0001");
+  if (!sameDialog) return { ok: false, reason: "dialog-changed" };
+  const targetIndex = pending.choices.findIndex((c) => c.key === action.key);
+  if (targetIndex < 0) return { ok: false, reason: "dialog-changed" };
+
+  const addDir = parseAddDirDialog(tail);
+  // Claude refuses every confirm under the "make the window taller" lock.
+  if (addDir?.footer === "locked") return { ok: false, reason: "dialog-changed" };
+  const arrowNav = typeof pending.cursorIndex === "number";
+  if (!arrowNav) {
+    // y/N: the literal keystroke, then Enter (no cursor to read).
+    if (!(await io.key(action.key))) return { ok: false, reason: "send-failed" };
+    await Bun.sleep(50);
+    if (!stillCurrent()) return { ok: false, reason: "send-failed" };
+    return (await io.key("Enter")) ? { ok: true } : { ok: false, reason: "send-failed" };
+  }
+  // Arrow navigation needs a readable cursor on the live pane.
+  if (typeof match.cursorIndex !== "number") return { ok: false, reason: "dialog-changed" };
+  const gap = addDir ? ADD_DIR_KEY_GAP_MS : 30;
+  let arrows: string[];
+  if (addDir) {
+    let cursorIndex = match.cursorIndex;
+    if (addDir.footer === "held") {
+      // A held dialog accepts keys again only ≥500 ms after the refusal. The
+      // wait is long enough for the user to move the cursor or answer in the
+      // terminal, so plan from a fresh read of the same dialog.
+      await Bun.sleep(STARTUP_DIALOG_ARM_MS);
+      if (!stillCurrent()) return { ok: false, reason: "send-failed" };
+      const again = await io.capture();
+      if (again === null) return { ok: false, reason: "dialog-changed" };
+      const againLines = again.split("\n");
+      const fresh = parseAddDirDialog(againLines.slice(Math.max(0, againLines.length - SCRAPE_TAIL_LINES)).join("\n"));
+      if (!fresh || fresh.identity !== addDir.identity || typeof fresh.cursorIndex !== "number" || fresh.footer === "locked") {
+        return { ok: false, reason: "dialog-changed" };
+      }
+      cursorIndex = fresh.cursorIndex;
+    }
+    arrows = planConfirmArrows({
+      cursorIndex,
+      acceptIndex: targetIndex,
+      // The refusal already happened: keep its safety net even if the footer repainted.
+      heldAddDir: addDir.footer === "held" && targetIndex === addDir.yesIndex,
+    });
+  } else {
+    const delta = targetIndex - match.cursorIndex;
+    const arrow = pending.nav === "horizontal" ? (delta >= 0 ? "Right" : "Left") : (delta >= 0 ? "Down" : "Up");
+    arrows = Array.from({ length: Math.abs(delta) }, () => arrow);
+  }
+  for (const arrow of arrows) {
+    if (!stillCurrent()) return { ok: false, reason: "send-failed" };
+    if (!(await io.key(arrow))) return { ok: false, reason: "send-failed" };
+    await Bun.sleep(gap);
+  }
+  if (!stillCurrent()) return { ok: false, reason: "send-failed" };
+  if (!(await io.key(pending.confirmKey ?? "Enter"))) return { ok: false, reason: "send-failed" };
+
+  if (!addDir) return { ok: true };
+  // The add-dir select refuses a confirm it did not count: check the dialog left.
+  await Bun.sleep(CARD_VERIFY_DELAY_MS);
+  const after = await io.capture();
+  const afterLines = after === null ? [] : after.split("\n");
+  const afterTail = afterLines.slice(Math.max(0, afterLines.length - SCRAPE_TAIL_LINES)).join("\n");
+  const still = after === null ? null : parseAddDirDialog(afterTail);
+  if (!still || still.identity !== addDir.identity) return { ok: true };
+  // Replaced or torn down during the wait: the keys were delivered, but the
+  // dialog on that tmux name now belongs to another boot. Card nothing.
+  if (!stillCurrent()) return { ok: true };
+  // Still on screen (refused): replace the card with one that says so.
+  const card = pickScrapeMatch(afterTail, { paneWorking: false, paneIdle: false, watchdogArmed: false });
+  if (!card || typeof card.cursorIndex !== "number") return { ok: true };
+  answerTmuxPrompt(pending.id, { key: "__external__" });
+  registerTmuxPrompt({
+    taskId: pending.taskId,
+    runId: pending.runId,
+    paneText: card.paneText,
+    choices: card.choices,
+    cursorIndex: card.cursorIndex,
+    nav: card.nav,
+    fingerprint: card.fingerprint,
+    hideKeys: card.hideKeys,
+    identity: identityOf(card),
+    held: true,
+  });
+  return { ok: true, recarded: true };
 }
 
 /**
@@ -2423,37 +2951,36 @@ export async function dismissAskModalForMessage(taskId: string): Promise<boolean
 
 /**
  * Gap between the review-screen tab transition and the first poll for the
- * "Ready to submit your answers?" screen to render. This is Ink's heaviest
- * repaint on the whole AskUserQuestion modal — the full review summary,
- * every question + answer — and the flat 35ms `sendModalKeys` gap that
- * suffices for every other keystroke was intermittently too short for it:
- * the confirm Enter would arrive mid-repaint and get swallowed, producing a
- * false `ok:true` with the modal still stranded on the pane. 80ms per poll,
- * up to `ASK_REVIEW_POLL_ATTEMPTS` (~800ms total), gives the repaint room
- * without blocking the common case, where the screen is usually already up
- * by the first or second poll. Prefer raising over lowering if the race
- * resurfaces — the cost of raising is a few hundred ms of added drive
- * latency; the cost of lowering is a return of the swallowed-Enter bug this
- * whole driver exists to fix.
+ * review screen to render. This is Ink's heaviest repaint on the whole
+ * AskUserQuestion modal — the full review summary, every question + answer — and
+ * the flat 35ms `sendModalKeys` gap that suffices for every other keystroke was
+ * intermittently too short for it: the confirm Enter would arrive mid-repaint and
+ * get swallowed, producing a false `ok:true` with the modal still stranded on the
+ * pane. The poll window is the shared {@link ASK_WAIT_POLLS} × {@link ASK_WAIT_POLL_MS}
+ * (2 s, returning as soon as the screen is up), which also covers a repaint of
+ * over 0.6 s measured at machine load ~105. Prefer raising over lowering if the
+ * race resurfaces — the cost of raising is added drive latency only on a real
+ * failure; the cost of lowering is a return of the swallowed-Enter bug this whole
+ * driver exists to fix.
  */
-const ASK_REVIEW_POLL_MS = 80;
+const ASK_REVIEW_POLL_MS = 100;
 /** Poll budget for `ASK_REVIEW_POLL_MS` — bounds how long `driveAskAnswers`
  *  waits for the review screen before giving up on the confirm-gate and
  *  falling through to verification without ever sending a blind Enter. */
-const ASK_REVIEW_POLL_ATTEMPTS = 10;
+const ASK_REVIEW_POLL_ATTEMPTS = 20;
 
 /**
  * Poll gap for the post-confirm verification phase (`detectAskModal` →
  * `null` = the modal actually closed). Looser than the review-wait gap
  * because there's no repaint to catch mid-frame here — this loop is purely
  * confirming the confirm landed, and a lone "review" sighting is the signal
- * to resend, not a race to win. `ASK_VERIFY_POLL_ATTEMPTS` (~1s total at
+ * to resend, not a race to win. `ASK_VERIFY_POLL_ATTEMPTS` (~2s total at
  * this gap) comfortably covers ordinary repaint + teardown latency; a
  * mis-drive that never resolves times out to `false` rather than hanging
  * the answer route.
  */
-const ASK_VERIFY_POLL_MS = 120;
-const ASK_VERIFY_POLL_ATTEMPTS = 8;
+const ASK_VERIFY_POLL_MS = 100;
+const ASK_VERIFY_POLL_ATTEMPTS = 20;
 /** Cap on resending the confirm Enter when verification still sees
  *  "review" — i.e. the earlier send (from the review-wait phase or a prior
  *  resend) was swallowed. A stray extra Enter lands on the empty REPL
@@ -2485,7 +3012,14 @@ type AskDriveStep = "done" | "send-enter" | "wait" | "fail";
  *    not resend — the confirm, which is the robust choice.)
  *
  * `kind === null` (the modal has left the pane) is `"done"` regardless of
- * phase or resend count — the only success case. `"question"` is always
+ * phase or resend count — the only success case — EXCEPT when `confirmRequired`
+ * (the plan ends on a review screen) and the confirm Enter was never sent: then
+ * the modal was declined, cancelled, or its review screen was not recognised,
+ * and reporting success would be a lie (the answers were never submitted), so
+ * it is `"wait"` and the caller's attempt budget turns it into `false`.
+ * A `"review"` whose cursor is not positively on `1. Submit answers`
+ * (`submitFocused` false) is `"wait"` for the first send and every resend: an
+ * `Enter` on `2. Cancel` would decline the question. `"question"` is always
  * `"wait"`: mid-drive it's normal progress toward the review screen, and
  * during verification it's treated as a teardown transient rather than a
  * fresh mis-drive (a genuine mis-drive times out via the caller's attempt
@@ -2495,9 +3029,12 @@ function decideAskDriveStep(
   kind: AskModalKind | null,
   confirmSent: boolean,
   resends: number,
+  confirmRequired = false,
+  submitFocused = true,
 ): AskDriveStep {
-  if (kind === null) return "done";
+  if (kind === null) return confirmRequired && !confirmSent ? "wait" : "done";
   if (kind === "review") {
+    if (!submitFocused) return "wait";
     if (!confirmSent) return "send-enter";
     return resends < ASK_VERIFY_MAX_RESENDS ? "send-enter" : "fail";
   }
@@ -2505,12 +3042,12 @@ function decideAskDriveStep(
 }
 
 /** Poll budget for the typed-answer echo check in `driveAskAnswers`. */
-const ASK_TYPED_ECHO_POLL_MS = 120;
-const ASK_TYPED_ECHO_POLL_ATTEMPTS = 6;
+const ASK_TYPED_ECHO_POLL_MS = 100;
+const ASK_TYPED_ECHO_POLL_ATTEMPTS = 20;
 /** Poll budget for the typed-step pre-check (the focused row must be an EMPTY
  *  Type row) — the preceding `Down`s may still be repainting when it first runs. */
-const ASK_TYPED_GUARD_POLL_MS = 80;
-const ASK_TYPED_GUARD_POLL_ATTEMPTS = 5;
+const ASK_TYPED_GUARD_POLL_MS = 100;
+const ASK_TYPED_GUARD_POLL_ATTEMPTS = 20;
 /** How many leading characters of a typed answer the echo check matches — the
  *  row soft-wraps at a 5-space indent, so only the head is reliably on ONE row. */
 const ASK_TYPED_ECHO_PREFIX_CHARS = 40;
@@ -2539,20 +3076,30 @@ function isTypedRowContinuation(line: string): boolean {
 }
 
 /**
- * Whether the pane shows a typed answer echoed on the focused option row:
- * `❯ N. <text…>` (single-select) or `❯ N. [✔] <text…>` (multi-select, where
- * typing auto-checks the row). The `❯` row is joined with its indented
- * continuation rows (a long answer soft-wraps, and a CJK / long-word wrap can
- * land inside the first 40 chars), whitespace is collapsed on both sides, and
- * the first {@link ASK_TYPED_ECHO_PREFIX_CHARS} characters of the collapsed
- * text must be a prefix of the joined row's label. Whitespace is then ignored
- * entirely in the comparison: a wrap can insert a break where the text has none
- * (CJK) or swallow the space at the break. Pure.
+ * Whether the pane shows a typed answer echoed in the modal's Type row:
+ *  1. an EMPTY focused `Type something` row → false (nothing landed);
+ *  2. the `❯ N. <text…>` (single-select) or `❯ N. [✔] <text…>`
+ *     (multi-select, where typing auto-checks the row) row — tried for multi-line
+ *     text too, whose first {@link ASK_TYPED_ECHO_PREFIX_CHARS} collapsed characters
+ *     can sit on that row — is joined with its
+ *     indented continuation rows (a long answer soft-wraps, and a CJK / long-word
+ *     wrap can land inside the first 40 chars), whitespace is collapsed on both
+ *     sides, and the first {@link ASK_TYPED_ECHO_PREFIX_CHARS} characters of the
+ *     collapsed text must be a prefix of the joined row's label. Whitespace is
+ *     then ignored entirely in the comparison: a wrap can insert a break where
+ *     the text has none (CJK) or swallow the space at the break;
+ *  3. otherwise (no row matched, e.g. an answer so tall its own `❯` row scrolled
+ *     off the pane): take every row above the rule that sits above the last
+ *     `Chat about this` row (also trying it without a trailing `Next` / `Submit`
+ *     row) — it lands when that text ends with the answer, or is non-empty and
+ *     the answer ends with it (the top has scrolled away). All whitespace ignored.
+ * Pure.
  */
 function paneShowsTypedAnswer(pane: string, text: string): boolean {
   const collapse = (s: string): string => s.replace(/\s+/g, " ").trim();
   const prefix = collapse(text).slice(0, ASK_TYPED_ECHO_PREFIX_CHARS);
   if (prefix === "") return false;
+  if (paneFocusedRowIsEmptyType(pane)) return false;
   const want = prefix.replace(/\s+/g, "");
   const rows = pane.split("\n");
   for (let i = 0; i < rows.length; i++) {
@@ -2564,6 +3111,24 @@ function paneShowsTypedAnswer(pane: string, text: string): boolean {
     let joined = m[1]!;
     for (let j = i + 1; j < rows.length && isTypedRowContinuation(rows[j]!); j++) joined += " " + rows[j]!.trim();
     if (collapse(joined).replace(/\s+/g, "").startsWith(want)) return true;
+  }
+  let chat = -1;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (/Chat about this/.test(rows[i]!)) { chat = i; break; }
+  }
+  if (chat < 0) return false;
+  let rule = -1;
+  for (let i = chat - 1; i >= 0; i--) {
+    if (/^[─━-]{3,}$/.test(rows[i]!.trim())) { rule = i; break; }
+  }
+  if (rule < 0) return false;
+  const above = rows.slice(0, rule);
+  const candidates = [above];
+  if (above.length > 0 && /^ {5}(?:Next|Submit)\s*$/.test(above[above.length - 1]!)) candidates.push(above.slice(0, -1));
+  const answer = text.replace(/\s+/g, "");
+  for (const rowsOfAnswer of candidates) {
+    const visible = rowsOfAnswer.join("").replace(/\s+/g, "");
+    if (visible !== "" && (visible.endsWith(answer) || answer.endsWith(visible))) return true;
   }
   return false;
 }
@@ -2580,48 +3145,369 @@ function escapeTypedTrailingSemicolon(text: string): string {
   return text.endsWith(";") ? text.slice(0, -1) + "\\;" : text;
 }
 
+/** One shared wait budget for every poll in the ask drive: up to
+ *  {@link ASK_WAIT_POLLS} × {@link ASK_WAIT_POLL_MS} (2 s), returning as soon as the
+ *  check passes. A repaint took over 0.6 s at machine load ~105 (measured), so the
+ *  old 0.4–0.8 s windows gave up on a pane that was merely slow. */
+const ASK_WAIT_POLLS = 20;
+const ASK_WAIT_POLL_MS = 100;
+/** Rounds of `Ctrl+U` (20 presses each) the notes-field clear may take. One press
+ *  clears one visual row; a note is at most 400 characters on any number of lines. */
+const ASK_NOTES_CLEAR_ROUNDS = 25;
+const ASK_NOTES_CLEAR_SETTLE_MS = 60;
+
+/** tmux argv for pasting `text` in with its line breaks intact: a named buffer fed
+ *  on stdin, then a bracketed paste (`-p`) that keeps LF (`-r`) and drops the buffer
+ *  (`-d`). A bracketed paste of 400 characters on 25 lines was recorded verbatim in
+ *  claude's Type row and notes field (2.1.337), with no `<pasted_content>` wrapper.
+ *  A respawn reuses the tmux session name, so `stillCurrent` is asked again between
+ *  the two commands: the text must not be pasted into the new session. */
+async function pasteAskText(state: SessionState, text: string, stillCurrent: () => boolean): Promise<boolean> {
+  const buf = `agetor-ask-${state.sessionName}`;
+  if (!(await tmux(["load-buffer", "-b", buf, "-"], { stdinText: text })).ok) return false;
+  if (!stillCurrent()) {
+    await tmux(["delete-buffer", "-b", buf]);
+    return false;
+  }
+  const paste = await tmux(["paste-buffer", "-p", "-r", "-d", "-b", buf, "-t", state.sessionName]);
+  if (!paste.ok) await tmux(["delete-buffer", "-b", buf]);
+  return paste.ok;
+}
+
+/** Put `text` into the modal's focused text field (the Type row or the notes
+ *  field): one line goes in as literal keystrokes (`send-keys -l --`, a trailing
+ *  `;` escaped), several lines as a bracketed paste. False when it was not sent;
+ *  callers re-check `stillCurrent()` to tell a replaced session from a failure. */
+async function enterAskText(state: SessionState, text: string, stillCurrent: () => boolean): Promise<boolean> {
+  if (text.includes("\n")) return pasteAskText(state, text, stillCurrent);
+  return (await tmux(["send-keys", "-t", state.sessionName, "-l", "--", escapeTypedTrailingSemicolon(text)])).ok;
+}
+
+interface AskNotesCtx {
+  state: SessionState;
+  stillCurrent: () => boolean;
+  /** Set once an `Escape` was sent to leave the field: the pane may still READ
+   *  "empty" because it repaints slowly, and a second `Escape` outside the field
+   *  would decline the whole question, so cleanup never sends another. */
+  escapeSent?: boolean;
+  /** The question on screen when the last settle or note step began: cleanup sends
+   *  nothing once a different question shows. Null when it could not be read. */
+  noteQuestion?: ParsedQuestionPane | null;
+  /** Set while {@link cleanupAskNotes} runs: {@link readAskNotes} then reads no field
+   *  on a question other than {@link noteQuestion}. */
+  cleaningUp?: boolean;
+  /** The question on screen when the last `Enter` that leaves a question was sent:
+   *  a later `notes-settle` step waits until a DIFFERENT question shows (see
+   *  {@link isOtherAskQuestion}), so it never acts on the previous question's frame.
+   *  Null when that question could not be read: the settle step then aborts. */
+  questionLeft?: ParsedQuestionPane | null;
+  /** The question a text or note step read since the last `Enter`. It stands in for
+   *  {@link questionLeft} when a tall answer has scrolled options off the pane. */
+  questionSeen?: ParsedQuestionPane | null;
+}
+
+/** Read the notes field for a key decision. During the cleanup the user may have
+ *  moved on by hand, so a field on a different question (same capture) reads as null
+ *  and nothing is sent to it. */
+async function readAskNotes(ctx: AskNotesCtx): Promise<NotesField | null> {
+  const full = await captureFullPane(ctx.state);
+  if (ctx.cleaningUp && isOtherAskQuestion(ctx.noteQuestion, parseModalPane(sliceModalRegion(full)))) return null;
+  return readQuestionNotesField(paneTail(full));
+}
+
+/** Every notes-field key goes through here, after the pane read that chose it: a
+ *  session replaced during that read gets no key (a respawn reuses the tmux name). */
+async function sendAskKeys(ctx: AskNotesCtx, args: string[]): Promise<boolean> {
+  if (!ctx.stillCurrent()) return false;
+  bumpKeystroke(ctx.state);
+  return (await tmux(["send-keys", "-t", ctx.state.sessionName, ...args])).ok;
+}
+
+/** Poll the pane until `want(notes field)` holds. Null when it never did or the
+ *  session was superseded (callers re-check `stillCurrent()` to tell them apart). */
+async function waitAskNotes(
+  ctx: AskNotesCtx,
+  want: (field: NotesField | null) => boolean,
+  sleepFirst: boolean,
+): Promise<NotesField | null | undefined> {
+  for (let i = 0; i < ASK_WAIT_POLLS; i++) {
+    if (i > 0 || sleepFirst) await Bun.sleep(ASK_WAIT_POLL_MS);
+    if (!ctx.stillCurrent()) return undefined;
+    const field = await readAskNotes(ctx);
+    if (want(field)) return field;
+  }
+  return undefined;
+}
+
+/** Whether the typed note is what the field now shows. A long note shows only its
+ *  last rows, so the visible text must be a (whitespace-blind) suffix of the note. */
+function noteLanded(note: string, visible: string): boolean {
+  const v = visible.replace(/\s+/g, "");
+  return v !== "" && note.replace(/\s+/g, "").endsWith(v);
+}
+
+/** Empty the focused notes field: `Ctrl+U` × 20 per round, re-reading after each,
+ *  until the empty placeholder shows. False when it never empties (the field is
+ *  not open, or not focused so the keys went nowhere) — bounded, never loops. */
+async function clearAskNotes(ctx: AskNotesCtx): Promise<boolean> {
+  for (let round = 0; round <= ASK_NOTES_CLEAR_ROUNDS; round++) {
+    if (!ctx.stillCurrent()) return false;
+    const field = await readAskNotes(ctx);
+    if (field?.state === "empty") return true;
+    if (field === null || field.state === "closed" || round === ASK_NOTES_CLEAR_ROUNDS) return false;
+    if (!(await sendAskKeys(ctx, ["-N", "20", "C-u"]))) return false;
+    await Bun.sleep(ASK_NOTES_CLEAR_SETTLE_MS);
+  }
+  return false;
+}
+
+/** Leave the open notes field. `Escape` outside the field declines the WHOLE
+ *  question, so it is sent only when the pane just read shows the empty
+ *  placeholder (plan invariant I4), then the field must read closed. */
+async function escapeEmptyAskNotes(ctx: AskNotesCtx): Promise<boolean> {
+  if (!ctx.stillCurrent()) return false;
+  const field = await readAskNotes(ctx);
+  if (field?.state !== "empty") return false;
+  ctx.escapeSent = true;
+  if (!(await sendAskKeys(ctx, ["Escape"]))) return false;
+  if ((await waitAskNotes(ctx, (f) => f?.state === "closed", true)) === undefined) return false;
+  // The field was SEEN closed, so the Escape took effect: a field opened again later
+  // in this drive (a note step after the settle step) earns its own Escape. When it
+  // never reads closed the flag stays, and no second Escape follows.
+  ctx.escapeSent = false;
+  return true;
+}
+
+/** Leave an open notes field closed and empty: clear any text (`n` focuses a field
+ *  that is open but not focused; in a focused one it only types an `n`, which the
+ *  clear removes), then one `Escape` once the placeholder shows. */
+async function closeAskNotesField(ctx: AskNotesCtx, field: NotesField): Promise<boolean> {
+  if (field.state === "closed") return true;
+  if (field.state === "text" && (!(await sendAskKeys(ctx, ["n"])) || !(await clearAskNotes(ctx)))) return false;
+  return escapeEmptyAskNotes(ctx);
+}
+
+/**
+ * The `{type:"notes-settle"}` step: leave the notes field closed and empty BEFORE
+ * the plan's Up/Down moves, because claude ignores the arrow keys while the field
+ * has focus (a field left open by hand, or by a core that was killed mid-note,
+ * would swallow every move and the Enter would submit the option already focused).
+ * One read, no wait: the card is on screen when a drive starts. No notes row (or no
+ * question on screen) → nothing to settle; the note step decides what that means.
+ */
+async function driveAskNotesSettle(ctx: AskNotesCtx): Promise<"ok" | "abort" | "gone"> {
+  const field = await readAskNotes(ctx);
+  if (!ctx.stillCurrent()) return "gone";
+  if (!field) return "ok";
+  const closed = await closeAskNotesField(ctx, field);
+  return ctx.stillCurrent() ? (closed ? "ok" : "abort") : "gone";
+}
+
+/** The cursor as the pane shows it: `"on"` = on option `index`; `"off"` = on a
+ *  DIFFERENT option, positively read; `"unknown"` = no frame had a readable cursor
+ *  row (a short pane scrolled the option rows off, or no question can be parsed); `undefined` =
+ *  the session was superseded. The option is the cursor row's own rendered number,
+ *  never its position among the rows that happen to be visible. Polled while a
+ *  repaint may still be pending. */
+async function waitAskCursor(
+  ctx: AskNotesCtx,
+  index: number,
+  polls: number = ASK_WAIT_POLLS,
+): Promise<"on" | "off" | "unknown" | undefined> {
+  let verdict: "off" | "unknown" = "unknown";
+  for (let i = 0; i < polls; i++) {
+    if (i > 0) await Bun.sleep(ASK_WAIT_POLL_MS);
+    if (!ctx.stillCurrent()) return undefined;
+    const parsed = parseModalPane(sliceModalRegion(await tmuxPaneIo(ctx.state).capture()));
+    // An unreadable frame says nothing: it never takes back a wrong option already seen.
+    if (parsed === null || parsed.cursorOptionIndex < 0) continue;
+    if (parsed.cursorOptionIndex === index) return "on";
+    verdict = "off";
+  }
+  return verdict;
+}
+
+/** Reads after the note landed: one repaint is enough to see which option the
+ *  cursor is on, and an unreadable one is not worth waiting out. */
+const ASK_CURSOR_RECHECK_POLLS = 3;
+
+/** Whether `now` is positively a different question from `before`. Two complete
+ *  frames compare by text and option labels. A short or half-painted pane shows only
+ *  the bottom of a question, so a frame missing its top that could be part of the
+ *  other one (its labels are the last labels there, and with the same labels one text
+ *  is the end of the other) is not a different question. Unreadable is never one. */
+function isOtherAskQuestion(before: ParsedQuestionPane | null | undefined, now: ParsedQuestionPane | null | undefined): boolean {
+  if (!before || !now) return false;
+  const a = before.options.map((o) => o.label);
+  const b = now.options.map((o) => o.label);
+  const sameLabels = a.length === b.length && a.every((label, i) => label === b[i]);
+  if (before.complete && now.complete) return !sameLabels || before.questionText !== now.questionText;
+  if (sameLabels) {
+    const [x, y] = [before.questionText.replace(/\s+/g, ""), now.questionText.replace(/\s+/g, "")];
+    return !x.endsWith(y) && !y.endsWith(x);
+  }
+  const [short, long] = a.length < b.length ? [a, b] : [b, a];
+  return !short.every((label, i) => label === long[long.length - short.length + i]);
+}
+
+async function readAskQuestion(ctx: AskNotesCtx): Promise<ParsedQuestionPane | null> {
+  return parseModalPane(sliceModalRegion(await captureFullPane(ctx.state)));
+}
+
+/** Record the question an `Enter` is about to leave. A repaint can hide it for a
+ *  moment, so an unreadable pane is read again unless a step already saw the question.
+ *  What that step saw also wins over a frame of the same question with no more of it. */
+async function recordAskQuestionLeft(ctx: AskNotesCtx): Promise<void> {
+  const seen = ctx.questionSeen ?? null;
+  let left = await readAskQuestion(ctx);
+  if (seen && (!left || (!left.complete && seen.options.length >= left.options.length && !isOtherAskQuestion(seen, left)))) left = seen;
+  for (let i = 1; i < ASK_WAIT_POLLS && left === null && ctx.stillCurrent(); i++) {
+    await Bun.sleep(ASK_WAIT_POLL_MS);
+    left = await readAskQuestion(ctx);
+  }
+  ctx.questionLeft = left;
+  ctx.questionSeen = null;
+}
+
+/** Wait until the pane shows a question other than `ctx.questionLeft`, the one the
+ *  last `Enter` left. `"abort"` when the next question never appeared: the Enter may
+ *  not have landed, and the old screen must not be settled or driven. The same when
+ *  the question left is unknown, because no frame can then be told from the old one. */
+async function waitAskNextQuestion(ctx: AskNotesCtx): Promise<"ok" | "abort" | "gone"> {
+  if (!ctx.questionLeft) return "abort";
+  for (let i = 0; i < ASK_WAIT_POLLS; i++) {
+    if (i > 0) await Bun.sleep(ASK_WAIT_POLL_MS);
+    if (!ctx.stillCurrent()) return "gone";
+    if (isOtherAskQuestion(ctx.questionLeft, await readAskQuestion(ctx))) return ctx.stillCurrent() ? "ok" : "gone";
+  }
+  return ctx.stillCurrent() ? "abort" : "gone";
+}
+
+/**
+ * One `{type:"note"}` step (plan §3.2 driver table). The cursor must be on option
+ * `index` before anything is typed or Enter is sent (a move that did not land would
+ * submit another option), nothing is typed before the field is seen on screen (I5),
+ * and the field must hold exactly the planned text (or nothing) before the Enter
+ * that follows (I3). `"abort"` = the cursor or the field could not be confirmed
+ * (the caller cleans up and reports `notes-abort`); `"gone"` = the session was
+ * superseded.
+ */
+async function driveAskNoteStep(ctx: AskNotesCtx, text: string | null, index: number): Promise<"ok" | "abort" | "gone"> {
+  const verdict = (ok: boolean): "ok" | "abort" | "gone" => (ctx.stillCurrent() ? (ok ? "ok" : "abort") : "gone");
+  const onPick = await waitAskCursor(ctx, index);
+  if (onPick === undefined) return "gone";
+  // Before anything is typed the cursor must be POSITIVELY read on the picked option.
+  if (onPick !== "on") return "abort";
+  const field = await waitAskNotes(ctx, (f) => f !== null, false);
+  if (!ctx.stillCurrent()) return "gone";
+  // No notes row: an older claude (or a layout without one) — nothing to check,
+  // but nothing can be delivered either.
+  if (!field) return text === null ? "ok" : "abort";
+
+  if (text === null) return verdict(await closeAskNotesField(ctx, field));
+
+  if (field.state === "closed") {
+    if (!(await sendAskKeys(ctx, ["n"]))) return verdict(false);
+    if ((await waitAskNotes(ctx, (f) => f?.state === "empty", true)) === undefined) return verdict(false);
+  } else if (field.state === "text") {
+    // Pressing `n` in a field that is already focused only types an `n`, which the clear removes.
+    if (!(await sendAskKeys(ctx, ["n"])) || !(await clearAskNotes(ctx))) return verdict(false);
+  }
+  if (!(await enterAskText(ctx.state, text, ctx.stillCurrent))) return verdict(false);
+  const landed = await waitAskNotes(ctx, (f) => f?.state === "text" && noteLanded(text, f.text), true);
+  if (landed === undefined) return verdict(false);
+  // The note went in; the Enter that follows must still find the picked option. A
+  // long note can scroll the option rows off a short pane, so an unreadable cursor
+  // is not a wrong one: only a DIFFERENT option, positively read, aborts.
+  const after = await waitAskCursor(ctx, index, ASK_CURSOR_RECHECK_POLLS);
+  if (after === undefined) return "gone";
+  return verdict(after !== "off");
+}
+
+/**
+ * Leave the notes field the way the modal expects after a failed (or unconfirmed)
+ * note: clear it, and only once it reads empty send one `Escape`. With no notes row
+ * on screen, or a different question showing, nothing is sent. On the FIRST question the cursor then goes back to
+ * option 1 (the collector registers a card only from there); on a later question it
+ * stops at `closed`, because earlier answers are already in the modal and replaying
+ * could untick boxes or type twice.
+ */
+async function cleanupAskNotes(ctx: AskNotesCtx, firstQuestion: boolean): Promise<void> {
+  if (!ctx.stillCurrent()) return;
+  ctx.cleaningUp = true;
+  let field = await readAskNotes(ctx);
+  if (field !== null) {
+    if (field.state === "text") {
+      if (!(await clearAskNotes(ctx))) return;
+      field = { state: "empty" };
+    }
+    if (field.state === "empty") {
+      // An Escape already left the field in this drive: a stale "empty" read must
+      // not earn a second one, which would land outside the field and decline.
+      if (ctx.escapeSent || !(await escapeEmptyAskNotes(ctx))) return;
+    }
+  }
+  if (!firstQuestion || !ctx.stillCurrent()) return;
+  const io = tmuxPaneIo(ctx.state);
+  const parsed = parseModalPane(sliceModalRegion(await io.capture()));
+  // Only the question that held the note is reset: a later one is left where it is.
+  if (parsed === null || isOtherAskQuestion(ctx.noteQuestion, parsed)) return;
+  await focusFirstOption(io, ctx.stillCurrent, parsed.options.length);
+}
+
 /**
  * Drive a `planAskAnswers` `mode: "drive"` plan into the task's tmux
  * session, verified-and-retried rather than trusting `send-keys` exit codes.
  *
  * This supersedes the blind trailing Enter `sendModalKeys` used to send for
- * plans that end on the "Ready to submit your answers?" review screen: that
- * Enter arrived a flat 35ms after the tab-transition key while Ink was still
- * repainting the heaviest screen in the whole modal, and was intermittently
- * swallowed. `driveAskAnswers` instead:
+ * plans that end on the review screen: that Enter arrived a flat 35ms after the
+ * tab-transition key while Ink was still repainting the heaviest screen in the
+ * whole modal, and was intermittently swallowed. `driveAskAnswers` instead:
  *
  *  1. Sends every step up to (but not including) a review-confirming trailing
  *     Enter exactly like `sendModalKeys` — same 35ms gap, same per-key
  *     `stillCurrent()` re-gate. (`plan.confirmsReview` is false for the
  *     singleFlat shape, which has no review screen and no confirm to gate —
- *     the full step list is sent here and phase 3 below just verifies.) A
- *     `{type:"text"}` step (a typed custom answer for the native `Type
- *     something` row) is GUARDED first: the pane is captured
- *     (`ASK_TYPED_GUARD_POLL_*`) and the FOCUSED row must be an EMPTY Type row
- *     (`paneFocusedRowIsEmptyType`) — a preview-layout question has no Type
- *     row (typed characters would act as hotkeys, `n` opens notes), and a row
- *     already holding text would be appended to. Otherwise nothing is typed.
- *     The text is then sent as ONE `send-keys -l -- <text>` — a literal argv
- *     element, no shell, and `--` so text starting with `-` is not read as a
- *     flag (a trailing `;` is escaped as `\;`, since tmux would otherwise
- *     swallow it) — and the pane is polled (`ASK_TYPED_ECHO_POLL_*`) until the
- *     focused row echoes the text's first 40 chars (wrap-tolerant, see
- *     `paneShowsTypedAnswer`). If the guard or the echo check fails, the drive
- *     ABORTS without sending anything further, emits a status line and returns
- *     `"typed-abort"`: an Enter on an empty Type row declines the whole modal,
- *     and on a half-typed row submits garbage, so no further key is safe. The
- *     modal may be dirty (typed text sitting in the row), so the CALLER must
- *     run the message-mode fallback (Escape + follow-up message), not
- *     re-collect it.
- *  2. When `confirmsReview`, polls the pane (`ASK_REVIEW_POLL_MS` /
- *     `ASK_REVIEW_POLL_ATTEMPTS`) until the review screen is actually
+ *     the full step list is sent here and phase 3 below just verifies.)
+ *     - A `{type:"text"}` step (a typed answer for the native `Type something`
+ *       row) is GUARDED first: the pane is captured (up to
+ *       `ASK_WAIT_POLLS` × `ASK_WAIT_POLL_MS`) and the FOCUSED row must be an EMPTY
+ *       Type row (`paneFocusedRowIsEmptyType`) — a preview-layout question has no
+ *       Type row (typed characters would act as hotkeys, `n` opens notes), and a
+ *       row already holding text would be appended to. Otherwise nothing is typed.
+ *       The text then goes in as ONE `send-keys -l -- <text>` (a literal argv
+ *       element, no shell, `--` so text starting with `-` is not read as a flag,
+ *       a trailing `;` escaped as `\;`) or, when it has line breaks, as one
+ *       bracketed paste — and the pane is polled until it shows the text landed
+ *       (`paneShowsTypedAnswer`). If the guard or the echo check fails, the drive
+ *       ABORTS without sending anything further, emits a status line and returns
+ *       `"typed-abort"`: an Enter on an empty Type row declines the whole modal,
+ *       and on a half-typed row submits garbage, so no further key is safe. The
+ *       modal may be dirty (typed text sitting in the row), so the CALLER must
+ *       run the message-mode fallback (Escape + follow-up message), not
+ *       re-collect it.
+ *     - A `{type:"notes-settle"}` step (`driveAskNotesSettle`) runs before a
+ *       preview pick's moves and leaves the notes field closed and empty: claude
+ *       ignores Up/Down while the field has focus.
+ *     - A `{type:"note"}` step (the preview layout's own notes field, see
+ *       `driveAskNoteStep`) checks the cursor is on the picked option, then the
+ *       field before and after, and either leaves the field holding exactly the
+ *       planned text or nothing. If that cannot be
+ *       confirmed the drive cleans the field up (`cleanupAskNotes`), sends nothing
+ *       further, emits a status line and returns `"notes-abort"`: the answer was
+ *       NOT delivered and nothing was sent to claude, so the CALLER keeps the
+ *       answer text (the Messages tray) instead of sending a message.
+ *  2. When `confirmsReview`, polls the pane until the review screen is actually
  *     rendered, then sends the confirm Enter. A mis-drive that never reaches
  *     the review screen within the window is not force-confirmed with a
  *     blind Enter — it falls through to verification, which will time out.
- *  3. Always verifies (including singleFlat): polls
- *     (`ASK_VERIFY_POLL_MS` / `ASK_VERIFY_POLL_ATTEMPTS`) until the modal is
- *     gone, resending the confirm on a `"review"` sighting (bounded by
- *     `ASK_VERIFY_MAX_RESENDS`) and waiting out a `"question"` sighting.
+ *     A modal that leaves the pane BEFORE the confirm Enter was sent is not a
+ *     success either (declined or unrecognised review screen): the result is
+ *     `false` and no Enter went out.
+ *  3. Always verifies (including singleFlat): polls until a capture that
+ *     worked shows the modal gone, resending the confirm on a `"review"` sighting (bounded by
+ *     `ASK_VERIFY_MAX_RESENDS`) and waiting out a `"question"` sighting. A drive
+ *     that typed a note and still ends without success cleans the field up.
  *
  * The whole sequence runs inside one `queueTmuxOp` callback (same
  * serialization-behind-any-in-flight-paste rationale as `sendModalKeys`), so
@@ -2631,22 +3517,39 @@ function escapeTypedTrailingSemicolon(text: string): string {
  *
  * Returns `true` when the modal resolved, `false` for an ordinary failure (a
  * key failed to send, the session was superseded, the confirm never landed),
- * and `"typed-abort"` when a `{type:"text"}` step could not be delivered or
- * verified — nothing was typed, or the typed text may be sitting in the row.
- * The answer route runs the message-mode fallback for `"typed-abort"`.
+ * `"typed-abort"` when a `{type:"text"}` step could not be delivered or
+ * verified — nothing was typed, or the typed text may be sitting in the row —
+ * and `"notes-abort"` when a `{type:"note"}` step could not be confirmed. The
+ * answer route runs the message-mode fallback for `"typed-abort"` and saves the
+ * answer to the Messages tray for `"notes-abort"`.
  */
 export async function driveAskAnswers(
   taskId: string,
   plan: { steps: DriveStep[]; confirmsReview: boolean },
-): Promise<boolean | "typed-abort"> {
+): Promise<boolean | "typed-abort" | "notes-abort"> {
+  if (process.env.AGETOR_CLAUDE_DRIVER === "fake") {
+    const fake = fakeAskDrives.get(taskId);
+    if (fake) return fake(plan);
+  }
   const state = sessions.get(taskId);
   if (!state) return false;
   const { steps, confirmsReview } = plan;
   if (steps.length === 0) return true;
   let typedAbort = false;
+  let notesAbort = false;
+  const hasNote = steps.some((st) => typeof st === "object" && st.type === "note" && st.text !== null);
+  // A settle step after an Enter belongs to a LATER question: remember the question
+  // each Enter leaves, so the settle can wait for the next one (review S4).
+  const trackQuestions = steps.some((st, i) => typeof st === "object" && st.type === "notes-settle" && steps.slice(0, i).includes("Enter"));
+  /** Set once a note step starts typing: whether it belongs to the FIRST question
+   *  (every earlier step is a plain `Up` / `Down`), for the cleanup's cursor reset. */
+  let notesTyped: { firstQuestion: boolean } | null = null;
+  const status = (why: string): void => {
+    (state.turnQueue[0]?.onChunk ?? state.lastChunk)?.("status", why);
+  };
   const abortTyped = (why: string): void => {
     typedAbort = true;
-    (state.turnQueue[0]?.onChunk ?? state.lastChunk)?.("status", why);
+    status(why);
   };
   // The trailing step IS the confirm Enter when confirmsReview — split it off
   // so it can be gated on the review screen actually rendering (step 2)
@@ -2655,85 +3558,134 @@ export async function driveAskAnswers(
 
   let ok = false;
   await queueTmuxOp(taskId, async (stillCurrent) => {
-    for (const step of body) {
-      bumpKeystroke(state);
-      if (typeof step === "string") {
-        if (!(await tmux(["send-keys", "-t", state.sessionName, step])).ok) return;
-      } else {
-        // Guard: the FOCUSED row must be an EMPTY Type row before any character
-        // is typed (see the doc comment). Polled briefly — the preceding Downs
-        // may still be repainting.
-        let onTypeRow = false;
-        for (let attempt = 0; attempt < ASK_TYPED_GUARD_POLL_ATTEMPTS && !onTypeRow; attempt++) {
-          if (attempt > 0) await Bun.sleep(ASK_TYPED_GUARD_POLL_MS);
-          if (!stillCurrent()) return;
-          onTypeRow = paneFocusedRowIsEmptyType(await captureTail(state));
+    const ctx: AskNotesCtx = { state, stillCurrent };
+    const run = async (): Promise<void> => {
+      for (let si = 0; si < body.length; si++) {
+        const step = body[si]!;
+        bumpKeystroke(state);
+        if (typeof step === "string") {
+          if (step === "Enter" && trackQuestions) {
+            await recordAskQuestionLeft(ctx);
+            // The read takes time: a respawned session must not get this Enter.
+            if (!stillCurrent()) return;
+          }
+          if (!(await tmux(["send-keys", "-t", state.sessionName, step])).ok) return;
+        } else if (step.type === "note" || step.type === "notes-settle") {
+          if (step.type === "notes-settle" && trackQuestions && body.slice(0, si).includes("Enter")) {
+            const next = await waitAskNextQuestion(ctx);
+            if (next === "gone") return;
+            if (next === "abort") {
+              // The old screen's state says nothing about the new question: no cleanup keys.
+              notesAbort = true;
+              status("answer not sent — the next question didn't appear on screen, so nothing more was sent");
+              return;
+            }
+          }
+          const firstQuestion = body.slice(0, si).every((b) => b === "Down" || b === "Up" || (typeof b === "object" && b.type === "notes-settle"));
+          if (step.type === "note" && step.text !== null) notesTyped = { firstQuestion };
+          ctx.noteQuestion = await readAskQuestion(ctx);
+          if (step.type === "note") ctx.questionSeen = ctx.noteQuestion;
+          const res = step.type === "note" ? await driveAskNoteStep(ctx, step.text, step.index) : await driveAskNotesSettle(ctx);
+          if (res === "gone") return;
+          if (res === "abort") {
+            notesAbort = true;
+            status(`${hasNote ? "note not delivered" : "answer not sent"} — Claude's notes field or the picked option couldn't be confirmed, nothing was sent`);
+            await cleanupAskNotes(ctx, firstQuestion);
+            return;
+          }
+        } else {
+          // Guard: the FOCUSED row must be an EMPTY Type row before any character
+          // is typed (see the doc comment). Polled briefly — the preceding Downs
+          // may still be repainting.
+          let onTypeRow = false;
+          for (let attempt = 0; attempt < ASK_TYPED_GUARD_POLL_ATTEMPTS && !onTypeRow; attempt++) {
+            if (attempt > 0) await Bun.sleep(ASK_TYPED_GUARD_POLL_MS);
+            if (!stillCurrent()) return;
+            onTypeRow = paneFocusedRowIsEmptyType(await captureTail(state));
+          }
+          if (!onTypeRow) {
+            abortTyped("typed answer not sent — the focused row is not an empty 'Type something' row");
+            return;
+          }
+          if (trackQuestions) {
+            ctx.questionSeen = await readAskQuestion(ctx);
+            if (!stillCurrent()) return;
+          }
+          if (!(await enterAskText(state, step.text, stillCurrent))) {
+            // A replaced session is not a failed answer: no message may follow.
+            if (!stillCurrent()) return;
+            abortTyped("typed answer did not land in the modal — answer it in the terminal or retry");
+            return;
+          }
+          let landed = false;
+          for (let attempt = 0; attempt < ASK_TYPED_ECHO_POLL_ATTEMPTS && !landed; attempt++) {
+            await Bun.sleep(ASK_TYPED_ECHO_POLL_MS);
+            if (!stillCurrent()) return;
+            landed = paneShowsTypedAnswer(await captureTail(state), step.text);
+          }
+          if (!landed) {
+            // Send NOTHING further (no Enter): see the doc comment.
+            abortTyped("typed answer did not land in the modal — answer it in the terminal or retry");
+            return;
+          }
         }
-        if (!onTypeRow) {
-          abortTyped("typed answer not sent — the focused row is not an empty 'Type something' row");
-          return;
-        }
-        if (!(await tmux(["send-keys", "-t", state.sessionName, "-l", "--", escapeTypedTrailingSemicolon(step.text)])).ok) {
-          abortTyped("typed answer did not land in the modal — answer it in the terminal or retry");
-          return;
-        }
-        let landed = false;
-        for (let attempt = 0; attempt < ASK_TYPED_ECHO_POLL_ATTEMPTS && !landed; attempt++) {
-          await Bun.sleep(ASK_TYPED_ECHO_POLL_MS);
-          if (!stillCurrent()) return;
-          landed = paneShowsTypedAnswer(await captureTail(state), step.text);
-        }
-        if (!landed) {
-          // Send NOTHING further (no Enter): see the doc comment.
-          abortTyped("typed answer did not land in the modal — answer it in the terminal or retry");
-          return;
-        }
-      }
-      // Inter-key gap mirrors sendModalKeys: a bursted pair can read as a
-      // single Ink event, and the gap lets the dispose re-gate fire.
-      await Bun.sleep(35);
-      if (!stillCurrent()) return;
-    }
-
-    let confirmSent = false;
-    if (confirmsReview) {
-      for (let attempt = 0; attempt < ASK_REVIEW_POLL_ATTEMPTS && !confirmSent; attempt++) {
-        await Bun.sleep(ASK_REVIEW_POLL_MS);
+        // Inter-key gap mirrors sendModalKeys: a bursted pair can read as a
+        // single Ink event, and the gap lets the dispose re-gate fire.
+        await Bun.sleep(35);
         if (!stillCurrent()) return;
-        const step = decideAskDriveStep(detectAskModal(await captureTail(state)), confirmSent, 0);
+      }
+
+      let confirmSent = false;
+      if (confirmsReview) {
+        for (let attempt = 0; attempt < ASK_REVIEW_POLL_ATTEMPTS && !confirmSent; attempt++) {
+          await Bun.sleep(ASK_REVIEW_POLL_MS);
+          if (!stillCurrent()) return;
+          const tail = await captureTail(state);
+          const step = decideAskDriveStep(detectAskModal(tail), confirmSent, 0, true, reviewCursorOnSubmit(tail));
+          if (step === "send-enter") {
+            bumpKeystroke(state);
+            if (!(await tmux(["send-keys", "-t", state.sessionName, "Enter"])).ok) return;
+            confirmSent = true;
+          }
+          // "wait" — review screen not up yet, its cursor not on Submit (or the modal vanished before any
+          // review screen: never a success, see decideAskDriveStep); keep
+          // polling. ("done" and "fail" cannot occur here — "done" needs the
+          // confirm sent and "fail" only follows a resend.)
+        }
+        // Attempts exhausted without a "review" sighting: don't send a blind
+        // Enter (see doc comment). Fall through to verification below, which
+        // still waits for a review screen and times out to false — it never
+        // reports success for a confirm that was not sent.
+      }
+
+      let resends = 0;
+      for (let attempt = 0; attempt < ASK_VERIFY_POLL_ATTEMPTS; attempt++) {
+        await Bun.sleep(ASK_VERIFY_POLL_MS);
+        if (!stillCurrent()) return;
+        const tail = await captureTailOrNull(state);
+        // A capture tmux failed to take shows nothing: it is not a closed modal.
+        if (tail === null) continue;
+        const step = decideAskDriveStep(detectAskModal(tail), confirmSent, resends, confirmsReview, reviewCursorOnSubmit(tail));
         if (step === "done") { ok = true; return; }
+        if (step === "fail") return;
         if (step === "send-enter") {
           bumpKeystroke(state);
           if (!(await tmux(["send-keys", "-t", state.sessionName, "Enter"])).ok) return;
           confirmSent = true;
+          resends++;
         }
-        // "wait" — review screen not up yet; keep polling. ("fail" cannot
-        // occur here — decideAskDriveStep only returns it once confirmSent.)
+        // "wait" — keep polling; a persistent "question" sighting times out
+        // here rather than being force-resolved.
       }
-      // Attempts exhausted without a "review" sighting: don't send a blind
-      // Enter (see doc comment). Fall through to verification below, which
-      // times out to false if the modal genuinely never resolves.
-    }
-
-    let resends = 0;
-    for (let attempt = 0; attempt < ASK_VERIFY_POLL_ATTEMPTS; attempt++) {
-      await Bun.sleep(ASK_VERIFY_POLL_MS);
-      if (!stillCurrent()) return;
-      const step = decideAskDriveStep(detectAskModal(await captureTail(state)), confirmSent, resends);
-      if (step === "done") { ok = true; return; }
-      if (step === "fail") return;
-      if (step === "send-enter") {
-        bumpKeystroke(state);
-        if (!(await tmux(["send-keys", "-t", state.sessionName, "Enter"])).ok) return;
-        confirmSent = true;
-        resends++;
-      }
-      // "wait" — keep polling; a persistent "question" sighting times out
-      // here rather than being force-resolved.
-    }
-    // Verify budget exhausted without ever seeing the modal close.
+      // Verify budget exhausted without ever seeing the modal close.
+    };
+    await run();
+    // A drive that typed a note and did not succeed must not leave it in the field.
+    const typed = notesTyped as { firstQuestion: boolean } | null;
+    if (!ok && !notesAbort && typed !== null) await cleanupAskNotes(ctx, typed.firstQuestion);
   }, state);
   if (typedAbort) return "typed-abort";
+  if (notesAbort) return "notes-abort";
   return ok;
 }
 
@@ -2885,7 +3837,11 @@ interface SessionState {
    *  next boot's `reconcileOrphans`. Armed in `attachTailer`, cleared by
    *  `disposeSessionState` and by `signalSessionDeath` itself (one-shot —
    *  a dead session never revives). */
-  deathTimer: ReturnType<typeof setInterval> | null;
+  deathTimer: AdaptiveDeathWatchHandle | null;
+  /** Epoch seconds of the most recent successful `captureScrapePane` call —
+   *  compared against tmux's `window_activity` via control mode so an idle
+   *  session with zero pane writes skips redundant `capture-pane` reads. */
+  scrapeLastCapturedAtSec: number;
   /** Last fingerprint the scraper saw; an entry must match the previous
    *  scrape (i.e. two consecutive ticks) before we register a real
    *  TmuxPromptRequest. Suppresses false positives where a numbered list
@@ -2971,6 +3927,15 @@ interface SessionState {
    *  pending map, and we'd register a ghost duplicate before
    *  tmux/claude actually repainted. */
   recentlyAnsweredFingerprints: Map<string, number>;
+  /** Epoch ms the boot poller last saw a startup dialog on the pane (a consent
+   *  dialog it is driving, or one it is carding). The deferred prompt paste
+   *  waits while this is recent, so it never types into a dialog. 0 = never. */
+  startupDialogSeenAt: number;
+  /** While `Date.now()` is before this, the boot poller's consent tracker owns
+   *  the startup dialog on the pane, and `scrapeOnce` must not register a card
+   *  for it (one owner per dialog). The poller refreshes it each tick it sees
+   *  the dialog and zeroes it once the tracker gives up. */
+  consentOwnedUntil: number;
   /**
    * The structured AskUserQuestion card registered for this session's live
    * native modal, or null when none is up. Detection comes from the tmux pane
@@ -3246,14 +4211,47 @@ const sessions = new Map<string, SessionState>(); // taskId → state
 
 /** How long `spawnClaudeViaTmux` waits for a fresh session's JSONL before it
  *  reports the boot as stuck (re-armed while a startup question or the deferred
- *  first-prompt paste is still pending). Exported so the boot restore's
+ *  first-prompt paste is still pending, or while the pane shows claude working
+ *  — see `CLAUDE_BOOT_WORKING_MAX_MS`). Exported so the boot restore's
  *  "JSONL may still appear" grace (`CLAUDE_JSONL_APPEAR_GRACE_MS`) can be sized
  *  past it. */
 export const CLAUDE_BOOT_TIMEOUT_MS = 30_000;
 
+let bootTimeoutOverrideMs: number | null = null;
+/** Test seam for the boot JSONL wait (`CLAUDE_BOOT_TIMEOUT_MS`). Pass `null`
+ *  to restore the default; returns the previous override. */
+export function setBootTimeoutMs(ms: number | null): number | null {
+  const prev = bootTimeoutOverrideMs;
+  bootTimeoutOverrideMs = ms;
+  return prev;
+}
+
+/** How long after the boot wait starts it may keep re-arming because the pane
+ *  shows claude WORKING with no JSONL yet. Claude 2.1.337 creates the session
+ *  file only once its SessionStart hooks and the first prompt's
+ *  UserPromptSubmit hooks have finished (live probe 2026-12-04: 8 s + 15 s
+ *  hooks → file at 27.2 s; a real launch whose user-level hooks took 24 s +
+ *  4 s was killed at 30.7 s with the pane reading `✽ Unraveling… (running
+ *  UserPromptSubmit hook · 3s)`). Busy chrome is proof of progress, so it
+ *  re-arms the window; this cap keeps a spinner that never ends from holding
+ *  the run in `running` forever. Once it has passed, the next window that ends
+ *  without a JSONL fails the boot, so the wait is at most this plus one
+ *  `CLAUDE_BOOT_TIMEOUT_MS`. */
+export const CLAUDE_BOOT_WORKING_MAX_MS = 10 * 60_000;
+
+let bootWorkingMaxOverrideMs: number | null = null;
+/** Test seam for `CLAUDE_BOOT_WORKING_MAX_MS`. Pass `null` to restore the
+ *  default; returns the previous override. */
+export function setBootWorkingMaxMs(ms: number | null): number | null {
+  const prev = bootWorkingMaxOverrideMs;
+  bootWorkingMaxOverrideMs = ms;
+  return prev;
+}
+
 /** One entry per `spawnClaudeViaTmux` boot that hasn't attached its JSONL tail
- *  (or given up) yet — see `claudeBootsInFlight`. */
-const bootsInFlight = new Set<object>();
+ *  (or given up) yet, keyed by its token and holding its task id — see
+ *  `claudeBootsInFlight`. */
+const bootsInFlight = new Map<object, string>();
 
 /**
  * How many claude sessions this process launched that haven't written their
@@ -3370,6 +4368,7 @@ function makeSessionState(o: MakeSessionStateOpts): SessionState {
     pollTimer: null,
     scrapeTimer: null,
     deathTimer: null,
+    scrapeLastCapturedAtSec: 0,
     // "Initialize at spawn/reattach" — every construction site (fresh spawn,
     // reattach, rebuild, the test helper) routes through here, so stamping
     // "now" here covers all of them uniformly.
@@ -3392,6 +4391,8 @@ function makeSessionState(o: MakeSessionStateOpts): SessionState {
     stallFired: false,
     lastIdleScrapeAt: 0,
     recentlyAnsweredFingerprints: new Map(),
+    startupDialogSeenAt: 0,
+    consentOwnedUntil: 0,
     askCardId: null,
     askCollecting: false,
     askGrowAttempts: 0,
@@ -3641,10 +4642,18 @@ function firePendingEndTurn(state: SessionState): void {
  * and the spurious "TURN COMPLETE" divider spam it caused. */
 /** Capture the trailing pane lines for this session (best-effort; "" on miss). */
 async function captureTail(state: SessionState): Promise<string> {
+  return (await captureTailOrNull(state)) ?? "";
+}
+
+/** {@link captureTail}, but null when tmux could not capture the pane. */
+async function captureTailOrNull(state: SessionState): Promise<string | null> {
   const cap = await tmux(["capture-pane", "-p", "-t", state.sessionName]);
-  if (!cap.ok) return "";
-  const cl = cap.stdout.split("\n");
-  return cl.slice(Math.max(0, cl.length - SCRAPE_TAIL_LINES)).join("\n");
+  return cap.ok ? paneTail(cap.stdout) : null;
+}
+
+/** The last `SCRAPE_TAIL_LINES` rows of a full capture. */
+function paneTail(full: string): string {
+  return full.split("\n").slice(-SCRAPE_TAIL_LINES).join("\n");
 }
 
 /**
@@ -3926,14 +4935,22 @@ function sliceModalRegion(fullText: string): string {
   let footer = -1;
   for (let i = lines.length - 1; i >= 0; i--) {
     if (/Esc to cancel/.test(lines[i]!)) { footer = i; break; }
-    // A footer that wrapped at the pane edge: `… · Esc to` / `cancel`. The
-    // footer ends on the successor row.
-    if (/Esc to\s*$/.test(lines[i]!) && lines[i + 1]?.trim() === "cancel") { footer = i + 1; break; }
+    // A footer that wrapped at the pane edge: `… · Esc to` / `cancel` or, with
+    // the notes field focused on 2.1.337, `… · Esc` / `to cancel`. The footer
+    // ends on the successor row.
+    const next = lines[i + 1]?.trim();
+    if (
+      (/Esc to\s*$/.test(lines[i]!) && next === "cancel")
+      || (/Esc\s*$/.test(lines[i]!) && next === "to cancel")
+    ) { footer = i + 1; break; }
   }
   if (footer < 0) return fullText;
   let top = Math.max(0, footer - 80); // bounded fallback if no header is found
   for (let i = footer; i >= top; i--) {
-    if (/[☐☒]/.test(lines[i]!)) { top = Math.max(0, i - 1); break; }
+    // Only a row that STARTS with the glyph (the flat header, or the tab bar's
+    // leading `←`) is the header: a `☐` inside the focused option's preview box sits
+    // further right, and taking it for the top cut the options off the region.
+    if (/^\s*(?:←\s*)?[☐☒]/.test(lines[i]!)) { top = Math.max(0, i - 1); break; }
   }
   return lines.slice(top, footer + 1).join("\n");
 }
@@ -3976,24 +4993,37 @@ async function captureTabWithPreviews(
   }
   base.options.forEach((o, j) => { o.preview = previews[j]; });
   if (!stillCurrent()) return null;
-  // Verify the restore: capture + parse, and if the cursor is not on option 0
-  // press extra `Up`s — bounded (2 × options: Up from option 1 wraps to the Type
-  // row, and a full lap plus a step always reaches option 0). An unparsable
-  // (mid-repaint) frame only waits; it never presses a key blind.
-  const maxUps = 2 * base.options.length;
+  return (await focusFirstOption(io, stillCurrent, base.options.length)) ? base : null;
+}
+
+/** Verify the cursor is on option 0, pressing extra `Up`s until it is: capture +
+ *  parse, and if the cursor is not on option 0 press `Up` — bounded (2 × options:
+ *  Up from option 1 wraps to the Type row, and a full lap plus a step always
+ *  reaches option 0). An unparsable (mid-repaint) frame only waits; it never
+ *  presses a key blind. False when the cursor could not be confirmed on option 0
+ *  (or the session was superseded). Shared by the preview walk and the notes
+ *  cleanup, since the collector registers a card only from option 1. */
+async function focusFirstOption(
+  io: PaneIo,
+  stillCurrent: () => boolean,
+  optionCount: number,
+): Promise<boolean> {
+  const maxUps = 2 * optionCount;
   let extraUps = 0;
   for (let attempt = 0; attempt < maxUps + 3; attempt++) {
     const p = parseModalPane(sliceModalRegion(await io.capture()));
-    if (p && p.cursorIndex === 0) return base;
+    // The cursor row's own option number: `cursorIndex` is a position among the
+    // visible rows, which is not option 1 once the top of the list scrolled off.
+    if (p && p.cursorOptionIndex === 0) return true;
     if (p) {
       if (extraUps >= maxUps) break;
       if (!(await io.send("Up"))) break;
       extraUps++;
     }
     await io.sleep(OPTION_NAV_MS);
-    if (!stillCurrent()) return null;
+    if (!stillCurrent()) return false;
   }
-  return null;
+  return false;
 }
 
 /** Cap on consecutive "grew the pane, still couldn't parse it complete"
@@ -4274,8 +5304,10 @@ async function pollAskModalStillUp(
 
 async function collectAndRegisterAskCard(state: SessionState, firstTail: string): Promise<void> {
   if (state.askCollecting || state.askCardId) return;
-  const runId = tasks.get(state.taskId)?.runId;
+  const runId = (await tasks.get(state.taskId))?.runId;
   if (!runId) return;
+  // Re-check after the await: another tick may have started collecting.
+  if (state.askCollecting || state.askCardId) return;
   state.askCollecting = true;
   try {
     // Cheap first attempt: the JSONL tool_use. Claude writes it only when the
@@ -4875,11 +5907,13 @@ export interface JsonlReplayLine {
  * the whole stream — splitting a file across calls would fire a staged
  * `end_turn` at each slice's EOF. `pull` may return the next line
  * synchronously; a promise means the next chunk is still being read.
+ * `onProgress` runs at every slice boundary and once at the end; it may return
+ * a promise, which is awaited before the replay goes on.
  */
 export async function replayJsonlLines(
   pull: () => JsonlReplayLine | null | Promise<JsonlReplayLine | null>,
   onChunk: ChunkHandler,
-  opts?: { sliceMs?: number; onProgress?: (bytesConsumed: number) => void },
+  opts?: { sliceMs?: number; onProgress?: (bytesConsumed: number) => void | Promise<void> },
 ): Promise<void> {
   const sliceMs = opts?.sliceMs ?? 20;
   const state = makeSessionState({
@@ -4899,13 +5933,15 @@ export async function replayJsonlLines(
     if (piece.line.trim()) dispatchLine(state, piece.line);
     consumed += piece.bytes;
     if (Date.now() - sliceStart >= sliceMs) {
-      opts?.onProgress?.(consumed);
+      // Awaited: a caller that stores what the slice produced (a session
+      // import's batch) finishes doing so before the next slice starts.
+      await opts?.onProgress?.(consumed);
       await new Promise((r) => setImmediate(r));
       sliceStart = Date.now();
     }
   }
   if (state.pendingEndTurn) firePendingEndTurn(state);
-  opts?.onProgress?.(consumed);
+  await opts?.onProgress?.(consumed);
 }
 
 function isReplayPromise(
@@ -5224,6 +6260,15 @@ interface ScrapeMatch {
    *  place: `tmuxChoiceLabel` (src/mainview/lib/tmux-prompt.ts), rendered by
    *  the generic `TmuxPromptCard` branch in `RunPanel.tsx`. */
   hideKeys?: boolean;
+  /** What the card asks of the user (absent ≡ a choice card). `"enter"`: an
+   *  Enter-only screen; `"code"`: the OAuth code prompt. Both have empty
+   *  `choices`. */
+  answerKind?: "choice" | "enter" | "code";
+  /** Cursor-independent identity of the dialog: what a card drive compares
+   *  against the live pane to confirm it is answering the SAME dialog (the
+   *  fingerprint of a menu includes its cursor, which moves). Filled in by
+   *  `pickScrapeMatch`. */
+  identity?: string;
 }
 
 /**
@@ -5340,8 +6385,17 @@ function matchNumberedModal(tail: string): ScrapeMatch | null {
   // path picks up the new starting position. Without this the second-
   // tick stability check would silently match the old position and
   // navigate from a stale index.
+  //
+  // So is the question: the card's text with the cursor glyph removed (the
+  // same text `identityOf` uses). Two questions with identical choices and
+  // cursor ("Do you want to proceed?" for two different commands) are two
+  // dialogs: with labels and cursor alone, answering the first in the
+  // terminal left its card standing for the second (same fingerprint, so
+  // neither swept nor re-registered), and the card drive refused it forever.
+  // A cursor-only move changes only `@cursorIndex`, never the question text.
+  const question = cursorFreeText(paneText);
   const fingerprint = sha1(
-    `numbered:${choices.map((c) => `${c.key}|${c.label}`).join("/")}|@${cursorIndex}`,
+    `numbered:${choices.map((c) => `${c.key}|${c.label}`).join("/")}|@${cursorIndex}|${question}`,
   );
   // A trailing `Esc to cancel …` footer marks a fully-drawn interactive modal
   // (the tool-use permission prompt, edit/plan dialogs, …). Streamed numbered
@@ -5641,7 +6695,16 @@ function matchSliderModal(tail: string): ScrapeMatch | null {
   const choices: TmuxPromptChoice[] = labels.map((l, i) => ({ key: String(i + 1), label: l.label }));
   const paneText = lines.slice(-12).join("\n").trimEnd();
   const fingerprint = sha1(`slider:${labels.map((l) => l.label).join("/")}|@${cursorIndex}`);
-  return { paneText, choices, cursorIndex, fingerprint, highConfidence: true, nav: "horizontal" };
+  // The track row carries the ▲ cursor, so the identity is the window without it.
+  const context = lines
+    .map((l, i) => ({ l, i }))
+    .slice(-12)
+    .filter(({ i }) => i !== trackIdx)
+    .map(({ l }) => l.trim())
+    .filter((l) => l.length > 0)
+    .join("\n");
+  const identity = sha1(`slider-id:${labels.map((l) => l.label).join("/")}|${context}`);
+  return { paneText, choices, cursorIndex, fingerprint, highConfidence: true, nav: "horizontal", identity };
 }
 
 /** Upper bound on the contiguous choice rows `matchUnnumberedModal` will
@@ -5753,9 +6816,14 @@ function unnumberedPreview(lines: string[], firstRowAt: number): string {
  * `pickScrapeMatch`, the one shared chain both call sites go through, so a
  * working pane or an idle composer can never produce this card. */
 function matchUnnumberedModal(tail: string): ScrapeMatch | null {
+  // The add-dir family (startup `Adding a new directory:`, mid-session
+  // `/add-dir`, `/cd`, the apply dialog) is parsed by its own matcher: its
+  // footer can be held or cut off, and its identity includes the path.
+  const addDir = matchAddDirFamily(tail);
+  if (addDir !== undefined) return addDir;
   const lines = tail.split("\n");
   const nonBlank = lines.filter((l) => l.trim().length > 0);
-  if (!nonBlank.slice(-3).some((l) => /\benter to confirm\b/i.test(l))) return null;
+  if (!nonBlank.slice(-3).some((l) => UNNUMBERED_FOOTER_RE.test(l))) return null;
   const parsed = parseUnnumberedChoices(tail);
   if (!parsed) return null;
   for (const c of parsed.choices) {
@@ -5765,26 +6833,141 @@ function matchUnnumberedModal(tail: string): ScrapeMatch | null {
     if (/^\d+\.\s/.test(label)) return null;           // numbered row (matchNumberedModal owns it)
   }
   if (parsed.choices.length > UNNUMBERED_MAX_CHOICE_ROWS) return null;
+  const paneText = unnumberedPreview(lines, parsed.firstRowAt);
   return {
-    paneText: unnumberedPreview(lines, parsed.firstRowAt),
+    paneText,
     choices: parsed.choices,
     cursorIndex: parsed.cursorIndex,
-    fingerprint: parsed.fingerprint,
+    // The question is part of it (as on a numbered menu): two dialogs with the
+    // same labels and cursor but different text are two cards, so the second
+    // one replaces the first instead of inheriting its card. The parser's own
+    // fingerprint (labels + cursor) stays as it is for the startup-confirm
+    // tracker, whose retry rule needs the cursor in it.
+    fingerprint: sha1(`unnumbered-card:${parsed.fingerprint}|${cursorFreeText(paneText)}`),
     hideKeys: true,
   };
 }
 
 /**
+ * The add-dir dialog family as a card: `undefined` when the pane is not one
+ * (the caller carries on with the generic unnumbered parser), `null` when it
+ * is one but no cursor row is readable (nothing can be driven from an unknown
+ * cursor — the select wraps, and a wrong Down lands on "No, exit", which exits
+ * claude — so the unparsable "Open in Terminal" card takes it), else the card.
+ *
+ * The fingerprint is the dialog's IDENTITY (title + path + labels), not its
+ * cursor or footer: two dialogs for two repositories are two cards (the old
+ * choices-and-cursor fingerprint was identical for both, which is how the
+ * second one got suppressed), and the card survives the cursor moving or the
+ * footer flipping to "held" under it.
+ */
+function matchAddDirFamily(tail: string): ScrapeMatch | null | undefined {
+  const d = parseAddDirDialog(tail);
+  if (!d) return undefined;
+  // No readable cursor, or the "make the window taller" lock (claude refuses
+  // every confirm until the pane is taller): the "Open in Terminal" card.
+  if (d.cursorIndex === null || d.footer === "locked") return null;
+  const paneText = tail
+    .split("\n")
+    .map((l) => l.trimEnd())
+    .filter((l) => l.length > 0)
+    .slice(-14)
+    .join("\n");
+  return {
+    paneText,
+    choices: d.labels.map((label, i) => ({ key: String(i + 1), label })),
+    cursorIndex: d.cursorIndex,
+    fingerprint: sha1(`adddir:${d.identity}`),
+    identity: sha1(`adddir-id:${d.identity}`),
+    hideKeys: true,
+  };
+}
+
+/** The Enter-only and OAuth-code screens as cards (never auto-answered). */
+function matchPromptScreen(tail: string): ScrapeMatch | null {
+  const code = matchPasteCodeScreen(tail);
+  if (code) {
+    return { paneText: code.paneText, choices: [], fingerprint: code.fingerprint, answerKind: "code" };
+  }
+  const enter = matchEnterOnlyScreen(tail);
+  if (enter) {
+    return { paneText: enter.paneText, choices: [], fingerprint: enter.fingerprint, answerKind: "enter" };
+  }
+  return null;
+}
+
+/** The first screen of a logged-out boot: a footer-less theme picker. Boot only. */
+function matchThemePickerCard(tail: string): ScrapeMatch | null {
+  const t = matchThemePicker(tail);
+  if (!t) return null;
+  return {
+    paneText: t.paneText,
+    choices: t.choices,
+    cursorIndex: t.cursorIndex,
+    fingerprint: t.fingerprint,
+    hideKeys: true,
+  };
+}
+
+/** Whether a match needs the strict 3-tick stability gate before it becomes a
+ *  card: the footer-less shapes (unparsable fallback, Enter-only, code) have
+ *  no parsed choice set behind them, so a 1-2 tick repaint blip must not card. */
+function needsStrictStability(m: ScrapeMatch): boolean {
+  return m.unparsable === true || m.answerKind === "enter" || m.answerKind === "code";
+}
+
+/** The cursor-free identity a card is registered with (`TmuxPromptRequest.
+ *  identity`): the matcher's own when it set one (the add-dir family, the
+ *  slider), else for a choice card the labels plus the card's text with the
+ *  cursor glyph removed, for every other card its fingerprint (which has no
+ *  cursor in it). Applied at the two registration sites, not inside
+ *  `pickScrapeMatch`, which stays the plain union of the matchers. */
+function identityOf(m: ScrapeMatch): string {
+  if (m.identity) return m.identity;
+  if (m.unparsable || m.choices.length === 0) return m.fingerprint;
+  // The labels alone can't tell two Yes/No dialogs apart (allow THIS command vs
+  // THAT edit), so the dialog's own text is part of it: every line of the card
+  // with the cursor glyph removed, which is all the cursor changes on a menu.
+  return sha1(`choices:${m.choices.map((c) => c.label).join("\u0001")}|${cursorFreeText(m.paneText)}`);
+}
+
+/** A card's text with the cursor glyph removed, trimmed, blank lines dropped:
+ *  the same dialog before and after a cursor move. Part of `identityOf`, and of
+ *  the numbered and unnumbered menus' fingerprints (the question they ask). */
+function cursorFreeText(paneText: string): string {
+  return paneText
+    .split("\n")
+    .map((l) => l.replace(/^\s*[❯›]\s?/, "").trim())
+    .filter((l) => l.length > 0)
+    .join("\n");
+}
+
+/**
  * Footer phrasings claude's Ink modals draw. Every entry is evidence-backed —
  * a false hit here gates the user's composer, so this allow-list only carries
- * footers observed on a real pane: `esc to cancel` / `enter to confirm` from
- * the tool-permission and trust-folder fixtures in claude-tmux-scraper.test.ts,
- * `enter to continue` from the 2.1.234 auto-mode wizard footer
- * (`←/→ to change usage · Enter to continue · Esc to cancel`). Do not add a
- * phrasing without a captured pane to back it (plan §8); the stuck-turn
+ * footers observed on a real pane or decoded from the claude binary:
+ * `esc to cancel` from the tool-permission and trust-folder fixtures in
+ * claude-tmux-scraper.test.ts; every modal `Enter to <verb>` hint from
+ * `ENTER_HINT_FOOTER_RE` (claude-prompt-screens.ts: the 2.1.326 binary's
+ * `chord:"enter",action:…` table, classified modal vs chrome, with the
+ * background-sessions bar `enter to return · space to reply` as the negative
+ * fixture); and the add-dir dialog's held footer (`HELD_FOOTER_RE`, captured
+ * live on 2.1.326). Do not add a phrasing without a captured pane or a binary
+ * string to back it and a negative fixture for the nearest chrome hint (plan
+ * docs/plans/claude-enter-to-confirm-prompts.md §3.10); the stuck-turn
  * watchdog below is the version-proof net for whatever this list misses.
  */
-const MODAL_FOOTER_RE = /esc to cancel|enter to confirm|enter to continue/i;
+const MODAL_FOOTER_RE = new RegExp(
+  `esc to cancel|${ENTER_HINT_FOOTER_RE.source}|${HELD_FOOTER_RE.source}`,
+  "i",
+);
+
+/** The footer gate of the unnumbered-menu parser: `Enter to confirm` and the
+ *  add-dir dialog's held footer. Deliberately NOT every Enter hint: the
+ *  auto-mode wizard's `Enter to continue` footer sits on a menu whose answer
+ *  changes a persistent setting, so it keeps the unparsable "Open in Terminal"
+ *  card (pinned by the matchUnnumberedModal negative truth table). */
+const UNNUMBERED_FOOTER_RE = new RegExp(`\\benter to confirm\\b|${HELD_FOOTER_RE.source}`, "i");
 
 /** How long a turn can sit silent (no JSONL growth, no working spinner) before
  *  `matchUnparsableModal`'s watchdog arm treats it as stuck rather than just
@@ -5922,8 +7105,9 @@ function matchUnparsableModal(tail: string, watchdogArmed: boolean): ScrapeMatch
  * boot poller's generic-modal branch — factored out (docs/plans/model-
  * effort-local-command-turns.md §10 review finding #9) so the two can't
  * silently drift apart, and so the precedence itself
- * (numbered > yes-no > slider > unnumbered > unparsable, gated on
- * `paneWorking`/`paneIdle`) is unit-testable without a live tmux pane.
+ * (Enter-only/code > numbered > yes-no > slider > theme picker > unnumbered >
+ * unparsable, gated on `paneWorking`/`paneIdle`) is unit-testable without a
+ * live tmux pane.
  *
  * The unnumbered arm sits AFTER the slider deliberately: the slider's own
  * footer also contains `Enter to confirm`, so its indented track/label rows
@@ -5953,10 +7137,21 @@ function matchUnparsableModal(tail: string, watchdogArmed: boolean): ScrapeMatch
  */
 function pickScrapeMatch(
   tail: string,
-  opts: { paneWorking: boolean; paneIdle: boolean; watchdogArmed: boolean },
+  opts: { paneWorking: boolean; paneIdle: boolean; watchdogArmed: boolean; boot?: boolean },
 ): ScrapeMatch | null {
   const quiet = !opts.paneWorking && !opts.paneIdle;
-  return matchNumberedModal(tail) ?? matchYesNoModal(tail) ?? matchSliderModal(tail)
+  // The Enter-only / OAuth-code screens come FIRST: they are bottom-anchored
+  // (the press-Enter line in the last three rows, the code prompt near the
+  // bottom) and refuse any `❯` row in their window, so they never claim a live
+  // menu, while `matchNumberedModal` is not bottom-anchored and would card a
+  // numbered select left higher up the pane (a login-method menu above "Login
+  // successful. Press Enter to continue…") instead of the screen waiting on
+  // Enter. The theme picker sits before the unnumbered arm and is disjoint from
+  // it (no Enter-to-confirm footer); it is a boot-only shape (a never-onboarded
+  // or logged-out config).
+  return (quiet ? matchPromptScreen(tail) : null)
+    ?? matchNumberedModal(tail) ?? matchYesNoModal(tail) ?? matchSliderModal(tail)
+    ?? (quiet && opts.boot ? matchThemePickerCard(tail) : null)
     ?? (quiet ? matchUnnumberedModal(tail) : null)
     ?? (quiet ? matchUnparsableModal(tail, opts.watchdogArmed) : null);
 }
@@ -6186,11 +7381,15 @@ export interface StartupDialogMatch {
   /** Which consent dialog matched (for the status breadcrumb + dedup key). */
   name: string;
   choices: TmuxPromptChoice[];
-  /** 0-based index the `❯`/`›` cursor sits on right now. */
-  cursorIndex: number;
+  /** 0-based index the `❯`/`›` cursor sits on right now; `null` when no
+   *  cursor row is readable (the drive then sends no arrow at all). */
+  cursorIndex: number | null;
   /** 0-based index of the affirmative ("accept" / "proceed") choice we want
    *  to land on before pressing Enter. */
   acceptIndex: number;
+  /** Set only for an auto-trusted add-dir dialog: its cursor-free identity
+   *  (title + path + labels) and footer shape. */
+  addDir?: { identity: string; footer: AddDirFooter };
   /** Stable hash of the matched dialog — lets the boot poller confirm a given
    *  on-screen dialog exactly once while still acting on a *different*
    *  subsequent dialog (e.g. trust-folder appearing after bypass). */
@@ -6204,7 +7403,40 @@ export interface StartupDialogMatch {
  * recognisable affirmative option — when in doubt we do nothing and let the
  * boot timeout surface the raw pane to the user instead of guessing.
  */
-export function matchStartupConsentDialog(pane: string): StartupDialogMatch | null {
+export function matchStartupConsentDialog(
+  pane: string,
+  ctx?: { autoTrustDirectories?: AutoTrustDirectory[]; addDirOnly?: boolean },
+): StartupDialogMatch | null {
+  // Claude 2.1.326's `Adding a new directory:` — auto-confirmed only for a
+  // directory this spawn itself passed as `--add-dir` (`matchAddDirAutoTrust`
+  // is the single place that decision is made). An empty/absent list (the
+  // preference is off, or a single-repository task) never matches here, and
+  // the dialog is then carded like any other.
+  const dirs = ctx?.autoTrustDirectories;
+  if (dirs && dirs.length > 0) {
+    const trust = matchAddDirAutoTrust(pane, dirs);
+    if (trust) {
+      const parsed = parseAddDirDialog(pane)!;
+      return {
+        name: `add-dir:${trust.name}`,
+        choices: parsed.labels.map((label, i) => ({ key: String(i + 1), label })),
+        cursorIndex: trust.cursorIndex,
+        acceptIndex: trust.acceptIndex,
+        fingerprint: trust.fingerprint,
+        addDir: { identity: parsed.identity, footer: trust.footer },
+      };
+    }
+  }
+  // `addDirOnly` is the resume consent window: a resumed pane still shows the
+  // earlier transcript, and the bypass / trust-folder arms below match a marker
+  // ANYWHERE in the pane (they are not bottom-anchored), so a transcript that
+  // quotes one of those dialogs would make the tracker type arrows and Enter
+  // into the live composer. Bypass is persisted and not re-asked on resume;
+  // workspace trust can be re-asked after a harness-stack account swap (the
+  // config mirror never copies project trust), and that dialog is carded by the
+  // generic path instead. The add-dir arm above is footer-anchored, so it alone
+  // is safe to run over a pane with history.
+  if (ctx?.addDirOnly) return null;
   const dialog = STARTUP_CONSENT_DIALOGS.find((d) => d.marker.test(pane));
   if (!dialog) return null;
   // Reuse the numbered-modal parser first so the choice list / cursor handling
@@ -6267,7 +7499,7 @@ function parseUnnumberedChoices(
   const lines = pane.split("\n");
   let footerAt = -1;
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (/enter to confirm/i.test(lines[i]!)) {
+    if (UNNUMBERED_FOOTER_RE.test(lines[i]!)) {
       footerAt = i;
       break;
     }
@@ -6309,8 +7541,9 @@ function parseUnnumberedChoices(
 }
 
 /**
- * Send the keystrokes that confirm a startup consent dialog: arrow from the
- * cursor's current position to the affirmative option, then Enter. Talks to
+ * Send the keystrokes that confirm a startup consent dialog: wait out the
+ * dialog's 500 ms arm window, re-read the pane, and only if it is the SAME dialog
+ * arrow from the cursor's LIVE position to the affirmative option, then Enter. Talks to
  * tmux directly (not via `queueTmuxOp`) because this runs during the boot
  * window — before any turn slot or paste chain exists for the session. Each
  * arrow is its own `send-keys` with a small gap, mirroring `dismissTmuxPrompt`
@@ -6335,20 +7568,101 @@ function parseUnnumberedChoices(
  * as a `SessionState` directly so a respawn mid-dialog (unlikely inside the
  * bounded boot window, but not impossible) can't stamp a torn-down state.
  */
-async function confirmStartupDialog(taskId: string, sessionName: string, m: StartupDialogMatch): Promise<boolean> {
+async function confirmStartupDialog(
+  taskId: string,
+  sessionName: string,
+  m: StartupDialogMatch,
+  live: {
+    /** The boot's own session: the confirm runs on its `queueTmuxOp` chain. */
+    state: SessionState;
+    /** False once the session this boot belongs to was replaced or torn down
+     *  (a respawn reuses the tmux name): no key may be sent after that. */
+    stillCurrent: () => boolean;
+    /** Epoch ms the poller first saw this dialog (its identity), for the 500 ms arm wait. */
+    firstSeenAt: number;
+    /** Re-run the consent matcher with the spawn's own context on a fresh capture. */
+    rematch: (pane: string) => StartupDialogMatch | null;
+  },
+): Promise<boolean> {
   const bumpIfLive = (): void => {
     const state = sessions.get(taskId);
     if (state) bumpKeystroke(state);
   };
-  const delta = m.acceptIndex - m.cursorIndex;
-  const arrow = delta >= 0 ? "Down" : "Up";
-  for (let i = 0; i < Math.abs(delta); i++) {
+  // Keys that arrive before the select is armed are refused (the add-dir
+  // dialog flips to its "held" footer), so wait out the arm window first.
+  const armWait = STARTUP_DIALOG_ARM_MS - (Date.now() - live.firstSeenAt);
+  if (armWait > 0) await Bun.sleep(armWait);
+  if (!live.stillCurrent()) return false;
+  // The read and the keys run on the task's tmux-op chain, the one a card
+  // answer and a paste use, so neither can interleave keys with this confirm.
+  let sent = false;
+  await queueTmuxOp(taskId, async (opCurrent) => {
+    const current = (): boolean => opCurrent() && live.stillCurrent();
+    // Every keystroke is computed from a LIVE read of the same dialog, never
+    // from the match that scheduled the attempt: the cursor may have moved
+    // since, or the dialog may be gone, and the two-row select WRAPS — a Down
+    // from "Yes" lands on "No, exit", where an accepted Enter exits claude.
+    const cap = await tmux(["capture-pane", "-p", "-t", sessionName]);
+    if (!cap.ok || !current()) return;
+    const fresh = live.rematch(cap.stdout);
+    if (!fresh || startupDialogIdentity(fresh) !== startupDialogIdentity(m)) return;
+    // No readable cursor: no direction is safe. Send nothing; the tracker retries.
+    if (fresh.cursorIndex === null) return;
+    // A card already owns this dialog (the user is answering it): leave it to the card.
+    const capLines = cap.stdout.split("\n");
+    const capTail = redactPaneSecrets(capLines.slice(Math.max(0, capLines.length - SCRAPE_TAIL_LINES)).join("\n"));
+    if (activeTmuxPromptsForTask(taskId).some((p) => liveShowsPendingCard(p, capTail))) return;
+    const keys = planConfirmArrows({
+      cursorIndex: fresh.cursorIndex,
+      acceptIndex: fresh.acceptIndex,
+      heldAddDir: fresh.addDir?.footer === "held",
+    });
+    for (const arrow of keys) {
+      if (!current()) return;
+      bumpIfLive();
+      if (!(await tmux(["send-keys", "-t", sessionName, arrow])).ok) return;
+      await Bun.sleep(STARTUP_CONFIRM_KEY_GAP_MS);
+    }
+    if (!current()) return;
     bumpIfLive();
-    if (!(await tmux(["send-keys", "-t", sessionName, arrow])).ok) return false;
-    await Bun.sleep(STARTUP_CONFIRM_KEY_GAP_MS);
-  }
-  bumpIfLive();
-  return (await tmux(["send-keys", "-t", sessionName, "Enter"])).ok;
+    sent = (await tmux(["send-keys", "-t", sessionName, "Enter"])).ok;
+  }, live.state);
+  return sent;
+}
+
+/**
+ * The arrow keys that take a dialog's cursor from where it IS to the confirming
+ * row, before the Enter. Computed from the LIVE cursor only.
+ *
+ * The add-dir select accepts "Yes" only when the input event right before the
+ * Enter was a counted Down. Live on 2.1.326 (spike 2026-11-17) a refused key
+ * puts the cursor back on "No, exit", so a held dialog is normally read with the
+ * cursor on No and gets `Down`, `Enter`. A held dialog whose cursor IS on Yes (a
+ * Down was counted and then something else refused the Enter) would refuse a bare
+ * Enter again, so that one case walks off Yes and back (`Up` lands on "No, exit":
+ * the select wraps, and an Up never confirms; then `Down`). On any armed dialog
+ * a cursor already on Yes means a Down just landed, so Enter alone is right.
+ */
+function planConfirmArrows(a: { cursorIndex: number; acceptIndex: number; heldAddDir: boolean }): string[] {
+  const delta = a.acceptIndex - a.cursorIndex;
+  if (delta === 0) return a.heldAddDir ? ["Up", "Down"] : [];
+  const arrow = delta > 0 ? "Down" : "Up";
+  return Array.from({ length: Math.abs(delta) }, () => arrow);
+}
+
+/** Name prefix of an auto-trusted add-dir dialog (`add-dir:<repository name>`). */
+const ADD_DIR_DIALOG_PREFIX = "add-dir:";
+
+/** Claude's add-dir select ignores keys for this long after it mounts (and
+ *  after each refusal), flipping to the "held" footer instead. */
+const STARTUP_DIALOG_ARM_MS = 500;
+
+/** Cursor-free identity of a startup dialog: the same dialog before and after
+ *  a repaint or a landed arrow. */
+function startupDialogIdentity(m: StartupDialogMatch): string {
+  return m.addDir
+    ? `${ADD_DIR_DIALOG_PREFIX}${m.addDir.identity}`
+    : `${m.name}:${m.choices.map((c) => c.label).join("/")}`;
 }
 
 /** Gap between the arrow key(s) and the Enter of a startup-dialog confirm. */
@@ -6436,7 +7750,10 @@ function createStartupConfirmTracker(): StartupConfirmTracker {
   }
   const entries = new Map<string, Entry>();
   let prevFingerprint: string | null = null;
-  const confirmedText = (name: string): string => `claude startup dialog auto-confirmed (${name})`;
+  const confirmedText = (name: string): string =>
+    name.startsWith(ADD_DIR_DIALOG_PREFIX)
+      ? `auto-confirmed Claude's "Adding a new directory" prompt for ${name.slice(ADD_DIR_DIALOG_PREFIX.length)}`
+      : `claude startup dialog auto-confirmed (${name})`;
   return {
     observe(m, now) {
       const statuses: string[] = [];
@@ -6511,6 +7828,15 @@ function createStartupConfirmTracker(): StartupConfirmTracker {
  *  second; cheap because it's one `capture-pane` per tick and only runs
  *  during the bounded boot window. */
 const STARTUP_DIALOG_POLL_MS = 350;
+
+/** How long after the boot poller last saw a startup dialog the deferred
+ *  prompt paste still counts it as "on the pane": a few polls, so one blank
+ *  frame between two repaints cannot open a window to paste into. */
+const STARTUP_DIALOG_SIGHTING_GRACE_MS = STARTUP_DIALOG_POLL_MS * 4;
+
+function startupDialogOnPane(state: SessionState): boolean {
+  return state.startupDialogSeenAt > 0 && Date.now() - state.startupDialogSeenAt < STARTUP_DIALOG_SIGHTING_GRACE_MS;
+}
 
 /** TTL on the "just answered this fingerprint" suppression. Has to
  *  comfortably exceed the worst-case lag between sending Enter into
@@ -6987,6 +8313,30 @@ function paneShowsClaudeWorking(tail: string, opts?: { rosterLive?: boolean }): 
   const nonBlank = tail.split("\n").filter((l) => l.trim().length > 0);
   return nonBlank.slice(-WORKING_CHROME_WINDOW_LINES)
     .some((l) => WORKING_LINE_RE.test(l) && (rosterLive || !AGENT_ROSTER_ROW_RE.test(l)));
+}
+
+/** The hook event on claude's spinner line while a hook runs, e.g.
+ *  `✽ Transfiguring… (running SessionStart hook · 0s)` and `✽ Unraveling…
+ *  (running UserPromptSubmit hook · 3s)` (live captures, Claude Code 2.1.337,
+ *  2026-12-04). Group 1 is the event name. */
+const SPINNER_HOOK_RUNNING_RE = new RegExp(`^\\s*${SPINNER_GLYPH}\\s+\\S+…\\s*\\(running (\\w+) hooks?\\b`);
+
+/** What a boot pane says about a fresh session that has no JSONL yet:
+ *  `working` is `paneShowsClaudeWorking` over the scrape tail (the spinner,
+ *  `esc to interrupt`), and `hook` names the hook event the spinner line says
+ *  is running, or null. The boot JSONL wait re-arms while `working` holds
+ *  (`CLAUDE_BOOT_WORKING_MAX_MS`). Only a boolean and a `\w+` event name leave
+ *  this function, so the pane needs no masking first. */
+function bootPaneProgress(pane: string): { working: boolean; hook: string | null } {
+  const lines = pane.split("\n");
+  const tail = lines.slice(Math.max(0, lines.length - SCRAPE_TAIL_LINES)).join("\n");
+  if (!paneShowsClaudeWorking(tail)) return { working: false, hook: null };
+  const widget = tail.split("\n").filter((l) => l.trim().length > 0).slice(-WORKING_CHROME_WINDOW_LINES);
+  for (const line of widget) {
+    const m = SPINNER_HOOK_RUNNING_RE.exec(line);
+    if (m) return { working: true, hook: m[1] ?? null };
+  }
+  return { working: true, hook: null };
 }
 
 /** The agent rows of the background-agent roster in the bottom widget area
@@ -7475,8 +8825,10 @@ function normalizePaneForActivity(tail: string): string {
  * notice (and the rest of the scrape path) can be driven without a real
  * claude session or tmux server. Mirrors `captureConfirmPane`/`captureModePane`.
  */
-let captureScrapePane: (state: SessionState) => Promise<RunResult> =
+const defaultCaptureScrapePane: (state: SessionState) => Promise<RunResult> =
   (state) => tmux(["capture-pane", "-p", "-t", state.sessionName]);
+
+let captureScrapePane: (state: SessionState) => Promise<RunResult> = defaultCaptureScrapePane;
 
 /** Run a single scrape tick. Idempotent: registers at most one new
  *  TmuxPromptRequest per call, auto-cancels any pending one whose
@@ -7506,15 +8858,66 @@ async function scrapeOnce(state: SessionState): Promise<void> {
   if (tick.stampIdle) state.lastIdleScrapeAt = now;
   if (!tick.run) return;
 
+  // JSONL-recency gate: claude is actively writing. Every modal/limit/settle
+  // matcher below is gated off while `claudeIsWriting` is true, so when there
+  // are no active prompts, no live ask card, and no armed unknown-command
+  // lookout to dismiss/detect, skip the `tmux capture-pane` spawn altogether.
+  const claudeIsWriting = state.lastJsonlAppendAt !== 0
+    && now - state.lastJsonlAppendAt < JSONL_RECENT_WRITE_MS;
+  if (
+    claudeIsWriting
+    && pendingPrompts.length === 0
+    && state.askCardId === null
+    && state.pendingSlashToken === null
+  ) {
+    state.scrapeLastFingerprint = null;
+    state.scrapeUnparsableStreak = 0;
+    state.scrapeIdleSettleStreak = 0;
+    state.scrapeBackgroundViewStreak = 0;
+    return;
+  }
+
+  // Idle control-mode fast skip: when this tick is an idle scrape on the real
+  // tmux pane (not a test-injected capturer), we already have a baseline
+  // capture, nothing is pending or awaiting stability confirmation, and tmux's
+  // `window_activity` proves zero bytes have been written to the pane since at
+  // least 2 seconds before our last capture (avoiding 1-second granularity
+  // races), skip `capture-pane` altogether.
+  if (
+    tick.stampIdle
+    && captureScrapePane === defaultCaptureScrapePane
+    && state.scrapeLastPaneText !== null
+    && state.scrapeLastCapturedAtSec > 0
+    && state.scrapeLastFingerprint === null
+    && state.scrapeUnparsableStreak === 0
+    && state.askGrowAttempts === 0
+    && !state.askCollecting
+    && pendingPrompts.length === 0
+    && state.askCardId === null
+    && state.pendingSlashToken === null
+  ) {
+    const winActSec = await getControlSessionWindowActivitySec(state.sessionName);
+    if (winActSec !== null && winActSec < state.scrapeLastCapturedAtSec - 1) {
+      return;
+    }
+  }
+
+  // Record timestamp BEFORE issuing `capture-pane` and assign it only if the
+  // capture succeeds, so writes occurring during or after the capture second
+  // can never be mistakenly treated as older than the snapshot.
+  const captureStartedAtSec = Math.floor(Date.now() / 1000);
   const cap = await captureScrapePane(state);
   if (!cap.ok) {
     // Session vanished — let `disposeSessionState` clean us up the next
     // time the orchestrator notices. Don't churn here.
     return;
   }
+  state.scrapeLastCapturedAtSec = captureStartedAtSec;
   const lines = cap.stdout.split("\n");
   const tailLines = lines.slice(Math.max(0, lines.length - SCRAPE_TAIL_LINES));
-  const tail = tailLines.join("\n");
+  // Masked once, before any matcher cuts its card window out of it: a typed
+  // OAuth code wraps onto rows a window could keep without the prompt line.
+  const tail = redactPaneSecrets(tailLines.join("\n"));
   // Second, STYLED read of the same pane — only when the live prompt row is
   // non-bare, the one case where it can change `paneIdle` (a dim composer
   // placeholder is idle; typed text is not — see `isPlaceholderRow`). Taken
@@ -7564,12 +8967,9 @@ async function scrapeOnce(state: SessionState): Promise<void> {
     signalUnknownCommand(state);
   }
 
-  // JSONL-recency gate: claude is actively writing. The pane content
-  // is mid-render, not a stable modal — defer matching until things
-  // settle. We still run the auto-cancel sweep below so a previously
-  // registered prompt that just disappeared can clear out.
-  const claudeIsWriting = state.lastJsonlAppendAt !== 0
-    && now - state.lastJsonlAppendAt < JSONL_RECENT_WRITE_MS;
+  // `claudeIsWriting` was computed above before `captureScrapePane` (and only
+  // reaches here when an active prompt, live ask card, or slash-command
+  // lookout still needs the pane inspected for auto-cancel / unknown-command).
 
   // Native AskUserQuestion modal handling. Its options render as a numbered
   // checkbox list (`❯ 1. [✔] Cheese …`) that matchNumberedModal would otherwise
@@ -7786,7 +9186,7 @@ async function scrapeOnce(state: SessionState): Promise<void> {
   // for that matcher, footer/watchdog presence IS the whole trigger (there's
   // no already-parsed choice set behind it), so a 1–2 tick blip must not card.
   const sameAsLast = state.scrapeLastFingerprint === match.fingerprint;
-  if (match.unparsable) {
+  if (needsStrictStability(match)) {
     state.scrapeUnparsableStreak = nextUnparsableStreak(state.scrapeUnparsableStreak, sameAsLast);
     state.scrapeLastFingerprint = match.fingerprint;
     if (!unparsableStreakCleared(state.scrapeUnparsableStreak)) return;
@@ -7811,6 +9211,12 @@ async function scrapeOnce(state: SessionState): Promise<void> {
   // dismissal) still auto-cancels normally.
   if (state.drivingPrompt) return;
 
+  // One owner per dialog: while the boot poller's consent tracker holds a
+  // startup dialog (it is auto-confirming it), no card exists for it. The
+  // runtime scraper starts as soon as the session file exists, which on a
+  // `--resume` is at spawn — alongside the poller's resume consent window.
+  if (Date.now() < state.consentOwnedUntil) return;
+
   // Already registered? Nothing to do — the previous tick's broadcast
   // is what the UI is showing.
   if (findTmuxPromptByFingerprint(state.taskId, match.fingerprint)) return;
@@ -7819,8 +9225,12 @@ async function scrapeOnce(state: SessionState): Promise<void> {
   // interaction so the run panel can scope correctly; without one the
   // prompt would float unattached. Idle tasks (no run) skip — there's
   // nothing for the user to react to without an active session anyway.
-  const runId = tasks.get(state.taskId)?.runId;
+  const runId = (await tasks.get(state.taskId))?.runId;
   if (!runId) return;
+  // The lookup above is a database round trip: re-run the guards that were
+  // checked before it, so an overlapping tick cannot register a duplicate card.
+  if (state.drivingPrompt) return;
+  if (findTmuxPromptByFingerprint(state.taskId, match.fingerprint)) return;
 
   registerTmuxPrompt({
     taskId: state.taskId,
@@ -7833,6 +9243,8 @@ async function scrapeOnce(state: SessionState): Promise<void> {
     unparsable: match.unparsable,
     confirmKey: match.confirmKey,
     hideKeys: match.hideKeys,
+    answerKind: match.answerKind,
+    identity: identityOf(match),
   });
 }
 
@@ -7840,14 +9252,20 @@ async function scrapeOnce(state: SessionState): Promise<void> {
  * Stamp a fingerprint as "just answered" so the next scrape tick
  * doesn't immediately re-register a ghost copy while tmux/claude
  * finish repainting. Called by the `/tmux-prompts/:id/answer` route
- * right after `dismissTmuxPrompt`.
+ * right after `answerTmuxPromptInPane` has driven the pane.
  *
- * No-op when there's no session for the task — same idempotent
- * behaviour as `dismissTmuxPrompt` on a torn-down session.
+ * No-op when there's no session for the task — the same idempotent
+ * behaviour as `answerTmuxPromptInPane` on a torn-down session.
  */
 export function markTmuxPromptAnswered(taskId: string, fingerprint: string): void {
   const state = sessions.get(taskId);
   if (!state) return;
+  stampAnswered(state, fingerprint);
+}
+
+/** {@link markTmuxPromptAnswered} on a given session: the card drive stamps the
+ *  session that received the keys, not the task's current one. */
+function stampAnswered(state: SessionState, fingerprint: string): void {
   state.recentlyAnsweredFingerprints.set(fingerprint, Date.now());
   // Clear the stability cursor so the next match has to re-stabilise
   // before it can register again — this defends against the case where
@@ -7989,7 +9407,11 @@ function signalSessionDeath(state: SessionState): void {
   // would otherwise hold the task in `running` forever waiting on an agent
   // that no longer exists. Release it the same way the run itself is
   // released above.
-  orphanRunningSubagents(state.taskId);
+  // Sync context (a death handler): the DB flip and the settle hook it fires
+  // need no ordering against anything after this line, so run it detached.
+  void orphanRunningSubagents(state.taskId).catch((e: unknown) => {
+    console.error(`[claude-tmux] orphaning subagents failed for task ${state.taskId}:`, e);
+  });
 }
 
 /**
@@ -8482,54 +9904,47 @@ function startDeathWatch(state: SessionState): void {
   // is never wrongly blocked. Reset on any tick where the session is alive/
   // unreachable, the JSONL was just written, or no turn is running (and the
   // task isn't held open for background agents).
-  // Fork-free liveness: a `kill(pid, 0)` on the pane's process per tick, with
-  // the `has-session` fork reserved for confirming a dead pid and for the
-  // periodic re-validation that bounds pid reuse (see `createDeathProbe`).
-  // One probe per watch — it lives exactly as long as this interval does.
+  // Push-aware liveness: when the persistent `tmux -C` control client tracks
+  // the session via `%sessions-changed`, we back off to a 15s safety backstop
+  // and wake immediately on session exit; otherwise we fall back to `kill(pid, 0)`
+  // + periodic authoritative probing at `DEATH_POLL_MS`.
   const probe = createDeathProbe({
     sessionName: state.sessionName,
     authoritative: sessionLiveness,
     resolvePid: panePidFor,
+    controlKnownAlive: isControlSessionAlive,
   });
   let misses = 0;
-  // Guards a tick against overlapping the previous one now that the
-  // authoritative probe is awaited (no timeout — an owner decision, see
-  // docs/plans/fix-task-details-load-delay.md §8): without it, a stalled
-  // tmux round-trip could let a second 400ms tick start concurrently and
-  // double-count a `wait` outcome. Mirrors codex/cursor/gemini-tmux's own
-  // death watch, which converted to this same shape for the same reason.
-  // The decision logic itself is unchanged.
-  let tickInFlight = false;
-  state.deathTimer = setInterval(() => {
-    if (tickInFlight) return;
-    if (!turnInFlight(state) && !heldProbeSafe(state.taskId)) { misses = 0; return; } // idle & not held — skip the poll
-    tickInFlight = true;
-    void (async () => {
-      try {
-        // Compute the log-recency veto lazily — it only matters for a `gone`
-        // probe, and `gone` is the rare tick, so we skip a statSync on every
-        // `alive` poll.
-        const liveness = await probe.probe();
-        const outcome = deathTickOutcome({
-          liveness,
-          logFresh: liveness === "gone" && fileWrittenWithin(state.jsonlPath, DEATH_JSONL_QUIET_MS),
-          misses,
-          threshold: DEATH_MISS_THRESHOLD,
-        });
-        if (outcome === "reset") { misses = 0; return; }
-        if (outcome === "wait") { misses++; return; }
-        if (state.deathTimer) { clearInterval(state.deathTimer); state.deathTimer = null; }
-        setTimeout(() => {
-          flushSync(state);
-          signalSessionDeath(state);
-        }, DEATH_GRACE_MS);
-      } catch {
-        /* never crash the watch */
-      } finally {
-        tickInFlight = false;
+  state.deathTimer = createAdaptiveDeathWatch({
+    sessionName: state.sessionName,
+    pollMs: DEATH_POLL_MS,
+    controlKnownAlive: isControlSessionAlive,
+    subscribeSessionGone,
+    onTick: async () => {
+      if (!turnInFlight(state) && !heldProbeSafe(state.taskId)) {
+        misses = 0;
+        return "ok";
       }
-    })();
-  }, DEATH_POLL_MS);
+      // Compute the log-recency veto lazily — it only matters for a `gone`
+      // probe, and `gone` is the rare tick, so we skip a statSync on every
+      // `alive` poll.
+      const liveness = await probe.probe();
+      const outcome = deathTickOutcome({
+        liveness,
+        logFresh: liveness === "gone" && fileWrittenWithin(state.jsonlPath, DEATH_JSONL_QUIET_MS),
+        misses,
+        threshold: DEATH_MISS_THRESHOLD,
+      });
+      if (outcome === "reset") { misses = 0; return "ok"; }
+      if (outcome === "wait") { misses++; return "fast"; }
+      state.deathTimer = null;
+      setTimeout(() => {
+        flushSync(state);
+        signalSessionDeath(state);
+      }, DEATH_GRACE_MS);
+      return "stop";
+    },
+  });
 }
 
 /** Backstop poll cadence while the session has shown life within the last
@@ -8574,12 +9989,16 @@ function armPollTimer(state: SessionState, delayMs: number = POLL_FAST_MS): void
     // way, if `state.pollTimer` isn't this handle anymore, this chain is
     // stale — don't run its flush.
     if (state.pollTimer !== handle) return;
-    void flush(state).finally(() => {
+    void flush(state).finally(async () => {
       // Watchdog tick before the superseded-chain guard: a stalled session's
       // stall/resume transitions must not depend on which poll chain
       // survives a rearm race. Cheap when nothing is wrong (pure arithmetic;
       // the subagent statSync probe only runs past the threshold).
-      checkTurnStall(state);
+      try {
+        await checkTurnStall(state);
+      } catch (e) {
+        console.error(`[claude-tmux] stall check failed for task ${state.taskId}:`, e);
+      }
       if (state.pollTimer !== handle) return;
       const idleMs = Date.now() - state.lastActivityAt;
       armPollTimer(state, idleMs >= POLL_IDLE_AFTER_MS ? POLL_SLOW_MS : POLL_FAST_MS);
@@ -8641,13 +10060,14 @@ async function attachTailer(state: SessionState): Promise<{ watcherMs: number }>
   // dispose a prior handle first so a re-attach (reconcileOrphans defensive
   // overwrite) can't leave two watchers polling the same dir.
   state.subagentWatcher?.detach();
+  const attachRunId = (await tasks.get(state.taskId))?.runId;
   const watcher = attachSubagentWatcher({
     taskId: state.taskId,
     jsonlPath: state.jsonlPath,
     // For stall attribution only (the watcher's lag labels name the run);
     // `task.runId` is set before any spawn/reattach reaches here, and an
     // unknown run just means an unattributed label.
-    runId: tasks.get(state.taskId)?.runId ?? undefined,
+    runId: attachRunId ?? undefined,
     onApiError: (info) => signalSubagentApiError(state, info),
   });
   state.subagentWatcher = watcher;
@@ -8684,6 +10104,14 @@ const DEFERRED_PROMPT_POLL_MS = 400;
  *  naturally, but they're independent constants — there's no shared source
  *  and no requirement to change one when the other changes. */
 const DEFERRED_PROMPT_TIMEOUT_MS = 30_000;
+let deferredPromptTimeoutOverrideMs: number | null = null;
+/** Test seam for one deferred-paste readiness window. `null` restores the
+ *  default; returns the previous override. */
+export function setDeferredPromptTimeoutMs(ms: number | null): number | null {
+  const prev = deferredPromptTimeoutOverrideMs;
+  deferredPromptTimeoutOverrideMs = ms;
+  return prev;
+}
 /** Cadence of the post-paste submit-verification loop: after the deferred
  *  prompt is pasted + Enter'd, we poll until claude's JSONL appears (proof
  *  the turn was actually submitted). Each tick that still finds the
@@ -8767,6 +10195,25 @@ export function formatSlowLaunchStatus(stages: {
  * observability — it never alters what gets spawned or when.
  */
 export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<SpawnedAgent> {
+  claudeSpawnsInFlight.set(opts.taskId, (claudeSpawnsInFlight.get(opts.taskId) ?? 0) + 1);
+  try {
+    return await spawnClaudeViaTmuxInner(opts);
+  } finally {
+    const left = (claudeSpawnsInFlight.get(opts.taskId) ?? 1) - 1;
+    if (left > 0) claudeSpawnsInFlight.set(opts.taskId, left);
+    else claudeSpawnsInFlight.delete(opts.taskId);
+  }
+}
+
+/**
+ * Spawns of a task between their pre-kill of the tmux name and `sessions.set`.
+ * In that window the OLD boot's state is still `sessions.get(taskId)`, yet the
+ * tmux name may already belong to the new spawn's session, so a timed-out boot
+ * must not kill by that name or delete the entry while one is counted here.
+ */
+const claudeSpawnsInFlight = new Map<string, number>();
+
+async function spawnClaudeViaTmuxInner(opts: ClaudeLaunchOptions): Promise<SpawnedAgent> {
   const sessionName = sessionNameFor(opts.taskId);
 
   // Defensively clear any stale same-named session before (re)creating it, so
@@ -8781,9 +10228,10 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
 
   // Clean up any stale agetor settings before tmux starts so claude reads a
   // tidy `.claude/settings.local.json` on launch. agetor is non-invasive: it
-  // installs no PreToolUse hook and no MCP server. This call only STRIPS a
-  // stale agetor PreToolUse entry / `mcpServers.agetor` key a previous build
-  // wrote (so claude doesn't error launching a deleted MCP launcher) and
+  // installs no PreToolUse hook and writes no MCP server into settings (a
+  // pipeline step's server is named on argv, `--mcp-config`). This call only
+  // STRIPS a stale agetor PreToolUse entry / `mcpServers.agetor` key a previous
+  // build wrote (so claude doesn't error launching a deleted MCP launcher) and
   // self-heals permission rules in owned worktrees. Owned worktrees get a
   // self-heal-safe pass; user-repo cwds (isolation=none) get a merge pass
   // that preserves all existing user config.
@@ -8809,7 +10257,10 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
   const fullEnv = launchCommand.env;
   const tmuxArgs: string[] = ["new-session", "-d", "-s", sessionName, "-c", opts.cwd];
   for (const [k, v] of Object.entries(fullEnv)) tmuxArgs.push("-e", `${k}=${v}`);
-  tmuxArgs.push("--", ...launchCommand.argv);
+  // Windows: run the executable behind an npm `.cmd` shim (see
+  // windows-command.ts), so a path with spaces is not mis-quoted by psmux and
+  // an argument never goes through cmd.exe parsing.
+  tmuxArgs.push("--", ...directWindowsArgv(launchCommand.argv));
 
   // Must run before the `new-session` below (the first tmux command that
   // can auto-start the server on this socket) — a server that boots
@@ -9000,8 +10451,12 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
   // was never added (or twice) is a no-op.
   const bootToken = {};
   let bootWaitDone = false;
+  // The startup-dialog poller can still owe the pane a confirm after the boot
+  // wait ends (a `--resume` launch's consent window outlives it), so it holds
+  // the token too, until it exits.
+  let consentPollerDone = false;
   const releaseBootToken = (): void => {
-    if (bootWaitDone && deferredPasteSettled) bootsInFlight.delete(bootToken);
+    if (bootWaitDone && deferredPasteSettled && consentPollerDone) bootsInFlight.delete(bootToken);
   };
   if (opts.deferredPrompt) {
     const deferredPrompt = opts.deferredPrompt;
@@ -9019,8 +10474,9 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
         // re-arm, and immediately before the final paste attempt.
         const slotLive = () => state.turnQueue.includes(initialSlot);
         let ready = false;
+        let liveOnlyBlockedSince: number | null = null;
         windows: for (;;) {
-          const deadline = Date.now() + DEFERRED_PROMPT_TIMEOUT_MS;
+          const deadline = Date.now() + (deferredPromptTimeoutOverrideMs ?? DEFERRED_PROMPT_TIMEOUT_MS);
           while (Date.now() < deadline) {
             if (!(await tmux(["has-session", "-t", "=" + sessionName])).ok) return; // session died — nothing to paste into
             if (sessions.get(opts.taskId) !== state) return; // superseded by a newer spawn/reattach
@@ -9030,8 +10486,22 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
           }
           // Window timed out. Don't paste over an unanswered startup
           // question — re-arm a fresh window instead, as long as there's
-          // still something to wait for.
-          if (activeTmuxPromptsForTask(opts.taskId).length === 0) break;
+          // still something to wait for: a pending card, or a startup dialog
+          // the boot poller saw on the pane within its sighting grace (an
+          // auto-confirm in flight, a dialog it is about to card, or one it
+          // is waiting out a refusal on), or one the paste's own modal guard
+          // sees on the live pane right now (a dialog the poller has not
+          // sighted, on which that guard would refuse the paste and fail the
+          // initial turn). The paste only gives up when the boot itself does,
+          // or when a pane only the guard sees as blocking (nothing carded or
+          // sighted it) has stayed that way for a full boot timeout.
+          if (activeTmuxPromptsForTask(opts.taskId).length > 0 || startupDialogOnPane(state)) {
+            liveOnlyBlockedSince = null;
+          } else {
+            if (!paneShowsBlockingPrompt(redactPaneSecrets(await capturePastePane(state)))) break;
+            liveOnlyBlockedSince ??= Date.now();
+            if (Date.now() - liveOnlyBlockedSince > (bootTimeoutOverrideMs ?? CLAUDE_BOOT_TIMEOUT_MS)) break;
+          }
           if (!(await tmux(["has-session", "-t", "=" + sessionName])).ok) return;
           if (sessions.get(opts.taskId) !== state) return;
           if (!slotLive()) return;
@@ -9140,13 +10610,13 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
   // configured servers). Generous because on big projects the local
   // skill scan can take 15s+; the fs.watch trigger means we attach as
   // soon as it appears regardless.
-  const BOOT_TIMEOUT_MS = CLAUDE_BOOT_TIMEOUT_MS;
+  const BOOT_TIMEOUT_MS = bootTimeoutOverrideMs ?? CLAUDE_BOOT_TIMEOUT_MS;
   // Counted until the JSONL is attached or the boot gives up, and — on the
   // deferred-prompt path — until that paste has settled too: until then the
   // first prompt may still be owed to the pane by THIS process (a deferred
   // paste, a startup dialog's confirm), so a handoff waits for it
   // (`claudeBootsInFlight`; the token is released by `releaseBootToken`).
-  bootsInFlight.add(bootToken);
+  bootsInFlight.set(bootToken, opts.taskId);
   void (async () => {
     // Concurrently watch the boot pane for a dialog blocking claude from ever
     // writing its JSONL. Two classes are handled:
@@ -9167,43 +10637,85 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
     let bootSettled = false;
     const startupConfirm = createStartupConfirmTracker();
     let lastGenericFingerprint: string | null = null;
+    let genericStreak = 0;
+    /** Consecutive boot polls with no modal on the pane (the no-match sweep's stability bar). */
+    let noGenericStreak = 0;
     // Set by the poller whenever a startup question is on the pane during the
     // current boot-wait window; read (and reset) by the wait loop so a window
     // in which the user was being asked something never counts toward the
     // timeout. Shared scope with the wait loop below.
     let sawStartupPromptThisWindow = false;
+    // True once the boot wait found the session file: positive proof claude got
+    // past every startup dialog, so a dialog the tracker last saw PRESENT is
+    // reported as confirmed rather than dropped.
+    let bootFoundJsonl = false;
+    // A `--resume` launch: the session file already exists, so the boot wait
+    // below ends at once, but claude re-asks the add-dir dialog on every
+    // resume (the answer is per session, never persisted). The poller then
+    // keeps one job — the consent dialogs — in a "resume consent window".
+    const resumedAtSpawn = existsSync(jsonlPath);
+    // A resumed pane carries the old transcript, so the resume window matches
+    // the footer-anchored add-dir family only (`matchStartupConsentDialog`).
+    const consentCtx = { autoTrustDirectories: opts.autoTrustDirectories ?? [], addDirOnly: resumedAtSpawn };
+    let resumeWindowClosed = false;
+    const windowOver = (): boolean => (resumedAtSpawn ? resumeWindowClosed : bootSettled);
     void (async () => {
       // Wrapped so a stray throw can never become an unhandled rejection on
       // the fire-and-forget IIFE (mirrors `startScraper`'s try/catch posture);
       // in practice none of the calls below throw.
       try {
-        while (!bootSettled) {
+        let dialogIdentity: string | null = null;
+        let dialogFirstSeenAt = 0;
+        let lastDialogAt = Date.now();
+        while (!windowOver()) {
           await Bun.sleep(STARTUP_DIALOG_POLL_MS);
-          // Resume path: when the JSONL already exists at spawn (`--resume`),
-          // this short-circuits on the first tick so the poller is a no-op —
-          // a re-shown consent dialog on resume is out of scope (bypass
-          // acceptance is global + persistent once accepted).
-          if (bootSettled) {
-            // The window closed under us (JSONL found, or the boot timed out).
-            // Only a dialog the tracker saw ABSENT on the latest poll is
-            // reported as confirmed; one still matched at the deadline emits
-            // nothing (the boot-timeout path surfaces the raw pane instead).
-            for (const line of startupConfirm.flushAbsent()) opts.onChunk("status", line);
-            return;
-          }
-          if (existsSync(jsonlPath)) {
-            // claude got past boot — any dialog we confirmed is demonstrably gone.
-            for (const line of startupConfirm.flushConfirmed()) opts.onChunk("status", line);
-            return;
+          // Superseded or torn down: a respawn reuses this tmux name, so
+          // `has-session` below would answer for the NEW session, and this
+          // poller would then drive keys into the new boot's dialogs.
+          if (sessions.get(opts.taskId) !== state) return;
+          if (!resumedAtSpawn) {
+            if (bootSettled) {
+              // The window closed under us (JSONL found, or the boot timed out).
+              // Only a dialog the tracker saw ABSENT on the latest poll is
+              // reported as confirmed; one still matched at the deadline emits
+              // nothing (the boot-timeout path surfaces the raw pane instead).
+              const lines = bootFoundJsonl ? startupConfirm.flushConfirmed() : startupConfirm.flushAbsent();
+              for (const line of lines) opts.onChunk("status", line);
+              return;
+            }
+            if (existsSync(jsonlPath)) {
+              // claude got past boot — any dialog we confirmed is demonstrably gone.
+              for (const line of startupConfirm.flushConfirmed()) opts.onChunk("status", line);
+              return;
+            }
           }
           if (!(await tmux(["has-session", "-t", "=" + sessionName])).ok) return;
           const pane = (await tmux(["capture-pane", "-p", "-t", sessionName])).stdout;
+          const now = Date.now();
+          // Expire "just answered" fingerprints exactly as the runtime scraper
+          // does. Nothing pruned this map at boot, so a SECOND dialog with the
+          // same fingerprint as the one just answered (two repositories gave
+          // identical menus) was suppressed for the whole boot.
+          for (const [fp, ts] of state.recentlyAnsweredFingerprints) {
+            if (now - ts > RECENTLY_ANSWERED_TTL_MS) state.recentlyAnsweredFingerprints.delete(fp);
+          }
           // A startup prompt we already surfaced and is still awaiting the
           // user keeps the boot window from expiring under them.
           if (activeTmuxPromptsForTask(opts.taskId).length > 0) {
             sawStartupPromptThisWindow = true;
+            state.startupDialogSeenAt = now;
+            // A card still awaiting the user (a workspace-trust re-ask after a
+            // harness-stack account swap, say) keeps the resume window's
+            // no-dialog timer from running out, so the add-dir dialogs queued
+            // behind it are still auto-confirmed once it is answered.
+            lastDialogAt = now;
           }
-          const m = matchStartupConsentDialog(pane);
+          const m = matchStartupConsentDialog(pane, consentCtx);
+          const identity = m ? startupDialogIdentity(m) : null;
+          if (identity !== dialogIdentity) {
+            dialogIdentity = identity;
+            dialogFirstSeenAt = now;
+          }
           // A consent dialog is confirmed only once its fingerprint was seen on TWO
           // consecutive polls (Ink may still be mounting on the first sighting),
           // and a confirm is VERIFIED against the pane rather than trusted on
@@ -9215,31 +10727,73 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
           // reports `auto-confirmed` only after the dialog has been absent on two
           // consecutive polls. After the 4th attempt it gives up and the dialog
           // falls through to the generic card path. A genuinely different
-          // follow-up dialog (bypass, then trust) is tracked under its own name.
-          const step = startupConfirm.observe(m, Date.now());
+          // follow-up dialog (bypass, then trust, then one add-dir per
+          // repository) is tracked under its own name. A "held" add-dir dialog
+          // (claude refused the first keypress) still matches, so it counts as
+          // PRESENT and is retried from its live cursor, never reported gone.
+          const step = startupConfirm.observe(m, now);
           for (const line of step.statuses) opts.onChunk("status", line);
           if (m) {
-            if (step.attempt) await confirmStartupDialog(opts.taskId, sessionName, step.attempt);
+            noGenericStreak = 0;
+            state.startupDialogSeenAt = now;
+            lastDialogAt = now;
+            if (step.attempt) {
+              await confirmStartupDialog(opts.taskId, sessionName, step.attempt, {
+                state,
+                stillCurrent: () => sessions.get(opts.taskId) === state,
+                firstSeenAt: dialogFirstSeenAt,
+                rematch: (p) => matchStartupConsentDialog(p, consentCtx),
+              });
+            }
             if (!startupConfirm.hasGivenUp(m.name)) {
               // A consent dialog is on the pane — never also treat it as a
               // generic question (its repaint frames must not leak into an
-              // interactive card while we auto-confirm it).
+              // interactive card while we auto-confirm it), and the runtime
+              // scraper must not card it either (one owner per dialog).
+              state.consentOwnedUntil = Date.now() + STARTUP_DIALOG_POLL_MS * 3;
+              sawStartupPromptThisWindow = true;
               lastGenericFingerprint = null;
+              genericStreak = 0;
               continue;
             }
             // Auto-confirm gave up (the "answer it in the terminal" status was
-            // just emitted): the user is now the only way through, so keep the
-            // boot window from expiring under them and fall through to the
-            // generic prompt path below, which cards the dialog for a click.
+            // just emitted): the user is now the only way through, so hand the
+            // dialog to the card path, keep the boot window from expiring under
+            // them and fall through to the generic prompt path below, which
+            // cards the dialog for a click.
+            state.consentOwnedUntil = 0;
             sawStartupPromptThisWindow = true;
+          }
+
+          if (resumedAtSpawn) {
+            // Consent dialogs are this window's only job; every other card is
+            // the runtime scraper's. Close once claude is demonstrably past
+            // startup: its composer or working chrome is up, the session file
+            // grew, or a full boot timeout passed with no dialog on the pane.
+            if (!m) {
+              const resumeLines = pane.split("\n");
+              const resumeTail = resumeLines.slice(Math.max(0, resumeLines.length - SCRAPE_TAIL_LINES)).join("\n");
+              if (
+                resumeJsonlOffset(jsonlPath) > initialOffset
+                || paneShowsIdleInputBox(resumeTail)
+                || paneShowsClaudeWorking(resumeTail)
+                || now - lastDialogAt > BOOT_TIMEOUT_MS
+              ) {
+                for (const line of startupConfirm.flushConfirmed()) opts.onChunk("status", line);
+                resumeWindowClosed = true;
+                return;
+              }
+            }
+            continue;
           }
 
           // Not a known consent dialog. If claude is showing some other
           // numbered / yes-no question, surface it interactively so the user
           // can answer and unblock boot. Mirror the runtime scraper's tail
-          // slice, two-tick stability gate, and external-dismissal sweep.
+          // slice, stability gate, and external-dismissal sweep.
           const paneLines = pane.split("\n");
-          const tail = paneLines.slice(Math.max(0, paneLines.length - SCRAPE_TAIL_LINES)).join("\n");
+          // Masked before matching, as the runtime scraper does.
+          const tail = redactPaneSecrets(paneLines.slice(Math.max(0, paneLines.length - SCRAPE_TAIL_LINES)).join("\n"));
           // Footer arm only — no turn is in flight during boot, so the
           // stuck-turn watchdog arm doesn't apply here (see
           // `matchUnparsableModal`). This is the fix for the screenshotted
@@ -9254,13 +10808,34 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
           // startup wizard has no working chrome and no idle composer, so it
           // still surfaces, while a pane that has settled at claude's input
           // box (or is streaming) never turns a quoted menu into a card.
+          // `boot: true` additionally enables the footer-less theme picker a
+          // never-onboarded or logged-out config opens on.
           const paneWorking = paneShowsClaudeWorking(tail);
           const generic = pickScrapeMatch(tail, {
             paneWorking,
             paneIdle: paneShowsIdleInputBox(tail),
             watchdogArmed: false,
+            boot: true,
           });
-          if (!generic) { lastGenericFingerprint = null; continue; }
+          if (!generic) {
+            lastGenericFingerprint = null;
+            genericStreak = 0;
+            // External dismissal with nothing in its place (the user answered
+            // the dialog in the terminal and claude moved on): settle the cards
+            // whose own dialog is gone, once the pane has shown no modal on two
+            // consecutive polls (one blank repaint frame must not drop a live
+            // card). A card whose dialog is still there stays.
+            noGenericStreak++;
+            if (noGenericStreak >= 2) {
+              for (const pending of activeTmuxPromptsForTask(opts.taskId)) {
+                if (!liveShowsPendingCard(pending, tail)) answerTmuxPrompt(pending.id, { key: "__external__" });
+              }
+            }
+            continue;
+          }
+          noGenericStreak = 0;
+          // Something modal is on the pane: the deferred paste must not type into it.
+          state.startupDialogSeenAt = now;
           // External dismissal: a previously surfaced startup prompt whose
           // content no longer matches the pane (user answered it from a real
           // `tmux attach`) — resolve it so the card clears.
@@ -9269,10 +10844,12 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
               answerTmuxPrompt(pending.id, { key: "__external__" });
             }
           }
-          if (lastGenericFingerprint !== generic.fingerprint) {
-            lastGenericFingerprint = generic.fingerprint;
-            continue; // require two consecutive identical scrapes
-          }
+          genericStreak = lastGenericFingerprint === generic.fingerprint ? genericStreak + 1 : 1;
+          lastGenericFingerprint = generic.fingerprint;
+          // Same stability bar as the runtime scraper: two identical sightings
+          // for a parsed menu, three for a shape with no parsed choices behind
+          // it (unparsable, Enter-only, OAuth code).
+          if (genericStreak < (needsStrictStability(generic) ? UNPARSABLE_STABILITY_TICKS : 2)) continue;
           if (findTmuxPromptByFingerprint(opts.taskId, generic.fingerprint)) {
             sawStartupPromptThisWindow = true;
             continue; // already on a card
@@ -9281,11 +10858,16 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
           // tick while tmux/claude repaint — re-carding it would flash a ghost
           // duplicate. The answer route stamps `recentlyAnsweredFingerprints`
           // on this same SessionState via `markTmuxPromptAnswered`; honour it
-          // here exactly as the runtime scraper (`scrapeOnce`) does.
-          if (state.recentlyAnsweredFingerprints.has(generic.fingerprint)) continue;
+          // here as the runtime scraper (`scrapeOnce`) does — and, unlike
+          // before, keep the boot window open while it is suppressed (it
+          // expires after RECENTLY_ANSWERED_TTL_MS, above).
+          if (state.recentlyAnsweredFingerprints.has(generic.fingerprint)) {
+            sawStartupPromptThisWindow = true;
+            continue;
+          }
           // Need an active run to attach the interaction to. The orchestrator
           // sets task.runId before spawning, so this is populated by boot time.
-          const runId = tasks.get(opts.taskId)?.runId;
+          const runId = (await tasks.get(opts.taskId))?.runId;
           if (!runId) continue;
           registerTmuxPrompt({
             taskId: opts.taskId,
@@ -9298,11 +10880,24 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
             unparsable: generic.unparsable,
             confirmKey: generic.confirmKey,
             hideKeys: generic.hideKeys,
+            answerKind: generic.answerKind,
+            identity: identityOf(generic),
           });
           sawStartupPromptThisWindow = true;
           opts.onChunk("status", "claude is asking a question on startup — answer it to continue");
         }
+        // The window closed while an iteration was mid-flight (its awaits), so the
+        // in-loop flush never ran: report the dialogs the tracker still holds now.
+        // A found session file proves claude got past every dialog; on a timeout
+        // only one seen ABSENT on the latest poll counts as confirmed.
+        const closing = bootFoundJsonl ? startupConfirm.flushConfirmed() : startupConfirm.flushAbsent();
+        for (const line of closing) opts.onChunk("status", line);
       } catch { /* never let the boot poller crash the spawn */ }
+      finally {
+        // Every exit (window closed, session gone or superseded, a throw).
+        consentPollerDone = true;
+        releaseBootToken();
+      }
     })();
 
     // Wait for the JSONL, re-arming for another full window whenever a startup
@@ -9316,11 +10911,23 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
     // resolves any pending prompt, so without this guard a window that *had*
     // seen a prompt would arm one more full BOOT_TIMEOUT_MS before the cleanup
     // branch runs.
+    //
+    // It also re-arms while the pane shows claude WORKING (`bootPaneProgress`):
+    // claude writes the file only after its SessionStart and first
+    // UserPromptSubmit hooks finish, and slow user-level hooks can take longer
+    // than one window on a perfectly healthy session. Bounded by
+    // `CLAUDE_BOOT_WORKING_MAX_MS` from the start of the wait.
     let found = false;
+    const bootWaitStartedAt = Date.now();
+    const workingMaxMs = bootWorkingMaxOverrideMs ?? CLAUDE_BOOT_WORKING_MAX_MS;
+    /** The last "still working" status line sent, so each stage is announced once. */
+    let lastWorkingNote: string | null = null;
+    /** True when the wait gave up at the working cap with claude still busy. */
+    let gaveUpWhileWorking = false;
     for (;;) {
       sawStartupPromptThisWindow = false;
       found = await waitForJsonlAt(jsonlPath, BOOT_TIMEOUT_MS);
-      if (found) break;
+      if (found) { bootFoundJsonl = true; break; }
       // Re-arm while the deferred-paste flow hasn't settled, exactly like an
       // unanswered startup prompt: on the deferred path the JSONL only
       // appears AFTER the paste submits, so this window is measuring paste
@@ -9332,10 +10939,47 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
         sawStartupPromptThisWindow
         || activeTmuxPromptsForTask(opts.taskId).length > 0
         || !deferredPasteSettled;
-      if (blockedOnUser && (await tmux(["has-session", "-t", "=" + sessionName])).ok) continue;
-      break;
+      // A replaced session's wait must not re-arm on the new session's dialogs
+      // (same tmux name), nor go on to kill it below.
+      if (sessions.get(opts.taskId) !== state) break;
+      if (!(await tmux(["has-session", "-t", "=" + sessionName])).ok) break;
+      if (blockedOnUser) continue;
+      const progress = bootPaneProgress((await tmux(["capture-pane", "-p", "-t", sessionName])).stdout);
+      // The capture awaited: re-check the session is still this boot's.
+      if (sessions.get(opts.taskId) !== state) break;
+      if (!progress.working) break;
+      if (Date.now() - bootWaitStartedAt >= workingMaxMs) {
+        gaveUpWhileWorking = true;
+        break;
+      }
+      const note = progress.hook
+        ? `claude is still running its ${progress.hook} hook — waiting for its session file`
+        : "claude is still busy starting up — waiting for its session file";
+      if (note !== lastWorkingNote) {
+        lastWorkingNote = note;
+        opts.onChunk("status", note);
+      }
     }
     bootSettled = true;
+    // Superseded (a respawn or teardown replaced this session, or a respawn is
+    // between its pre-kill and taking the entry over): the tmux name belongs to
+    // the new one, so kill nothing and record nothing. Settle this boot's own
+    // queued turns so their promises don't hang.
+    const superseded = (): boolean =>
+      sessions.get(opts.taskId) !== state || claudeSpawnsInFlight.has(opts.taskId);
+    const settleSuperseded = (): void => {
+      const err = new Error("jsonl-discovery-timeout");
+      state.pendingEndTurn = null;
+      for (const slot of state.turnQueue.splice(0)) slot.reject?.(err);
+    };
+    if (!found && superseded()) {
+      settleSuperseded();
+      return;
+    }
+    if (found && sessions.get(opts.taskId) !== state) {
+      settleSuperseded();
+      return;
+    }
     if (!found) {
       const stillAlive = (await tmux(["has-session", "-t", "=" + sessionName])).ok;
       // Capture whatever claude actually printed inside the pane so the user
@@ -9345,9 +10989,12 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
         ? (await tmux(["capture-pane", "-p", "-t", sessionName, "-S", "-200"])).stdout
         : "";
       const pane = paneRaw.trim() || "(empty — claude has not drawn any TUI output yet)";
-      const detail = stillAlive
-        ? `claude is up but hasn't written its JSONL yet after ${(BOOT_TIMEOUT_MS / 1000) | 0}s — pane content below`
-        : "claude exited before writing its JSONL — check `tmux` / `claude` are installed and you can run `claude` interactively in this cwd";
+      const waitedS = ((Date.now() - bootWaitStartedAt) / 1000) | 0;
+      const detail = !stillAlive
+        ? "claude exited before writing its JSONL — check `tmux` / `claude` are installed and you can run `claude` interactively in this cwd"
+        : gaveUpWhileWorking
+        ? `claude is still working but hasn't written its JSONL after ${waitedS}s (the most a busy startup is given) — pane content below`
+        : `claude is up but hasn't written its JSONL yet after ${waitedS}s — pane content below`;
       // `attachTailer` never ran, so the deferred breadcrumb would otherwise be
       // dropped: a launch whose pre-launch stages were slow and then timed out
       // is exactly the one worth naming. Three-stage form — there is no
@@ -9355,9 +11002,16 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
       reportSlowLaunch();
       opts.onChunk("stderr", `claude session JSONL never appeared: ${detail}`);
       opts.onChunk("stderr", `expected at: ${jsonlPath}`);
-      opts.onChunk("stderr", `--- tmux pane ---\n${pane}\n--- end pane ---`);
+      // A code typed into claude's OAuth prompt can be on the pane: mask it.
+      opts.onChunk("stderr", `--- tmux pane ---\n${redactPaneSecrets(pane)}\n--- end pane ---`);
+      // The captures above awaited: a respawn may have taken the name since.
+      // Re-checked with no await before the kill, which is sent at once.
+      if (superseded()) {
+        settleSuperseded();
+        return;
+      }
       await killTaskSession(opts.taskId);
-      sessions.delete(opts.taskId);
+      if (sessions.get(opts.taskId) === state) sessions.delete(opts.taskId);
       // Reject every queued turn so all dependent promises settle. Drop any
       // staged end_turn — without claude's JSONL we can't confirm it, and
       // letting it fire later would emit a "turn complete" for a turn that
@@ -9367,6 +11021,10 @@ export async function spawnClaudeViaTmux(opts: ClaudeLaunchOptions): Promise<Spa
       for (const slot of state.turnQueue.splice(0)) slot.reject?.(err);
       return;
     }
+    // The session file exists: only now may the run record its session id (a
+    // boot that never wrote one must leave no id behind — a later `--resume`
+    // of it makes claude exit 1).
+    try { opts.onSessionFileReady?.(opts.sessionId); } catch { /* a stamp failure never fails the boot */ }
     const { watcherMs } = await attachTailer(state);
     // Disposed (Stop/delete/respawn) while the watcher seeded: the session is
     // gone, so announce nothing about it.
@@ -9444,7 +11102,7 @@ export async function reattachSession(opts: ReattachOptions): Promise<SpawnedAge
   // runs in `finally`, so a throw or the `null` early return can't leak it.
   const endLagLabel = beginLagLabel(`reattach session · task ${opts.taskId}`, {
     taskId: opts.taskId,
-    runId: tasks.get(opts.taskId)?.runId ?? undefined,
+    runId: (await tasks.get(opts.taskId))?.runId ?? undefined,
   });
   try {
     return await reattachSessionBody(opts);
@@ -9483,6 +11141,8 @@ async function reattachSessionBody(opts: ReattachOptions): Promise<SpawnedAgent 
   // Conservatively assume not (bypassEnabled defaults to false) — cycling
   // to bypass after a restart needs a respawn (claude requires the flag
   // at launch anyway).
+  const reattachRunId = (await tasks.get(opts.taskId))?.runId ?? null;
+  const reattachRunLineUuids = reattachRunId ? await runs.seenLineUuidsForRun(reattachRunId) : new Set<string>();
   const state = makeSessionState({
     taskId: opts.taskId,
     sessionName,
@@ -9496,10 +11156,7 @@ async function reattachSessionBody(opts: ReattachOptions): Promise<SpawnedAgent 
     // Empty when this task has no run row yet — not `undefined`, which would
     // stage every historical end_turn. Imported uuids live on the seed run,
     // so they are absent from this set.
-    currentRunLineUuids: (() => {
-      const runId = tasks.get(opts.taskId)?.runId ?? null;
-      return runId ? runs.seenLineUuidsForRun(runId) : new Set<string>();
-    })(),
+    currentRunLineUuids: reattachRunLineUuids,
     onEndOfTurn: () => resolveDone?.(0),
     // Seed the chip-suppression baseline from the task's mode so the
     // offset-0 JSONL replay doesn't re-announce a mode the prior process
@@ -10754,11 +12411,42 @@ export function cycleToMode(taskId: string, targetAgetorMode: string): Promise<C
   return run;
 }
 
+/** Kill a task's tmux session ONLY if no terminal client is currently attached
+ *  to it. Uses tmux's server-side format `if-shell -F` (no shell spawned) so
+ *  the `session_attached == 0` check and `kill-session` execute atomically
+ *  inside the tmux server, closing any race between probing and killing.
+ *  Returns `false` if the session stayed alive because a client attached. */
+export async function killTaskSessionIfUnattached(taskId: string): Promise<boolean> {
+  const before = await probeSessionActivity(taskId);
+  if (before?.attached) return false;
+  const name = sessionNameFor(taskId);
+  await tmux([
+    "if-shell", "-F", "-t", `=${name}:`,
+    "#{==:#{session_attached},0}",
+    `kill-session -t =${name}`,
+  ]);
+  // Only a session tmux confirms is gone counts as killed (`sessionLiveness`'s
+  // exact-name `has-session`). Alive (a client attached, or the kill failed)
+  // and unreachable (a probe failure says nothing) keep the in-memory state
+  // so the next sweep can retry.
+  return (await sessionLiveness(name)) === "gone";
+}
+
 /**
  * Tear down per-task state for `taskId` and kill the tmux session. Used by
- * deleteTask and reconcileOrphans.
+ * deleteTask, reconcileOrphans, and hibernation. When `opts.skipIfAttached`
+ * is true (hibernation / idle reaping), the kill is conditional on the session
+ * still being unattached so an attached user terminal can never be killed;
+ * returns `false` (leaving in-memory state intact) if a client is attached.
  */
-export async function dropSession(taskId: string): Promise<void> {
+export async function dropSession(
+  taskId: string,
+  opts?: { skipIfAttached?: boolean },
+): Promise<boolean> {
+  if (opts?.skipIfAttached) {
+    const killed = await killTaskSessionIfUnattached(taskId);
+    if (!killed) return false;
+  }
   const state = sessions.get(taskId);
   if (state) {
     // `orphanSubagents: true` — this task's session is being torn down for
@@ -10772,9 +12460,12 @@ export async function dropSession(taskId: string): Promise<void> {
     // reattached). Without this the boot-armed watcher outlives the task it
     // belongs to, polling a directory that delete/archive is about to remove.
     detachWatcherFor(taskId);
-    orphanRunningSubagents(taskId);
+    await orphanRunningSubagents(taskId);
   }
-  await killTaskSession(taskId);
+  if (!opts?.skipIfAttached) {
+    await killTaskSession(taskId);
+  }
+  return true;
 }
 
 /**
@@ -10819,7 +12510,7 @@ function disposeSessionState(state: SessionState | undefined, orphanSubagents = 
   state.pollTimer = null;
   if (state.scrapeTimer) clearInterval(state.scrapeTimer);
   state.scrapeTimer = null;
-  if (state.deathTimer) clearInterval(state.deathTimer);
+  if (state.deathTimer) state.deathTimer.stop();
   state.deathTimer = null;
   clearContinuationWatchdog(state);
   state.scrapeLastFingerprint = null;
@@ -10829,7 +12520,12 @@ function disposeSessionState(state: SessionState | undefined, orphanSubagents = 
   // this stops us TAILING the subagent files, never the agent itself.
   state.subagentWatcher?.detach();
   state.subagentWatcher = null;
-  if (orphanSubagents) orphanRunningSubagents(state.taskId);
+  // Sync context (session teardown): detached, nothing after it depends on the flip.
+  if (orphanSubagents) {
+    void orphanRunningSubagents(state.taskId).catch((e: unknown) => {
+      console.error(`[claude-tmux] orphaning subagents failed for task ${state.taskId}:`, e);
+    });
+  }
   state.onEndOfTurn = null;
   state.pendingEndTurn = null;
   state.lastLocalCommandName = null;
@@ -10925,6 +12621,27 @@ let beforeSendTurnFlushHook: ((taskId: string) => void) | null = null;
 // dispatch logic against a real temp JSONL file without going through
 // tmux. Not part of the public surface.
 export const __forTest = {
+  /** How many of the boots `claudeBootsInFlight` counts belong to `taskId`.
+   *  The process-wide count also holds other tests' boots, which can settle
+   *  at any moment, so a test asserts on its own task's. */
+  bootsInFlightForTask(taskId: string): number {
+    let n = 0;
+    for (const t of bootsInFlight.values()) if (t === taskId) n++;
+    return n;
+  },
+  /** Count a spawn of `taskId` as in flight (between its pre-kill and taking
+   *  the session entry over) until the returned release runs. */
+  holdSpawnInFlight(taskId: string): () => void {
+    claudeSpawnsInFlight.set(taskId, (claudeSpawnsInFlight.get(taskId) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const left = (claudeSpawnsInFlight.get(taskId) ?? 1) - 1;
+      if (left > 0) claudeSpawnsInFlight.set(taskId, left);
+      else claudeSpawnsInFlight.delete(taskId);
+    };
+  },
   /** Register a synthetic session keyed on taskId, returning the queue
    *  + offset surface for assertions. */
   installSession(taskId: string, jsonlPath: string): SessionState {
@@ -10980,6 +12697,7 @@ export const __forTest = {
   matchNumberedModal,
   matchYesNoModal,
   matchStartupConsentDialog,
+  bootPaneProgress,
   clearedStabilityGate,
   /** Footer regex behind `matchNumberedModal`'s `confirmKey: "s"` — exposed
    *  so the scraper test suite can assert the pattern directly (positive/
@@ -11064,6 +12782,14 @@ export const __forTest = {
    *  testable without a live boot. */
   startupConfirmDecision,
   createStartupConfirmTracker,
+  startupDialogIdentity,
+  startupDialogOnPane,
+  matchAddDirFamily,
+  planConfirmArrows,
+  identityOf,
+  needsStrictStability,
+  STARTUP_DIALOG_ARM_MS,
+  STARTUP_DIALOG_SIGHTING_GRACE_MS,
   confirmStartupDialog,
   STARTUP_CONFIRM_KEY_GAP_MS,
   STARTUP_CONFIRM_RETRY_MS,

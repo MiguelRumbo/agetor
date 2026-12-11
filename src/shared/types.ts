@@ -1,4 +1,6 @@
+import { ANTIGRAVITY_GOOGLE_DEFAULT_MODE, antigravityDefaultMode, antigravitySignInClass } from "./antigravity-gate.ts";
 import { OPENCODE_DEFAULT_MODEL } from "./opencode.ts";
+import type { DictationErrorCode, DictationModelId } from "./dictation.ts";
 
 export type ColumnId = "backlog" | "ready" | "running" | "blocked" | "review" | "done";
 
@@ -317,13 +319,16 @@ export const OPENCODE_SERVER_MODES = ["shared", "standalone"] as const satisfies
  * CLI is found installed (`docs/plans/add-opencode-harness.md` D-14, G8). A
  * manual Off afterwards sticks — `src/bun/harness-auto-enable.ts` records
  * each row in `harness_auto_enabled` the first time it acts on it.
- * claude-code, antigravity and copilot are absent because they already ship enabled.
+ * claude-code and copilot are absent because they already ship enabled.
+ * antigravity's row is stored off (migration 098) and turns on here like the
+ * others (docs/architecture/harness-antigravity.md).
  */
 export const AUTO_ENABLE_KINDS: ReadonlySet<AgentKind> = new Set<AgentKind>([
   "codex",
   "cursor",
   "gemini",
   "fx",
+  "antigravity",
   "opencode",
 ]);
 
@@ -394,7 +399,8 @@ export interface Harness {
    *  the home-derived block. Power-user surface. */
   env: Record<string, string>;
   /** Soft-delete flag. Disabled harnesses are hidden from the New Task
-   *  picker, the default-harness selector, and the window topbar, but the
+   *  picker, the default-harness selector, and the app bar's Harnesses button
+   *  and panel, but the
    *  row stays in the DB so historical `tasks.agent = <id>` references
    *  keep resolving. The orchestrator refuses to start new runs on a
    *  disabled harness; in-flight runs are unaffected. Built-ins are
@@ -407,6 +413,12 @@ export interface Harness {
    *  `session/new`/`resume`/`load`). Absent ⇒ on; meaningless for other
    *  kinds. */
   profileMcpServers?: boolean;
+  /** antigravity only: the sign-in class (`google-account` | `api-key` |
+   *  `enterprise`). RESPONSE-ONLY and server-derived from `home` + `env` on every
+   *  harness response (`antigravitySignInClass`); a request that sends it is
+   *  ignored. It decides how the account signs in and which mode a task with no
+   *  stored mode runs in. Absent for every other kind. */
+  antigravitySignIn?: "google-account" | "api-key" | "enterprise";
 }
 
 /** Kinds a harness stack supports in v1 (`docs/architecture/harness-stacks.md`).
@@ -878,7 +890,7 @@ export interface AgentProfile {
   harness: string; // harness id (Task.agent semantics)
   model: string;
   effort: string | null;
-  mode: string | null; // null ⇒ defaultModeFor(kind) at spawn
+  mode: string | null; // null ⇒ defaultModeForHarness(harness) at spawn
   /** Speed tier (`supportedSpeeds` in `./speed.ts` says which tiers a
    *  kind/model offers). Stored in `agent_profiles.speed` (migration 072). */
   speed: Speed;
@@ -967,8 +979,8 @@ export interface PipelineStep {
   agentProfileId: string | null;
   /** Canvas coordinates in the React Flow editor. Purely presentational. */
   position: { x: number; y: number };
-  /** Agent profiles this step's agent may delegate to as subagents, plus an
-   *  optional cap on how many it may spawn (`null` = no limit). */
+  /** The personas this step may delegate to (each runs as a helper task), plus
+   *  an optional cap on how many one execution may launch (`null` = no limit). */
   subagents: { profileIds: string[]; cap: number | null };
   /** After this step settles: `"choose"` — the agent's handoff `next` field
    *  picks exactly one outgoing edge (ignored when there's only one edge).
@@ -1158,6 +1170,10 @@ export interface PipelineBlock {
    *  it would launch with, and the Return fields preserve a human decision
    *  across the hold. */
   pending?: PipelinePendingLaunch;
+  /** The block is only a results message that never reached the step: its
+   *  helpers are done, so a Retry sends the message again instead of re-running
+   *  the step. */
+  delivery?: boolean;
 }
 
 /**
@@ -1182,8 +1198,10 @@ export interface PipelineRunSnapshot {
  * `status` is `"blocked"`), `"handoff-missing"` (no `<handoff>` tag at all),
  * `"handoff-invalid"` (a tag whose body didn't parse), `"user-ask"` (the
  * step's task has a pending interaction — the agent is waiting on the user,
- * never a format failure), `"error"` (the run failed), or `"cancelled"` (the
- * run was cancelled or orphaned).
+ * never a format failure), `"error"` (the run failed), `"cancelled"` (the
+ * run was cancelled or orphaned), or `"delegate"` (no valid handoff, but a
+ * valid `<delegate>` block asking for helpers — the execution stays active
+ * until their results are delivered).
  */
 export type StepResponseKind =
   | "handoff"
@@ -1192,7 +1210,33 @@ export type StepResponseKind =
   | "handoff-invalid"
   | "user-ask"
   | "error"
-  | "cancelled";
+  | "cancelled"
+  | "delegate";
+
+/** One piece of work a step asks to hand to a helper: the persona (a profile
+ *  id or name from the step's subagent list), what to do, and optional
+ *  background. */
+export interface DelegationRequest { persona: string; task: string; context?: string }
+
+/** One helper launched for a step execution. `taskId` is the hidden helper
+ *  task (`Task.helperOfTaskId` points back at the step task); `summary`,
+ *  `artifacts` and `openQuestions` come from its handoff and are untrusted
+ *  agent output. */
+export interface DelegationHelper {
+  taskId: string; profileId: string; persona: string; task: string;
+  status: "running" | "succeeded" | "failed" | "cancelled";
+  summary?: string; artifacts?: string[]; openQuestions?: string[]; error?: string;
+}
+
+/** One batch of helpers a step asked for at once, by tool call (`"mcp"`) or by
+ *  `<delegate>` text block (`"block"`). `nonce` fences the helpers' untrusted
+ *  output in the results message; `deliveredAt` stays null until that message
+ *  reached the step. */
+export interface DelegationRound {
+  seq: number; requestedAt: number; source: "mcp" | "block"; nonce: string;
+  helpers: DelegationHelper[]; rejected: { persona: string; reason: string }[];
+  deliveredAt: number | null;
+}
 
 /**
  * Records the single automatic follow-up the runner sends to a step whose
@@ -1270,6 +1314,10 @@ export interface PipelineStepRecord {
    *  any — one reminder max per execution (see {@link
    *  PipelineStepReminder}). Optional/additive. */
   reminder?: PipelineStepReminder | null;
+  /** The helper rounds this execution asked for, oldest first (see {@link
+   *  DelegationRound}). Optional/additive: absent when the execution never
+   *  delegated. */
+  delegations?: DelegationRound[];
   /** Id of the run whose final response supplied the handoff this execution
    *  used (`null`: none supplied one, a manual advance, or a record written
    *  before this field existed). Optional/additive. */
@@ -1572,8 +1620,8 @@ export interface QuotaMeter {
 }
 
 /**
- * Normalized per-harness usage/quota snapshot, as surfaced by the topbar
- * usage tracker (`GET /usage`, `harness_usage` AppEvent). Distinct from
+ * Normalized per-harness usage/quota snapshot, as surfaced by the app bar's
+ * Harnesses button and panel (`GET /usage`, `harness_usage` AppEvent). Distinct from
  * `HarnessUsage` above — that type is task-count blast radius for the
  * disable-confirmation dialog and is unrelated to this feature.
  *
@@ -2153,6 +2201,67 @@ export interface TaskRepositoryInput {
   baseRef?: string;
 }
 
+/**
+ * `GET /tasks?archived=` — which tasks the list returns by archive state.
+ * `include` (the default when the param is absent) returns every task, as the
+ * route always did; `exclude` returns only unarchived tasks; `only` returns
+ * only archived ones. `keep=<id>,<id>` names tasks returned regardless of
+ * this filter. The 2 s board poll and the TUI ask for `exclude`, so a DB with
+ * thousands of archived tasks isn't re-serialized and re-parsed every tick
+ * (docs/architecture/core-responsiveness.md).
+ */
+export type TaskListArchived = "include" | "exclude" | "only";
+export const TASK_LIST_ARCHIVED_VALUES: readonly TaskListArchived[] = ["include", "exclude", "only"];
+/** Most ids one `GET /tasks?keep=` may name; a longer list is a 400. */
+export const TASK_LIST_KEEP_MAX = 50;
+export interface TaskListOptions {
+  archived?: TaskListArchived;
+  keep?: readonly string[];
+}
+/** The `GET /tasks` path for `opts`, shared by the webview and CLI clients.
+ *  `include` and an empty `keep` add nothing, so the default stays the bare
+ *  `/tasks` older cores understand. */
+export function taskListPath(opts: TaskListOptions = {}): string {
+  const params = new URLSearchParams();
+  if (opts.archived && opts.archived !== "include") params.set("archived", opts.archived);
+  const keep = [...new Set((opts.keep ?? []).filter((id) => id.length > 0))].slice(0, TASK_LIST_KEEP_MAX);
+  if (params.has("archived") && keep.length > 0) params.set("keep", keep.join(","));
+  const qs = params.toString();
+  return qs ? `/tasks?${qs}` : "/tasks";
+}
+
+/**
+ * The in-memory decoration of one task that rides a delta: the four values the
+ * database row cannot carry (`Task.pendingInteractionCount`,
+ * `Task.openTerminalCount`, `Task.runningSubagents`, `Task.stalledSince`). A key
+ * absent from an entry means "unchanged"; an explicit `0` / `null` clears it.
+ * `applyTaskDelta` (`task-delta.ts`) overlays an entry onto the task row.
+ */
+export interface TaskDecorations {
+  pendingInteractions?: number;
+  openTerminals?: number;
+  runningSubagents?: number;
+  stalledSince?: number | null;
+}
+
+/**
+ * `GET /tasks?delta=1[&since=<cursor>]` (docs/architecture/core-responsiveness.md,
+ * "Delta and push"). `cursor` is opaque: send it back as `since` on the next
+ * call. `snapshot: true` means `tasks` is every task passing the filter and the
+ * client replaces its list; otherwise `tasks` holds only the changed rows and
+ * `removedIds` the rows to drop. `decorations` is sparse: tasks whose in-memory
+ * decoration changed since the cursor (every task with a non-default decoration
+ * on a snapshot).
+ */
+export interface TaskDelta {
+  format: "delta";
+  cursor: string;
+  snapshot: boolean;
+  tasks: Task[];
+  removedIds: string[];
+  decorations: Record<string, TaskDecorations>;
+}
+
 export interface Task {
   id: string;
   title: string;
@@ -2304,6 +2413,24 @@ export interface Task {
    * non-step task. Set only at insert time; never patchable.
    */
   pipelineStepId?: string | null;
+  /**
+   * Id of the pipeline **step task** this row is a hidden helper of, or null
+   * for every other task. A helper also carries `pipelineParentId` (so it is
+   * hidden, protected and cascaded like a step) but no `pipelineStepId`.
+   * Set only at insert time; never patchable.
+   */
+  helperOfTaskId?: string | null;
+  /**
+   * The {@link DelegationRound.seq} a helper task was launched in, or null for
+   * a non-helper task. Set only at insert time; never patchable.
+   */
+  helperRound?: number | null;
+  /**
+   * Id of the persona (a profile in the pipeline run's frozen snapshot) a
+   * helper task runs as, or null for a non-helper task. Set only at insert
+   * time; never patchable.
+   */
+  helperProfileId?: string | null;
   /**
    * Per-task failover state for a harness account stack (see
    * {@link TaskHarnessState} and docs/architecture/harness-stacks.md).
@@ -2640,14 +2767,33 @@ export type WorktreeStaleReason = "orphaned" | "archived" | "inactive";
  *  `"inactive"` — 7 days. */
 export const WORKTREE_STALE_AFTER_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
+/** Grace delay after a Claude turn settles (or its last background agent
+ *  finishes) before Agetor automatically hibernates the idle Claude tmux
+ *  session (reclaiming the ~300–600 MB REPL + MCP node process tree). Only
+ *  fires when a resumable `claudeSessionId` is persisted in SQLite and no
+ *  subagents, tool shells, pending interactions, or attached terminals exist;
+ *  the next follow-up transparently relaunches `claude --resume <sessionId>`. */
+export const POST_TURN_HIBERNATE_DELAY_MS = 30 * 1000; // 30 seconds
+
 /** How long a claude session must sit idle (no in-flight turn, no pending
- *  interaction, no session activity) before the idle-session reaper kills its
- *  tmux session to reclaim the REPL's memory. Follow-ups after a reap resume
- *  via `claude --resume` (spawnResumedSession) instead of a live paste. */
-export const IDLE_SESSION_REAP_MS = 30 * 60 * 1000; // 30 minutes
+ *  interaction, no session activity) before the fallback idle-session reaper
+ *  kills its tmux session to reclaim the REPL's memory (covers sessions that
+ *  survived a restart or were skipped while attached / running tool shells). */
+export const IDLE_SESSION_REAP_MS = 10 * 60 * 1000; // 10 minutes
+
+/** Maximum number of idle Claude REPL sessions kept warm in memory at once.
+ *  Older idle sessions beyond this cap (once past `WARM_IDLE_MIN_AGE_MS`) are
+ *  hibernated oldest-first so multi-task workflows don't accumulate gigabytes
+ *  of idle Claude + MCP process trees. */
+export const MAX_WARM_IDLE_CLAUDE_SESSIONS = 3;
+
+/** Minimum idle time before an excess warm Claude REPL can be evicted by the
+ *  `MAX_WARM_IDLE_CLAUDE_SESSIONS` LRU cap, so a freshly finished turn stays
+ *  hot for an immediate follow-up. */
+export const WARM_IDLE_MIN_AGE_MS = 60 * 1000; // 1 minute
 
 /** Cadence of the orchestrator's idle-session reap sweep. */
-export const SESSION_REAP_SWEEP_MS = 5 * 60 * 1000; // 5 minutes
+export const SESSION_REAP_SWEEP_MS = 2 * 60 * 1000; // 2 minutes
 
 /** Cadence of the background per-harness usage/quota poll sweep. */
 export const USAGE_POLL_SWEEP_MS = 10 * 60 * 1000; // 10 minutes
@@ -2666,8 +2812,21 @@ export const USAGE_CRIT_PERCENT = 90;
  *  `USAGE_PROVIDERS` registry in `src/bun/usage/poller.ts` is typed against
  *  this list, so the two can't drift). The webview uses it to decide whether
  *  a chip without a snapshot should say "enable the harness / refresh" vs
- *  "usage tracking isn't supported for this kind yet" (gemini/grok). */
+  *  "usage tracking isn't supported for this kind yet" (gemini/grok).
+ *  Fork (MiguelRumbo): copilot and antigravity are read with the fork's own
+ *  providers (`copilot-usage.ts`, and `antigravity-usage.ts`, which reads the
+ *  token from the Linux keyring). Upstream reads antigravity only through
+ *  `agy usage --json`; that reader is kept in `antigravity-usage-cli.ts` and
+ *  the choice is pending (`docs/sync-upstream-pendientes.md`). */
 export const USAGE_SUPPORTED_KINDS = ["claude-code", "codex", "cursor", "copilot", "antigravity"] as const satisfies readonly AgentKind[];
+
+/** Usage-supported kinds the background sweep (`pollAllUsage`) skips: their
+ *  usage is read only on demand (a Refresh, the Harnesses panel opening, a
+ *  turn settling), because each read spawns the harness's own CLI.
+ *  Fork: empty while the fork's antigravity provider (an HTTP read, not a CLI
+ *  spawn) stays active; upstream puts "antigravity" here. Pending in
+ *  `docs/sync-upstream-pendientes.md`. */
+export const USAGE_ON_DEMAND_KINDS: ReadonlySet<AgentKind> = new Set<AgentKind>([]);
 
 /**
  * A git worktree materialized on disk under `dataDir/worktrees/`, as surfaced
@@ -2716,14 +2875,43 @@ export interface WorktreeInfo {
 }
 
 /**
+ * `POST /tasks/:id/archive` answers 409 with this body when archiving would
+ * discard uncommitted work: a checkout has uncommitted changes or its status
+ * can't be read. Archive removes the task's worktree, so the caller confirms
+ * with the user and retries with `forceWorktree: true`. `repositories` names
+ * each affected repository of a multi-repository task; it is empty for a
+ * single one. Nothing about the task changed when this is returned.
+ */
+export const ARCHIVE_UNCOMMITTED_CHANGES_CODE = "uncommitted-changes";
+export interface ArchiveUncommittedChanges {
+  error: string;
+  code: typeof ARCHIVE_UNCOMMITTED_CHANGES_CODE;
+  repositories: string[];
+}
+/** The confirmation text every client shows before retrying an archive with
+ *  `forceWorktree` (board, CLI). */
+export function describeArchiveUncommittedChanges(repositories: readonly string[]): string {
+  const where = repositories.length === 0
+    ? "This task's worktree has uncommitted changes (or they couldn't be checked)."
+    : `${repositories.length === 1 ? "Repository" : "Repositories"} ${repositories.join(", ")} ${repositories.length === 1 ? "has" : "have"} uncommitted changes (or they couldn't be checked).`;
+  return `${where} Archiving removes the worktree, so they will be permanently discarded. Committed work stays on the task's branch.`;
+}
+/** Whether an API error body is {@link ArchiveUncommittedChanges}. */
+export function isArchiveUncommittedChanges(body: unknown): body is ArchiveUncommittedChanges {
+  return !!body && typeof body === "object"
+    && (body as { code?: unknown }).code === ARCHIVE_UNCOMMITTED_CHANGES_CODE
+    && Array.isArray((body as { repositories?: unknown }).repositories);
+}
+
+/**
  * Outcome of the worktree teardown an archive triggered, as surfaced by
  * `POST /tasks/:id/archive` when the caller passes `awaitTeardown: true`.
  *
  * Archive normally defers teardown onto a per-workdir background queue and
- * responds in milliseconds, so the response carries no outcome at all. The
- * Worktrees page's "Archive & delete" is the one caller that needs to know
- * whether the directory is *actually* gone before it refreshes the list — it
- * opts in, and gets this back.
+ * responds in milliseconds, so the response carries no outcome at all. Two
+ * callers need to know whether the directory is *actually* gone, so they opt
+ * in and get this back: the Worktrees page's "Archive & delete", before it
+ * refreshes the list, and `agetor archive`, which reports it (issue #315).
  *
  * `reason` is only meaningful when `removed` is false:
  * - `"dirty"` — the checkout had uncommitted changes and `forceWorktree` was
@@ -3560,7 +3748,9 @@ export const DEFAULT_MODEL: Record<AgentKind, string> = {
   // zai/glm-5.3-flash) to this value; null-model fx tasks resolve to it at
   // spawn with no data migration.
   "fx": "deepseek/deepseek-v4-flash",
-  "antigravity": "gemini-3.8-flash-high",
+  // Base id; paired with DEFAULT_EFFORT.antigravity ("high") → `gemini-4-neon-high`
+  // via `antigravityModelArg`.
+  "antigravity": "gemini-4-neon",
   // The one sentinel default (see the docblock above): no `-m`.
   "opencode": OPENCODE_DEFAULT_MODEL,
   // Owner decision D3 (docs/plans/github-copilot-harness-grill.md): Copilot's
@@ -3613,8 +3803,8 @@ export const DEFAULT_EFFORT: Record<AgentKind, string> = {
   // other four kinds use, since that would silently change every fx run's
   // cost/latency on the owner's rate-limited free-tier Gateway account.
   "fx": "auto",
-  // Unused, kept for symmetry: effort rides in the antigravity model id and
-  // every MODEL_EFFORT_SUPPORT.antigravity set is empty.
+  // Composed into the `agy --model` suffix by `antigravityModelArg`
+  // (e.g. `gemini-3.8-flash` + `high` → `gemini-3.8-flash-high`).
   "antigravity": "high",
   // OpenCode's variants are per model and discovered (G5, D-6); "auto"
   // ("Model default") passes no variant, so a new task runs exactly as
@@ -4207,6 +4397,126 @@ export function cursorModelArg(
   return fast && spec.fastEfforts?.includes(desiredEffort) ? `${baseId}-fast` : baseId;
 }
 
+/** Curated Antigravity base model spec: one picker row whose effort picker
+ *  maps to the exact suffixed `agy --model` id via {@link antigravityModelArg}. */
+export interface AntigravityModelSpec {
+  label: string;
+  hint?: string;
+  effortIds?: Readonly<Partial<Record<string, string>>>;
+}
+
+export type AntigravityVariantSpec = Pick<AntigravityModelSpec, "effortIds">;
+
+export type AntigravityVariantSpecInput = {
+  effortIds?: Readonly<Partial<Record<string, string>>>;
+};
+
+/**
+ * Curated Antigravity fallback catalog: base models with their effort-suffixed
+ * `agy --model` ids. Live `agy models` discovery groups every `<base>-<effort>`
+ * family dynamically (`parseAntigravityModelList` in `antigravity-catalog.ts`)
+ * and extends or overrides these fallback rows in CLI order.
+ */
+export const ANTIGRAVITY_MODEL_SPECS: Record<string, AntigravityModelSpec> = {
+  "gemini-4-neon": {
+    label: "Gemini 4 Neon",
+    hint: "Gemini 4 Neon, with xhigh, high, medium and low reasoning effort.",
+    effortIds: {
+      xhigh: "gemini-4-neon-xhigh",
+      high: "gemini-4-neon-high",
+      medium: "gemini-4-neon-medium",
+      low: "gemini-4-neon-low",
+    },
+  },
+  "gemini-4-argon": {
+    label: "Gemini 4 Argon",
+    hint: "Gemini 4 Argon. Needs Google AI Ultra or an eligible Gemini Enterprise subscription in Antigravity.",
+    effortIds: {
+      high: "gemini-4-argon-high",
+      medium: "gemini-4-argon-medium",
+      low: "gemini-4-argon-low",
+    },
+  },
+  "gemini-4-carbon": {
+    label: "Gemini 4 Carbon",
+    hint: "Gemini 4 Carbon, with high, medium and low reasoning effort.",
+    effortIds: {
+      high: "gemini-4-carbon-high",
+      medium: "gemini-4-carbon-medium",
+      low: "gemini-4-carbon-low",
+    },
+  },
+  "gemini-4-hydrogen": {
+    label: "Gemini 4 Hydrogen",
+    hint: "Gemini 4 Hydrogen, with xhigh, high, medium and low reasoning effort.",
+    effortIds: {
+      xhigh: "gemini-4-hydrogen-xhigh",
+      high: "gemini-4-hydrogen-high",
+      medium: "gemini-4-hydrogen-medium",
+      low: "gemini-4-hydrogen-low",
+    },
+  },
+  "gemini-3.8-flash": {
+    label: "Gemini 3.8 Flash",
+    hint: "Latest Gemini 3.8 Flash.",
+    effortIds: {
+      high: "gemini-3.8-flash-high",
+      medium: "gemini-3.8-flash-medium",
+      low: "gemini-3.8-flash-low",
+    },
+  },
+  "gemini-3.6-flash": {
+    label: "Gemini 3.6 Flash",
+    hint: "Gemini 3.6 Flash.",
+    effortIds: {
+      high: "gemini-3.6-flash-high",
+      medium: "gemini-3.6-flash-medium",
+      low: "gemini-3.6-flash-low",
+    },
+  },
+  "gemini-3.1-pro": {
+    label: "Gemini 3.1 Pro",
+    hint: "Flagship Gemini 3.1 Pro.",
+    effortIds: {
+      high: "gemini-3.1-pro-high",
+      low: "gemini-3.1-pro-low",
+    },
+  },
+};
+
+/**
+ * Resolve an Antigravity `(model, effort)` pair to the exact `--model` id `agy`
+ * expects. Discovered `effortIds` extend/override curated `ANTIGRAVITY_MODEL_SPECS`
+ * so newly added tiers (e.g. `xhigh`) resolve cleanly; any model with no
+ * resolved effort map — flat legacy ids, effort-less models
+ * (`gemini-pro-orchestrator*`), or unknown ids — passes through verbatim
+ * (mirroring `cursorModelArg`), never inventing an effort suffix.
+ */
+export function antigravityModelArg(
+  model: string,
+  effort: string | null,
+  discovered?: AntigravityVariantSpecInput,
+): string {
+  const curated = ANTIGRAVITY_MODEL_SPECS[model];
+  const effortIds: Record<string, string> = {};
+  for (const [k, v] of Object.entries(curated?.effortIds ?? {})) {
+    if (v) effortIds[k] = v;
+  }
+  for (const [k, v] of Object.entries(discovered?.effortIds ?? {})) {
+    if (v) effortIds[k] = v;
+  }
+  const keys = Object.keys(effortIds);
+  if (keys.length === 0) return model;
+  const desiredEffort =
+    effort && effortIds[effort]
+      ? effort
+      : DEFAULT_EFFORT.antigravity && effortIds[DEFAULT_EFFORT.antigravity]
+        ? DEFAULT_EFFORT.antigravity
+        : keys[0];
+  if (!desiredEffort) return model;
+  return effortIds[desiredEffort] ?? model;
+}
+
 /**
  * Maps the prominent two-way "Code vs Plan" UI toggle onto a concrete mode id
  * per agent. The toggle is the primary mode picker in the UI; the full
@@ -4258,7 +4568,11 @@ export const CODE_PLAN_MODE: Record<AgentKind, { code: string; plan: string }> =
   // has an explicit stored mode. Plan still resolves to "ask" (only
   // pre-approved rules run; everything else surfaces as an approval card).
   "fx": { code: "yolo", plan: "ask" },
-  "antigravity": { code: "auto", plan: "plan" },
+  // Antigravity: Code is the class default (agy's `auto` on a Google account;
+  // `antigravityCodePlanModes` in antigravity-gate.ts resolves it per sign-in
+  // class — an API-key or Enterprise harness runs Full access). This row holds
+  // the Google one. Plan is agy's own plan mode.
+  "antigravity": { code: ANTIGRAVITY_GOOGLE_DEFAULT_MODE, plan: "plan" },
   // OpenCode: Code = the Build agent with `--auto`; Plan = `--agent plan`.
   "opencode": { code: "auto", plan: "plan" },
   // Plan is Copilot's own `--mode plan`; approving the plan switches an
@@ -4600,31 +4914,17 @@ export const MODEL_EFFORT_SUPPORT: Record<AgentKind, Record<string, string[]>> =
     "mistral/mistral-large-4": ["high", "none", "auto"],
     "reflection/beam": ["max", "xhigh", "high", "medium", "low", "auto"],
   },
-  // Effort is encoded in the model-id suffix (<model>-<effort>), and `agy
-  // --effort` accepts only low/medium/high anyway, so the builder never emits
-  // `--effort` (owner D6/D7, docs/plans/add-gemini-4-argon.md). Every set is
-  // empty, so the picker collapses and supportedEfforts() returns [] even for
-  // a discovered-only id (an unknown key falls back to the default model's []).
-  antigravity: {
-    "gemini-4-argon-high": [],
-    "gemini-4-argon-medium": [],
-    "gemini-4-argon-low": [],
-    "gemini-3.8-flash-high": [],
-    "gemini-3.8-flash-medium": [],
-    "gemini-3.8-flash-low": [],
-    "gemini-3.6-flash-high": [],
-    "gemini-3.6-flash-medium": [],
-    "gemini-3.6-flash-low": [],
-    "gemini-3.1-pro-high": [],
-    "gemini-3.1-pro-low": [],
-    "claude-opus-5-5-high": [],
-    "claude-opus-5-5-medium": [],
-    "claude-opus-5-5-low": [],
-    "claude-sonnet-5-5-high": [],
-    "claude-sonnet-5-5-medium": [],
-    "claude-sonnet-5-5-low": [],
-    "gpt-oss-120b-medium": [],
-  },
+  // Antigravity encodes effort in the `agy --model` id suffix (`<base>-<effort>`),
+  // just like Cursor. Curated base rows expose their effort ladders here and
+  // `antigravityModelArg` composes the exact flat id at spawn; discovered-only
+  // families (e.g. the `claude-*` rows `agy models` lists) supply their own
+  // ladders via `parseAntigravityModelList`.
+  antigravity: Object.fromEntries(
+    Object.entries(ANTIGRAVITY_MODEL_SPECS).map(([id, spec]) => [
+      id,
+      spec.effortIds ? Object.keys(spec.effortIds) : [],
+    ]),
+  ),
   // The sentinel accepts no variant (a variant needs a model). Every other
   // OpenCode model is discovered, and `supportedEfforts` answers for it
   // from discovery rather than from this table (D-6).
@@ -4728,7 +5028,7 @@ export function supportedEfforts(
   // one carve-out is a discovered-only base: the cursor probe attaches its
   // variant map (`DiscoveredModel.cursor`) and efforts together, and
   // `cursorModelArg` resolves them through that map.
-  if (agent === "cursor" && model !== null && !(model in MODEL_EFFORT_SUPPORT.cursor) && !hasDiscovered) return [];
+  if ((agent === "cursor" || agent === "antigravity") && model !== null && !(model in MODEL_EFFORT_SUPPORT[agent]) && !hasDiscovered) return [];
   if (agent === "opencode") return opencodeEfforts(model, discoveredEfforts);
   if (hasDiscovered && discoveredEfforts) {
     const fromDiscovery = discoveredEffortOptions(agent, discoveredEfforts, opts?.labels);
@@ -4993,7 +5293,9 @@ export function supportedModes(agent: AgentKind, model: string | null): AgentOpt
  * `null` row (RunPanel's `nullModeFallback`) and its reset on switching a
  * task's agent kind. `createTask` still stores `null` for an unset mode —
  * only resolution at spawn/display time changed — so this function, not a
- * stored value, is the one place "what does null mean" can drift.
+ * stored value, is the one place "what does null mean" can drift. This answers
+ * for a kind; where the harness is known, {@link defaultModeForHarness} answers
+ * for it (antigravity's default depends on its sign-in class).
  *
  * This supersedes the earlier "a stored null still spawns as auto (even for
  * fx)" rule: the owner explicitly asked for fx's hands-off default to
@@ -5005,6 +5307,32 @@ export function supportedModes(agent: AgentKind, model: string | null): AgentOpt
  */
 export function defaultModeFor(kind: AgentKind): string {
   return AGENT_OPTIONS[kind].modes[0]?.id ?? "auto";
+}
+
+/** The mode a stored `null` means on this harness: antigravity's follows the
+ *  sign-in class, every other kind's is {@link defaultModeFor}. It reads
+ *  `env`, so it needs the real values: a harness whose env was redacted for the
+ *  CLI caller must go through `antigravityDefaultMode(h.antigravitySignIn)`
+ *  instead. */
+export function defaultModeForHarness(h: Pick<Harness, "kind" | "home" | "env">): string {
+  return h.kind === "antigravity" ? antigravityDefaultMode(antigravitySignInClass(h)) : defaultModeFor(h.kind);
+}
+
+/** The mode to store when a record moves from one harness to another without
+ *  naming a mode, or null to keep the stored one. A stored "yolo" that was only
+ *  the old harness's default (an Antigravity API-key or Enterprise account, fx)
+ *  must not follow onto an Antigravity account whose default asks, where it
+ *  would run with every permission check off. Only ever tightens: no move
+ *  raises a record to "yolo". Needs real `env` values, like
+ *  {@link defaultModeForHarness}. */
+export function tightenedModeForHarnessMove(
+  mode: string | null,
+  from: Pick<Harness, "kind" | "home" | "env">,
+  to: Pick<Harness, "kind" | "home" | "env">,
+): string | null {
+  if (mode !== "yolo" || to.kind !== "antigravity" || defaultModeForHarness(from) !== "yolo") return null;
+  const next = defaultModeForHarness(to);
+  return next === "yolo" ? null : next;
 }
 
 export const AGENT_OPTIONS: Record<AgentKind, AgentOptions> = {
@@ -5289,36 +5617,20 @@ export const AGENT_OPTIONS: Record<AgentKind, AgentOptions> = {
     efforts: EFFORT_OPTIONS,
   },
   antigravity: {
-    models: [
-      // Gemini 4 Argon (GA 2026-10-13). Ids follow Antigravity's own
-      // <model>-<effort> convention (every known agy id and the cortexkit
-      // registry agree) but are unconfirmed against a live `agy models` on an
-      // Ultra account (owner D3/D4). Ultra / eligible-Enterprise only in
-      // Antigravity; discovery still appends whatever `agy models` really
-      // lists.
-      { id: "gemini-4-argon-high", label: "Gemini 4 Argon (High)", hint: "Gemini 4 Argon with high reasoning effort. Needs Google AI Ultra or an eligible Gemini Enterprise subscription in Antigravity. The id follows Antigravity's naming convention and is unconfirmed — if `agy models` lists it differently, pick that discovered row instead." },
-      { id: "gemini-4-argon-medium", label: "Gemini 4 Argon (Medium)", hint: "Gemini 4 Argon with medium reasoning effort. Needs Google AI Ultra or an eligible Gemini Enterprise subscription in Antigravity. The id follows Antigravity's naming convention and is unconfirmed — if `agy models` lists it differently, pick that discovered row instead." },
-      { id: "gemini-4-argon-low", label: "Gemini 4 Argon (Low)", hint: "Gemini 4 Argon with low reasoning effort. Needs Google AI Ultra or an eligible Gemini Enterprise subscription in Antigravity. The id follows Antigravity's naming convention and is unconfirmed — if `agy models` lists it differently, pick that discovered row instead." },
-      { id: "gemini-3.8-flash-high", label: "Gemini 3.8 Flash (High)", hint: "Latest Gemini 3.8 Flash with high reasoning effort." },
-      { id: "gemini-3.8-flash-medium", label: "Gemini 3.8 Flash (Medium)", hint: "Gemini 3.8 Flash with medium reasoning effort." },
-      { id: "gemini-3.8-flash-low", label: "Gemini 3.8 Flash (Low)", hint: "Fast Gemini 3.8 Flash with low reasoning effort." },
-      { id: "gemini-3.6-flash-high", label: "Gemini 3.6 Flash (High)", hint: "Gemini 3.6 Flash with high reasoning effort." },
-      { id: "gemini-3.6-flash-medium", label: "Gemini 3.6 Flash (Medium)", hint: "Gemini 3.6 Flash with medium reasoning effort." },
-      { id: "gemini-3.6-flash-low", label: "Gemini 3.6 Flash (Low)", hint: "Gemini 3.6 Flash with low reasoning effort." },
-      { id: "gemini-3.1-pro-high", label: "Gemini 3.1 Pro (High)", hint: "Flagship Gemini 3.1 Pro with high reasoning effort." },
-      { id: "gemini-3.1-pro-low", label: "Gemini 3.1 Pro (Low)", hint: "Gemini 3.1 Pro with low reasoning effort." },
-      { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)", hint: "Claude Opus 5.5 with high reasoning effort." },
-      { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)", hint: "Claude Opus 5.5 with medium reasoning effort." },
-      { id: "claude-opus-5-5-low", label: "Claude Opus 5.5 (Low)", hint: "Claude Opus 5.5 with low reasoning effort." },
-      { id: "claude-sonnet-5-5-high", label: "Claude Sonnet 5.5 (High)", hint: "Claude Sonnet 5.5 with high reasoning effort." },
-      { id: "claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5 (Medium)", hint: "Claude Sonnet 5.5 with medium reasoning effort." },
-      { id: "claude-sonnet-5-5-low", label: "Claude Sonnet 5.5 (Low)", hint: "Claude Sonnet 5.5 with low reasoning effort." },
-      { id: "gpt-oss-120b-medium", label: "GPT-OSS 120B (Medium)", hint: "Open weights model with medium reasoning effort." },
-    ],
+    models: Object.entries(ANTIGRAVITY_MODEL_SPECS).map(([id, spec]) => ({
+      id,
+      label: spec.label,
+      ...(spec.hint ? { hint: spec.hint } : {}),
+    })),
+    // Order matters: modes[0] is the kind-wide default (`defaultModeFor`) and
+    // must stay `ANTIGRAVITY_GOOGLE_DEFAULT_MODE`. Every sign-in class is
+    // offered all five.
     modes: [
-      { id: "auto", label: "Auto", hint: "Hands-off — auto-approves all tool permissions (--dangerously-skip-permissions)." },
-      { id: "plan", label: "Plan only", hint: "Plan without making changes (--mode plan)." },
-      { id: "ask", label: "Accept edits", hint: "Auto-accept file edits, ask before executing commands (--mode accept-edits)." },
+      { id: "auto", label: "Auto (sandboxed)", hint: "agy's auto mode: approves edits and safe commands, and asks before irreversible actions." },
+      { id: "ask", label: "Accept edits", hint: "agy's accept-edits mode: file edits are accepted, everything else asks you." },
+      { id: "askAll", label: "Ask everything", hint: "agy's default mode: every tool call asks you first." },
+      { id: "plan", label: "Plan only", hint: "agy's plan mode: plan without making changes." },
+      { id: "yolo", label: "Full access", hint: "Skips every permission (--dangerously-skip-permissions)." },
     ],
     efforts: EFFORT_OPTIONS,
   },
@@ -5433,7 +5745,7 @@ export interface Run {
   fxSessionId: string | null;
   /**
    * Antigravity CLI's own conversation id — DISCOVERED from the `init` event's
-   * `conversation_id`. Captured by the antigravity-tmux driver and persisted
+   * `conversation_id`. Captured by the antigravity-acp driver (the `session/new` sessionId) and persisted
    * for `--conversation` on follow-up turns. NULL for every other agent kind.
    */
   antigravitySessionId?: string | null;
@@ -6227,6 +6539,19 @@ export const EVENTS_PAGE_MAX_BYTES = 2 * 1024 * 1024;
  */
 export const MIN_REPLAY_EVENTS = 20;
 
+/**
+ * Smallest `maxBytes` a client may ask the event routes for (`GET /tasks/:id/events` replay and
+ * `GET /tasks/:id/events/page`). Smaller asks are raised to it. The largest is the route's own budget
+ * (`EVENTS_REPLAY_MAX_BYTES` / `EVENTS_PAGE_MAX_BYTES`). With no `maxBytes` the routes behave exactly as before.
+ */
+export const EVENTS_MAX_BYTES_FLOOR = 64 * 1024;
+
+/** The first-load size the phone asks for (docs/specs/remote-readiness-spec.md "Small first loads"). */
+export const EVENTS_FIRST_LOAD_BYTES = 256 * 1024;
+
+/** Tool results longer than this reach a phone cut, with a fetch-by-event-id for the full text. */
+export const PHONE_TOOL_RESULT_BYTES = 16 * 1024;
+
 /** Max number of events the run panel keeps in webview memory for one task.
  *  When live streaming pushes past this, the oldest events are trimmed and the
  *  "Load earlier" affordance re-appears. */
@@ -6371,10 +6696,14 @@ export type SubagentStatus =
  * (`"opencode_subagent"` — id = the child's `ses_…` id, sourcePath =
  * `opencode-session:<child>`, events filled from `session export` when a
  * turn ends, never left `running` past settle; the Claude watcher skips
- * these rows); and a GitHub Copilot CLI subagent (`"copilot_subagent"` —
+ * these rows); a GitHub Copilot CLI subagent (`"copilot_subagent"` —
  * reported inline in the copilot run's own JSONL log, persisted by the
  * orchestrator's copilot sink, no source file of its own; never seeded or
- * tailed by the Claude subagent watcher).
+ * tailed by the Claude subagent watcher); and an Antigravity subagent
+ * (`"antigravity_subagent"` — an `invoke_subagent` launch reported by the
+ * antigravity driver, persisted by the orchestrator, no source file of its
+ * own and no child output, because `agy` sends none; never seeded or tailed
+ * by the Claude subagent watcher).
  */
 export interface Subagent {
   /** Claude's agentId — the basename of `subagents/agent-<id>.jsonl`. */
@@ -6382,7 +6711,15 @@ export interface Subagent {
   taskId: string;
   /** Parent run that was in flight when this subagent was spawned. */
   runId: string | null;
-  parentKind: "subagent" | "bg_session" | "workflow" | "workflow_agent" | "monitor" | "opencode_subagent" | "copilot_subagent";
+  parentKind:
+    | "subagent"
+    | "bg_session"
+    | "workflow"
+    | "workflow_agent"
+    | "monitor"
+    | "opencode_subagent"
+    | "copilot_subagent"
+    | "antigravity_subagent";
   /** Registered subagent type, e.g. "Explore" / "general-purpose". */
   agentType: string | null;
   /** Short human label from the spawning Agent tool call. */
@@ -6660,6 +6997,20 @@ export type GlobalEvent =
       taskId: string;
       runId: string;
       ts: number;
+    }
+  | {
+      /**
+       * The task list changed (a revision moved, or an in-memory decoration:
+       * open terminals, pending interactions, stall mark). Throttled (leading
+       * edge, then at most one per 250 ms) and coalesced; it carries no task data
+       * and no id. A client fetches `GET /tasks?delta=1&since=<its cursor>` on
+       * receipt. `cursor` is the server's current cursor (the format
+       * `GET /tasks?delta=1` returns), so a client may skip the fetch when it
+       * already holds it. Live-only, never replayed.
+       */
+      kind: "tasks-changed";
+      cursor: string;
+      ts: number;
     };
 
 /**
@@ -6759,15 +7110,35 @@ export interface BackgroundStatus {
   remoteAccess: boolean;
 }
 
-/** `GET /remote-access`. Remote access is a preview: nothing pairs yet. */
-export interface RemoteAccessStatus {
+/** The remote-access switch alone (`background.ts` reads it from the preference). */
+export interface RemoteAccessSwitch {
   enabled: boolean;
   preview: true;
+}
+
+/** `GET /remote-access`: the switch and what the Companion gateway is doing (docs/architecture/remote-gateway.md). */
+export interface RemoteAccessStatus extends RemoteAccessSwitch {
+  /** Whether this build ships the Companion. When false every other field below is empty. */
+  companion: boolean;
+  relay: { url: string | null; state: "off" | "unconfigured" | "connecting" | "up" | "down" };
+  devices: { trusted: number; untrusted: number };
+  /** The D11 warning when the API is bound beyond loopback, else null. */
+  bindWarning: string | null;
+  /** The Mac's name as phones show it. */
+  macName: string;
+  attachedTerminals: Array<{ taskId: string; deviceId: string; deviceName: string; since: number }>;
+  auditHead: { seq: number; hash: string } | null;
 }
 
 /** `preferences` key holding the remote-access switch; stored "on" | "off".
  *  Only the native Remote Access… box may turn it on (plan §3.5). */
 export const REMOTE_ACCESS_PREF_KEY = "remoteAccess";
+
+/** The webview targets of the native menu bar (`src/bun/app-menu.ts`): the
+ *  "Settings…" item and the "Go" menu. The menu item ids are
+ *  `webview:<action>`; both sides validate against this list. */
+export const APP_MENU_ACTIONS = ["settings", "pipelines", "worktrees", "git", "import-sessions"] as const;
+export type AppMenuAction = (typeof APP_MENU_ACTIONS)[number];
 
 /**
  * App-level events the webview subscribes to over `GET /app/events`. Used
@@ -6784,9 +7155,16 @@ export const REMOTE_ACCESS_PREF_KEY = "remoteAccess";
  *                  §3.6).
  *   open_task    — a native notification deep-link (`agetor://task/<id>`)
  *                  was clicked. Webview opens that task's RunPanel.
+ *   menu_action  — a webview-targeted native menu item was clicked (Settings…
+ *                  or an item of the Go menu, `src/bun/app-menu.ts`). The
+ *                  event carries only the action id (`AppMenuAction`); the
+ *                  webview's `runMenuAction` opens the target. With no
+ *                  client attached the core parks it for 10 s and the next
+ *                  `/app/events` client receives it (`pending-open.ts`).
  *   harness_usage — the background usage poller (or a force-refresh) produced
  *                  a fresh `HarnessQuota` snapshot for one harness. Webview
- *                  updates that harness's topbar chip in place.
+ *                  updates that harness's row in the app bar's Harnesses panel
+ *                  (and the button's meter) in place.
  *   agent_models_changed — the model-discovery scheduler re-probed one or
  *                  more harnesses' CLI model catalogs and at least one list
  *                  changed. Webview refetches `GET /agent-models/harnesses`.
@@ -6806,6 +7184,25 @@ export const REMOTE_ACCESS_PREF_KEY = "remoteAccess";
  */
 export type AppEvent =
   | {
+      /** A phone attached to (or detached from) a task's tmux session (docs/specs/remote-readiness-spec.md "Terminal"). The run panel shows "Phone attached to <task>" with a Detach button while one is attached. */
+      type: "phone_terminal";
+      taskId: string;
+      deviceId: string;
+      /** The cleaned device name, at most 40 characters. */
+      deviceName: string;
+      attached: boolean;
+      since: number;
+      ts: number;
+    }
+  | {
+      /** A remote action a phone took, for the Mac's toast ("Plan approved from Ana's iPhone") and the Settings activity refresh. */
+      type: "remote_action";
+      taskId: string | null;
+      deviceName: string;
+      action: "plan-approved" | "card-allowed" | "gate-decided" | "auto-mode-approved" | "terminal-attached" | "device-paired" | "device-revoked";
+      ts: number;
+    }
+  | {
       type: "quit_request";
       runningRunCount: number;
       runningTaskTitles: string[];
@@ -6821,6 +7218,11 @@ export type AppEvent =
   | {
       type: "open_task";
       taskId: string;
+      ts: number;
+    }
+  | {
+      type: "menu_action";
+      action: AppMenuAction;
       ts: number;
     }
   | {
@@ -6870,6 +7272,15 @@ export type AppEvent =
       taskId: string;
       status: "ready" | "failed";
       ts: number;
+    }
+  | {
+      /** A dictation model's download, verification or removal, sent at most 4 times a second while downloading. `error` is set only on `failed`. */
+      type: "dictation_model";
+      modelId: DictationModelId;
+      phase: "downloading" | "verifying" | "ready" | "cancelled" | "removed" | "failed";
+      receivedBytes: number;
+      totalBytes: number;
+      error?: DictationErrorCode;
     };
 
 /**
@@ -7458,3 +7869,14 @@ export interface UsageReport {
   groups?: UsageGroup[];
   items?: RunUsage[];
 }
+/**
+ * Body of `POST /tmux-prompts/:id/answer`: EXACTLY one member, which the type
+ * enforces (the others are `never`) and the route re-checks for untyped
+ * callers. `enter` only on an `answerKind: "enter"` card, `code` only on an
+ * `answerKind: "code"` card (one line, at most 512 characters).
+ */
+export type TmuxPromptAnswerBody =
+  | { key: string; reject?: never; enter?: never; code?: never }
+  | { reject: true; key?: never; enter?: never; code?: never }
+  | { enter: true; key?: never; reject?: never; code?: never }
+  | { code: string; key?: never; reject?: never; enter?: never };

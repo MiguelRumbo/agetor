@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/tmux/ssh stubs and macOS paths).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,41 +37,41 @@ const { DEFAULT_MODEL, AGENT_OPTIONS } = await import("../shared/types.ts");
 // claudeModelIdFromArg (src/bun/agents.ts)
 // ---------------------------------------------------------------------------
 
-test("claudeModelIdFromArg resolves CLAUDE_MODEL_FLAG values back to their agetor ids", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromArg resolves CLAUDE_MODEL_FLAG values back to their agetor ids", () => {
   expect(claudeModelIdFromArg("claude-opus-5")).toBe("opus-5");
   expect(claudeModelIdFromArg("claude-sonnet-4-6")).toBe("sonnet-4.6");
   expect(claudeModelIdFromArg("claude-haiku-4-5")).toBe("haiku-4.5");
   expect(claudeModelIdFromArg("claude-haiku-5-5")).toBe("haiku-5.5");
 });
 
-test("claudeModelIdFromArg resolves the Fable 5.1 / Mythos 5.1 CLAUDE_MODEL_FLAG values back to their agetor ids", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromArg resolves the Fable 5.1 / Mythos 5.1 CLAUDE_MODEL_FLAG values back to their agetor ids", () => {
   expect(claudeModelIdFromArg("claude-fable-5-1")).toBe("fable-5.1");
   expect(claudeModelIdFromArg("claude-mythos-5-1")).toBe("mythos-5.1");
 });
 
-test("claudeModelIdFromArg resolves the Fable 5.2 / Mythos 5.2 CLAUDE_MODEL_FLAG values back to their agetor ids", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromArg resolves the Fable 5.2 / Mythos 5.2 CLAUDE_MODEL_FLAG values back to their agetor ids", () => {
   expect(claudeModelIdFromArg("claude-fable-5-2")).toBe("fable-5.2");
   expect(claudeModelIdFromArg("claude-mythos-5-2")).toBe("mythos-5.2");
 });
 
-test("claudeModelIdFromArg resolves the Opus 5.5 CLAUDE_MODEL_FLAG value back to its agetor id", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromArg resolves the Opus 5.5 CLAUDE_MODEL_FLAG value back to its agetor id", () => {
   expect(claudeModelIdFromArg("claude-opus-5-5")).toBe("opus-5.5");
 });
 
-test("claudeModelIdFromArg resolves the Sonnet 5.5 CLAUDE_MODEL_FLAG value back to its agetor id", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromArg resolves the Sonnet 5.5 CLAUDE_MODEL_FLAG value back to its agetor id", () => {
   expect(claudeModelIdFromArg("claude-sonnet-5-5")).toBe("sonnet-5.5");
 });
 
-test("claudeModelIdFromArg derives the friendly id of a raw claude-* id the table never listed (the rule), dated ids included", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromArg derives the friendly id of a raw claude-* id the table never listed (the rule), dated ids included", () => {
   expect(claudeModelIdFromArg("claude-opus-6")).toBe("opus-6");
   expect(claudeModelIdFromArg("claude-haiku-4-5-20251001")).toBe("haiku-4.5");
 });
 
-test("claudeModelIdFromArg passes a raw claude-* id the rule cannot shape through verbatim", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromArg passes a raw claude-* id the rule cannot shape through verbatim", () => {
   expect(claudeModelIdFromArg("claude-3-5-sonnet-20241022")).toBe("claude-3-5-sonnet-20241022");
 });
 
-test("claudeModelIdFromArg returns null for claude's own aliases and the empty string", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromArg returns null for claude's own aliases and the empty string", () => {
   // "sonnet" / "opus" / "default" map many-to-one onto a model family and
   // can't be inverted losslessly from the arg alone (see the doc comment on
   // claudeModelIdFromArg) — callers must fall back to the stdout display
@@ -84,7 +89,7 @@ test("claudeModelIdFromArg returns null for claude's own aliases and the empty s
 // 2.1.246-era fixture: on claude 2.1.284 the `sonnet` alias resolves to Sonnet
 // 5.5, but the parser follows the stdout display name, not the alias, so the
 // "Sonnet 5" stdout below still (correctly) reads as sonnet-5.
-test("model: an arg-less stdout display name resolves via AGENT_OPTIONS labels (ANSI bold stripped)", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: an arg-less stdout display name resolves via AGENT_OPTIONS labels (ANSI bold stripped)", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "sonnet",
@@ -99,7 +104,7 @@ test("model: an arg-less stdout display name resolves via AGENT_OPTIONS labels (
 // 2.1.246-era fixture: on claude 2.1.280 the `opus` alias resolves to Opus 5.5,
 // but the parser follows the stdout display name, not the alias, so the
 // "Opus 5" stdout below still (correctly) reads as opus-5.
-test("model: 'opus' arg + ANSI-wrapped stdout display name resolves to opus-5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'opus' arg + ANSI-wrapped stdout display name resolves to opus-5", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "opus",
@@ -109,7 +114,7 @@ test("model: 'opus' arg + ANSI-wrapped stdout display name resolves to opus-5", 
   expect(result).toEqual({ kind: "model", id: "opus-5" });
 });
 
-test("model: qualifiers like '(1M context)' and '(default)' are stripped before label matching", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: qualifiers like '(1M context)' and '(default)' are stripped before label matching", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -119,7 +124,7 @@ test("model: qualifiers like '(1M context)' and '(default)' are stripped before 
   expect(result).toEqual({ kind: "model", id: "opus-5" });
 });
 
-test("model: an arg matching CLAUDE_MODEL_FLAG wins over the stdout display name", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: an arg matching CLAUDE_MODEL_FLAG wins over the stdout display name", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "claude-opus-4-8",
@@ -129,7 +134,7 @@ test("model: an arg matching CLAUDE_MODEL_FLAG wins over the stdout display name
   expect(result).toEqual({ kind: "model", id: "opus-4.8" });
 });
 
-test("model: only the FIRST LINE of stdout is matched against 'Set model to …'", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: only the FIRST LINE of stdout is matched against 'Set model to …'", () => {
   // `.` doesn't match `\n`, so matching the full multi-line stdout against
   // `/^Set model to (.+?)(?: and saved\b|$)/` would fail to capture anything
   // once a second line (a note, a caveat) follows the "Set model to" line —
@@ -143,7 +148,7 @@ test("model: only the FIRST LINE of stdout is matched against 'Set model to …'
   expect(result).toEqual({ kind: "model", id: "opus-5" });
 });
 
-test("model: 'Kept model as …' is a real outcome, not a no-op — it's synced like any other", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Kept model as …' is a real outcome, not a no-op — it's synced like any other", () => {
   // This is the drift-correction case: e.g. the Task Details dropdown wrote
   // a new model onto the task row, claude popped "Switch model?", and the
   // user answered "No, go back" — claude's own record of what it actually
@@ -157,7 +162,7 @@ test("model: 'Kept model as …' is a real outcome, not a no-op — it's synced 
   expect(result).toEqual({ kind: "model", id: "opus-4.8", kept: true });
 });
 
-test("model: a display name absent from AGENT_OPTIONS resolves to 'unrepresentable', not null", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: a display name absent from AGENT_OPTIONS resolves to 'unrepresentable', not null", () => {
   // "Opus 6" isn't a curated AGENT_OPTIONS["claude-code"].models[].label
   // (today's list tops out at Opus 5.5) and doesn't start with "claude-", so
   // claudeModelIdFromDisplayName has nothing to match against. This is a
@@ -173,7 +178,7 @@ test("model: a display name absent from AGENT_OPTIONS resolves to 'unrepresentab
   expect(result).toEqual({ kind: "unrepresentable", setting: "model", raw: "Opus 6" });
 });
 
-test("model: a raw claude-<id> stdout display name resolves by the id rule, and one the rule cannot shape passes through verbatim", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: a raw claude-<id> stdout display name resolves by the id rule, and one the rule cannot shape passes through verbatim", () => {
   const rule = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -192,7 +197,7 @@ test("model: a raw claude-<id> stdout display name resolves by the id rule, and 
 
 // --- dynamic model catalog: names and efforts only the CLI knows ---
 
-test("model: a display name the CLI itself reports resolves to its agetor id (longest word-boundary match), curated labels first", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: a display name the CLI itself reports resolves to its agetor id (longest word-boundary match), curated labels first", async () => {
   const discovery = await import("./agent-discovery.ts");
   discovery.__testing.resetForTests();
   discovery.seedDiscoveryCache({ scope: "kind", kind: "claude-code" }, [
@@ -211,7 +216,7 @@ test("model: a display name the CLI itself reports resolves to its agetor id (lo
   }
 });
 
-test("effort: a level the CLI lists for some model is accepted when it passes the charset; others stay unrepresentable", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("effort: a level the CLI lists for some model is accepted when it passes the charset; others stay unrepresentable", async () => {
   const discovery = await import("./agent-discovery.ts");
   const effort = (level: string) =>
     parseClaudeLocalSetting({ setting: "effort", args: "", stdout: `Set effort level to ${level}: something`, viaMirror: false });
@@ -231,7 +236,7 @@ test("effort: a level the CLI lists for some model is accepted when it passes th
 // the opus-5/sonnet-5 "Set model to"/"Kept model as" cases above.
 // ---------------------------------------------------------------------------
 
-test("model: 'Set model to Fable 5.1' resolves to fable-5.1", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Set model to Fable 5.1' resolves to fable-5.1", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -241,7 +246,7 @@ test("model: 'Set model to Fable 5.1' resolves to fable-5.1", () => {
   expect(result).toEqual({ kind: "model", id: "fable-5.1" });
 });
 
-test("model: 'Set model to Fable 5.1' with appended qualifiers still resolves to fable-5.1", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Set model to Fable 5.1' with appended qualifiers still resolves to fable-5.1", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -251,7 +256,7 @@ test("model: 'Set model to Fable 5.1' with appended qualifiers still resolves to
   expect(result).toEqual({ kind: "model", id: "fable-5.1" });
 });
 
-test("model: 'Set model to Mythos 5.1' resolves to mythos-5.1", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Set model to Mythos 5.1' resolves to mythos-5.1", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -261,7 +266,7 @@ test("model: 'Set model to Mythos 5.1' resolves to mythos-5.1", () => {
   expect(result).toEqual({ kind: "model", id: "mythos-5.1" });
 });
 
-test("model: 'Kept model as Fable 5.1' parses as the kept/no-change outcome with id fable-5.1", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Kept model as Fable 5.1' parses as the kept/no-change outcome with id fable-5.1", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -277,7 +282,7 @@ test("model: 'Kept model as Fable 5.1' parses as the kept/no-change outcome with
 // above: claude 2.1.321 made claude-fable-5-2 its default Fable model.
 // ---------------------------------------------------------------------------
 
-test("model: 'Set model to Fable 5.2' resolves to fable-5.2", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Set model to Fable 5.2' resolves to fable-5.2", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -287,7 +292,7 @@ test("model: 'Set model to Fable 5.2' resolves to fable-5.2", () => {
   expect(result).toEqual({ kind: "model", id: "fable-5.2" });
 });
 
-test("model: 'Set model to Fable 5.2' with appended qualifiers still resolves to fable-5.2", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Set model to Fable 5.2' with appended qualifiers still resolves to fable-5.2", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -297,7 +302,7 @@ test("model: 'Set model to Fable 5.2' with appended qualifiers still resolves to
   expect(result).toEqual({ kind: "model", id: "fable-5.2" });
 });
 
-test("model: 'Set model to Mythos 5.2' resolves to mythos-5.2", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Set model to Mythos 5.2' resolves to mythos-5.2", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -307,7 +312,7 @@ test("model: 'Set model to Mythos 5.2' resolves to mythos-5.2", () => {
   expect(result).toEqual({ kind: "model", id: "mythos-5.2" });
 });
 
-test("model: 'Kept model as Fable 5.2' parses as the kept/no-change outcome with id fable-5.2", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Kept model as Fable 5.2' parses as the kept/no-change outcome with id fable-5.2", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -317,7 +322,7 @@ test("model: 'Kept model as Fable 5.2' parses as the kept/no-change outcome with
   expect(result).toEqual({ kind: "model", id: "fable-5.2", kept: true });
 });
 
-test("model: the 5.2 rows do not steal the 5.1 / 5 display names — 'Fable 5.1' and 'Fable 5' still resolve to themselves", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: the 5.2 rows do not steal the 5.1 / 5 display names — 'Fable 5.1' and 'Fable 5' still resolve to themselves", () => {
   // Guards the prefix matcher against rounding 5.1 / 5 up to 5.2 (or 5.1
   // down to 5). Same word-boundary rule the 5.1 label needed.
   for (const [stdout, id] of [
@@ -338,7 +343,7 @@ test("model: the 5.2 rows do not steal the 5.1 / 5 display names — 'Fable 5.1'
 // the "Opus" row the same way fable-5.1 owns the "Fable" row.
 // ---------------------------------------------------------------------------
 
-test("model: 'Set model to Opus 5.5' resolves to opus-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Set model to Opus 5.5' resolves to opus-5.5", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -348,7 +353,7 @@ test("model: 'Set model to Opus 5.5' resolves to opus-5.5", () => {
   expect(result).toEqual({ kind: "model", id: "opus-5.5" });
 });
 
-test("model: 'Set model to Opus 5.5' with appended qualifiers still resolves to opus-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Set model to Opus 5.5' with appended qualifiers still resolves to opus-5.5", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -358,7 +363,7 @@ test("model: 'Set model to Opus 5.5' with appended qualifiers still resolves to 
   expect(result).toEqual({ kind: "model", id: "opus-5.5" });
 });
 
-test("model: 'Kept model as Opus 5.5' parses as the kept/no-change outcome with id opus-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Kept model as Opus 5.5' parses as the kept/no-change outcome with id opus-5.5", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -375,7 +380,7 @@ test("model: 'Kept model as Opus 5.5' parses as the kept/no-change outcome with 
 // owns the "Sonnet" row the same way opus-5.5 owns the "Opus" row.
 // ---------------------------------------------------------------------------
 
-test("model: 'Set model to Sonnet 5.5' resolves to sonnet-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Set model to Sonnet 5.5' resolves to sonnet-5.5", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -385,7 +390,7 @@ test("model: 'Set model to Sonnet 5.5' resolves to sonnet-5.5", () => {
   expect(result).toEqual({ kind: "model", id: "sonnet-5.5" });
 });
 
-test("model: 'Set model to Sonnet 5.5' with appended qualifiers still resolves to sonnet-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Set model to Sonnet 5.5' with appended qualifiers still resolves to sonnet-5.5", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -395,7 +400,7 @@ test("model: 'Set model to Sonnet 5.5' with appended qualifiers still resolves t
   expect(result).toEqual({ kind: "model", id: "sonnet-5.5" });
 });
 
-test("model: 'Kept model as Sonnet 5.5' parses as the kept/no-change outcome with id sonnet-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Kept model as Sonnet 5.5' parses as the kept/no-change outcome with id sonnet-5.5", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -405,7 +410,7 @@ test("model: 'Kept model as Sonnet 5.5' parses as the kept/no-change outcome wit
   expect(result).toEqual({ kind: "model", id: "sonnet-5.5", kept: true });
 });
 
-test("model: 'Set model to Haiku 5.5' resolves to haiku-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Set model to Haiku 5.5' resolves to haiku-5.5", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -415,7 +420,7 @@ test("model: 'Set model to Haiku 5.5' resolves to haiku-5.5", () => {
   expect(result).toEqual({ kind: "model", id: "haiku-5.5" });
 });
 
-test("model: 'Kept model as Haiku 5.5' parses as the kept/no-change outcome with id haiku-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Kept model as Haiku 5.5' parses as the kept/no-change outcome with id haiku-5.5", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -435,21 +440,21 @@ test("model: 'Kept model as Haiku 5.5' parses as the kept/no-change outcome with
 // label followed by a space.
 // ---------------------------------------------------------------------------
 
-test("claudeModelIdFromDisplayName: 'Opus 5.1' does not word-boundary-match the 'Opus 5' label — null", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Opus 5.1' does not word-boundary-match the 'Opus 5' label — null", () => {
   expect(
     claudeModelIdFromDisplayName("Opus 5.1 (1M context) and saved as your default for new sessions"),
   ).toBeNull();
 });
 
-test("claudeModelIdFromDisplayName: 'Haiku 4.5.1' does not word-boundary-match the 'Haiku 4.5' label — null", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Haiku 4.5.1' does not word-boundary-match the 'Haiku 4.5' label — null", () => {
   expect(claudeModelIdFromDisplayName("Haiku 4.5.1")).toBeNull();
 });
 
-test("claudeModelIdFromDisplayName: 'Opus 5 and saved …' matches via the space word boundary", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Opus 5 and saved …' matches via the space word boundary", () => {
   expect(claudeModelIdFromDisplayName("Opus 5 and saved as your default for new sessions")).toBe("opus-5");
 });
 
-test("claudeModelIdFromDisplayName: 'Sonnet 5 for this session only' matches via the space word boundary", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Sonnet 5 for this session only' matches via the space word boundary", () => {
   expect(claudeModelIdFromDisplayName("Sonnet 5 for this session only")).toBe("sonnet-5");
 });
 
@@ -461,19 +466,19 @@ test("claudeModelIdFromDisplayName: 'Sonnet 5 for this session only' matches via
 // shorter real name must not spuriously match the longer one either.
 // ---------------------------------------------------------------------------
 
-test("claudeModelIdFromDisplayName: 'Fable 5.1' resolves to fable-5.1", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Fable 5.1' resolves to fable-5.1", () => {
   expect(claudeModelIdFromDisplayName("Fable 5.1")).toBe("fable-5.1");
 });
 
-test("claudeModelIdFromDisplayName: 'Mythos 5.1' resolves to mythos-5.1", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Mythos 5.1' resolves to mythos-5.1", () => {
   expect(claudeModelIdFromDisplayName("Mythos 5.1")).toBe("mythos-5.1");
 });
 
-test("claudeModelIdFromDisplayName: 'Fable 5.1 (1M context)' strips the qualifier and resolves to fable-5.1", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Fable 5.1 (1M context)' strips the qualifier and resolves to fable-5.1", () => {
   expect(claudeModelIdFromDisplayName("Fable 5.1 (1M context)")).toBe("fable-5.1");
 });
 
-test("claudeModelIdFromDisplayName: 'Fable 5' still resolves to fable-5, not fable-5.1", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Fable 5' still resolves to fable-5, not fable-5.1", () => {
   // Word-boundary guard, forward direction: "fable 5" must match the "Fable
   // 5" label exactly, not get pulled onto the newer "Fable 5.1" label just
   // because it shares a leading prefix.
@@ -481,7 +486,7 @@ test("claudeModelIdFromDisplayName: 'Fable 5' still resolves to fable-5, not fab
   expect(claudeModelIdFromDisplayName("Fable 5 and saved as your default for new sessions")).toBe("fable-5");
 });
 
-test("claudeModelIdFromDisplayName: 'Fable 5.1' does not word-boundary-match the 'Fable 5' label", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Fable 5.1' does not word-boundary-match the 'Fable 5' label", () => {
   // Word-boundary guard, reverse direction (the actual regression this
   // guard exists for): "fable 5.1" does not start with "fable 5 " (the
   // character after the shared "fable 5" prefix is "." not " "), so it must
@@ -491,20 +496,20 @@ test("claudeModelIdFromDisplayName: 'Fable 5.1' does not word-boundary-match the
   expect(claudeModelIdFromDisplayName("Fable 5.1 and saved as your default for new sessions")).toBe("fable-5.1");
 });
 
-test("claudeModelIdFromDisplayName: 'Fable 5.2' resolves to fable-5.2", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Fable 5.2' resolves to fable-5.2", () => {
   expect(claudeModelIdFromDisplayName("Fable 5.2")).toBe("fable-5.2");
   expect(claudeModelIdFromDisplayName("Fable 5.2 and saved as your default for new sessions")).toBe("fable-5.2");
 });
 
-test("claudeModelIdFromDisplayName: 'Fable 5.2 (1M context)' strips the qualifier and resolves to fable-5.2", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Fable 5.2 (1M context)' strips the qualifier and resolves to fable-5.2", () => {
   expect(claudeModelIdFromDisplayName("Fable 5.2 (1M context)")).toBe("fable-5.2");
 });
 
-test("claudeModelIdFromDisplayName: 'Mythos 5.2' resolves to mythos-5.2", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Mythos 5.2' resolves to mythos-5.2", () => {
   expect(claudeModelIdFromDisplayName("Mythos 5.2")).toBe("mythos-5.2");
 });
 
-test("claudeModelIdFromDisplayName: 5.2 never conflates with the 5.1 / 5 labels in either direction", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 5.2 never conflates with the 5.1 / 5 labels in either direction", () => {
   // The label set now has three Fable rows and three Mythos rows; the
   // longest-label word-boundary rule must keep every point release distinct.
   expect(claudeModelIdFromDisplayName("Fable 5.2")).not.toBe("fable-5.1");
@@ -522,19 +527,19 @@ test("claudeModelIdFromDisplayName: 5.2 never conflates with the 5.1 / 5 labels 
 // conflating with the EXISTING "Opus 5" label in both directions.
 // ---------------------------------------------------------------------------
 
-test("claudeModelIdFromDisplayName: 'Opus 5.5' resolves to opus-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Opus 5.5' resolves to opus-5.5", () => {
   expect(claudeModelIdFromDisplayName("Opus 5.5")).toBe("opus-5.5");
 });
 
-test("claudeModelIdFromDisplayName: 'Opus 5.5 (1M context)' strips the qualifier and resolves to opus-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Opus 5.5 (1M context)' strips the qualifier and resolves to opus-5.5", () => {
   expect(claudeModelIdFromDisplayName("Opus 5.5 (1M context)")).toBe("opus-5.5");
 });
 
-test("claudeModelIdFromDisplayName: 'Opus 5.5 and saved …' matches via the space word boundary and resolves to opus-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Opus 5.5 and saved …' matches via the space word boundary and resolves to opus-5.5", () => {
   expect(claudeModelIdFromDisplayName("Opus 5.5 and saved as your default for new sessions")).toBe("opus-5.5");
 });
 
-test("claudeModelIdFromDisplayName: 'Opus 5 and saved …' still resolves to opus-5, not opus-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Opus 5 and saved …' still resolves to opus-5, not opus-5.5", () => {
   // Word-boundary guard, forward direction: "opus 5" must match the "Opus 5"
   // label exactly, not get pulled onto the newer "Opus 5.5" label just
   // because it shares a leading prefix.
@@ -548,31 +553,31 @@ test("claudeModelIdFromDisplayName: 'Opus 5 and saved …' still resolves to opu
 // conflating with the EXISTING "Sonnet 5" label in both directions.
 // ---------------------------------------------------------------------------
 
-test("claudeModelIdFromDisplayName: 'Sonnet 5.5' resolves to sonnet-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Sonnet 5.5' resolves to sonnet-5.5", () => {
   expect(claudeModelIdFromDisplayName("Sonnet 5.5")).toBe("sonnet-5.5");
 });
 
-test("claudeModelIdFromDisplayName: 'Sonnet 5.5 (1M context)' strips the qualifier and resolves to sonnet-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Sonnet 5.5 (1M context)' strips the qualifier and resolves to sonnet-5.5", () => {
   expect(claudeModelIdFromDisplayName("Sonnet 5.5 (1M context)")).toBe("sonnet-5.5");
 });
 
-test("claudeModelIdFromDisplayName: 'Sonnet 5.5 and saved …' matches via the space word boundary and resolves to sonnet-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Sonnet 5.5 and saved …' matches via the space word boundary and resolves to sonnet-5.5", () => {
   expect(claudeModelIdFromDisplayName("Sonnet 5.5 and saved as your default for new sessions")).toBe("sonnet-5.5");
 });
 
-test("claudeModelIdFromDisplayName: 'Haiku 5.5' resolves to haiku-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Haiku 5.5' resolves to haiku-5.5", () => {
   expect(claudeModelIdFromDisplayName("Haiku 5.5")).toBe("haiku-5.5");
 });
 
-test("claudeModelIdFromDisplayName: 'Haiku 5.5 (1M context)' strips the qualifier and resolves to haiku-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Haiku 5.5 (1M context)' strips the qualifier and resolves to haiku-5.5", () => {
   expect(claudeModelIdFromDisplayName("Haiku 5.5 (1M context)")).toBe("haiku-5.5");
 });
 
-test("claudeModelIdFromDisplayName: 'Haiku 5.5 and saved …' matches via the space word boundary and resolves to haiku-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Haiku 5.5 and saved …' matches via the space word boundary and resolves to haiku-5.5", () => {
   expect(claudeModelIdFromDisplayName("Haiku 5.5 and saved as your default for new sessions")).toBe("haiku-5.5");
 });
 
-test("claudeModelIdFromDisplayName: 'Sonnet 5 and saved …' still resolves to sonnet-5, not sonnet-5.5", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claudeModelIdFromDisplayName: 'Sonnet 5 and saved …' still resolves to sonnet-5, not sonnet-5.5", () => {
   // Word-boundary guard, forward direction: "sonnet 5" must match the "Sonnet 5"
   // label exactly, not get pulled onto the newer "Sonnet 5.5" label just
   // because it shares a leading prefix.
@@ -580,7 +585,7 @@ test("claudeModelIdFromDisplayName: 'Sonnet 5 and saved …' still resolves to s
   expect(claudeModelIdFromDisplayName("Sonnet 5 and saved as your default for new sessions")).toBe("sonnet-5");
 });
 
-test("model: 'Opus 5.1 (1M context) and saved …' resolves to 'unrepresentable' with a qualifier-stripped raw of 'Opus 5.1'", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Opus 5.1 (1M context) and saved …' resolves to 'unrepresentable' with a qualifier-stripped raw of 'Opus 5.1'", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -590,7 +595,7 @@ test("model: 'Opus 5.1 (1M context) and saved …' resolves to 'unrepresentable'
   expect(result).toEqual({ kind: "unrepresentable", setting: "model", raw: "Opus 5.1" });
 });
 
-test("model: 'Haiku 4.5.1' (no qualifiers, no 'and saved' suffix) resolves to 'unrepresentable' with the raw name untouched", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Haiku 4.5.1' (no qualifiers, no 'and saved' suffix) resolves to 'unrepresentable' with the raw name untouched", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -600,7 +605,7 @@ test("model: 'Haiku 4.5.1' (no qualifiers, no 'and saved' suffix) resolves to 'u
   expect(result).toEqual({ kind: "unrepresentable", setting: "model", raw: "Haiku 4.5.1" });
 });
 
-test("model: 'Kept model as Opus 6 (1M context)' strips the qualifier from 'raw' the same way the 'Set model to' branch does", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Kept model as Opus 6 (1M context)' strips the qualifier from 'raw' the same way the 'Set model to' branch does", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -615,7 +620,7 @@ test("model: 'Kept model as Opus 6 (1M context)' strips the qualifier from 'raw'
 // before a real "Set model to" / "Kept model as" outcome is confirmed)
 // ---------------------------------------------------------------------------
 
-test("model: 'Cancelled' resolves to null even with a raw claude-* arg", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Cancelled' resolves to null even with a raw claude-* arg", () => {
   // Verified bug this fixes: today's args-first fast path resolves a raw
   // claude-* arg via claudeModelIdFromArg BEFORE ever checking whether
   // stdout confirms a change happened — so a declined "Switch model?"
@@ -629,7 +634,7 @@ test("model: 'Cancelled' resolves to null even with a raw claude-* arg", () => {
   expect(result).toBeNull();
 });
 
-test("model: a confirmed 'Set model to' outcome resolves via the matching claude-* arg", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: a confirmed 'Set model to' outcome resolves via the matching claude-* arg", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "claude-opus-4-7",
@@ -639,7 +644,7 @@ test("model: a confirmed 'Set model to' outcome resolves via the matching claude
   expect(result).toEqual({ kind: "model", id: "opus-4.7" });
 });
 
-test("model: 'Kept model as' is still checked first — args is never consulted for that branch", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: 'Kept model as' is still checked first — args is never consulted for that branch", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "claude-opus-5",
@@ -656,7 +661,7 @@ test("model: 'Kept model as' is still checked first — args is never consulted 
 // labels rather than suffix-based)
 // ---------------------------------------------------------------------------
 
-test("model: a session-only suffix with no 'and saved' clause still resolves via label-prefix match", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: a session-only suffix with no 'and saved' clause still resolves via label-prefix match", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -666,7 +671,7 @@ test("model: a session-only suffix with no 'and saved' clause still resolves via
   expect(result).toEqual({ kind: "model", id: "sonnet-5" });
 });
 
-test("model: a session-only suffix AND a parenthesized qualifier both resolve via the longest label prefix", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: a session-only suffix AND a parenthesized qualifier both resolve via the longest label prefix", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -676,7 +681,7 @@ test("model: a session-only suffix AND a parenthesized qualifier both resolve vi
   expect(result).toEqual({ kind: "model", id: "opus-5" });
 });
 
-test("model: an unrecognized name with the known 'and saved' suffix still reports a clean 'raw' (unrepresentable)", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model: an unrecognized name with the known 'and saved' suffix still reports a clean 'raw' (unrepresentable)", () => {
   const result = parseClaudeLocalSetting({
     setting: "model",
     args: "",
@@ -690,7 +695,7 @@ test("model: an unrecognized name with the known 'and saved' suffix still report
 // parseClaudeLocalSetting — effort (outcome-first)
 // ---------------------------------------------------------------------------
 
-test("effort: stdout governs even when args is differently-cased — 'HIGH' arg + 'high' stdout resolves to 'high'", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("effort: stdout governs even when args is differently-cased — 'HIGH' arg + 'high' stdout resolves to 'high'", () => {
   // Verified bug this fixes: today's args-first, args-uppercase-untouched
   // logic returns null here because `CLAUDE_EFFORT_IDS.has("HIGH")` is
   // false (the set only holds lowercase ids) — even though claude's own
@@ -704,7 +709,7 @@ test("effort: stdout governs even when args is differently-cased — 'HIGH' arg 
   expect(result).toEqual({ kind: "effort", id: "high" });
 });
 
-test("effort: a declined confirm ('Cancelled') resolves to null even though args carries the typed value", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("effort: a declined confirm ('Cancelled') resolves to null even though args carries the typed value", () => {
   // Verified bug this fixes: today's "args wins" behavior would write
   // `low` here even though the stdout says the change never happened
   // (e.g. the user answered "No, go back" on "Change effort level?").
@@ -712,7 +717,7 @@ test("effort: a declined confirm ('Cancelled') resolves to null even though args
   expect(result).toBeNull();
 });
 
-test("effort: parses 'Set effort level to <id>' from stdout when args is empty", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("effort: parses 'Set effort level to <id>' from stdout when args is empty", () => {
   const result = parseClaudeLocalSetting({
     setting: "effort",
     args: "",
@@ -722,7 +727,7 @@ test("effort: parses 'Set effort level to <id>' from stdout when args is empty",
   expect(result).toEqual({ kind: "effort", id: "xhigh" });
 });
 
-test("effort: 'ultracode' (a slider label claude offers but agetor doesn't track) resolves to 'unrepresentable'", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("effort: 'ultracode' (a slider label claude offers but agetor doesn't track) resolves to 'unrepresentable'", () => {
   const result = parseClaudeLocalSetting({
     setting: "effort",
     args: "",
@@ -732,12 +737,12 @@ test("effort: 'ultracode' (a slider label claude offers but agetor doesn't track
   expect(result).toEqual({ kind: "unrepresentable", setting: "effort", raw: "ultracode" });
 });
 
-test("effort: 'Cancelled' (Esc out of the slider) resolves to null", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("effort: 'Cancelled' (Esc out of the slider) resolves to null", () => {
   const result = parseClaudeLocalSetting({ setting: "effort", args: "", stdout: "Cancelled", viaMirror: false });
   expect(result).toBeNull();
 });
 
-test("effort: garbage stdout resolves to null EVEN WITH a valid arg — outcome-first, not args-first", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("effort: garbage stdout resolves to null EVEN WITH a valid arg — outcome-first, not args-first", () => {
   // Was "effort: a non-empty arg wins over unparsable stdout" (expected
   // `{ effort: "medium" }`). Behavior changed on purpose: `args` reflects
   // what was TYPED, not what claude landed on, and unparsable stdout can't
@@ -748,7 +753,7 @@ test("effort: garbage stdout resolves to null EVEN WITH a valid arg — outcome-
   expect(result).toBeNull();
 });
 
-test("effort: an arg that isn't a claude id (minimal — Cursor/Codex-only) also resolves to null via garbage stdout", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("effort: an arg that isn't a claude id (minimal — Cursor/Codex-only) also resolves to null via garbage stdout", () => {
   const result = parseClaudeLocalSetting({ setting: "effort", args: "minimal", stdout: "garbage", viaMirror: false });
   expect(result).toBeNull();
 });
@@ -757,21 +762,21 @@ test("effort: an arg that isn't a claude id (minimal — Cursor/Codex-only) also
 // describeLocalSettingSync / describeUnrepresentableLocalSetting
 // ---------------------------------------------------------------------------
 
-test("describeLocalSettingSync formats the model breadcrumb", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("describeLocalSettingSync formats the model breadcrumb", () => {
   expect(describeLocalSettingSync({ kind: "model", id: "opus-5" })).toBe("model synced from claude: opus-5");
 });
 
-test("describeLocalSettingSync formats the effort breadcrumb", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("describeLocalSettingSync formats the effort breadcrumb", () => {
   expect(describeLocalSettingSync({ kind: "effort", id: "high" })).toBe("effort synced from claude: high");
 });
 
-test("describeUnrepresentableLocalSetting formats the 'can't store' breadcrumb, current value shown as-is", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("describeUnrepresentableLocalSetting formats the 'can't store' breadcrumb, current value shown as-is", () => {
   expect(
     describeUnrepresentableLocalSetting({ kind: "unrepresentable", setting: "effort", raw: "ultracode" }, "xhigh"),
   ).toBe(`claude is now on "ultracode", which agetor can't store — task effort left as xhigh`);
 });
 
-test("describeUnrepresentableLocalSetting shows 'unset' when the current value is null", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("describeUnrepresentableLocalSetting shows 'unset' when the current value is null", () => {
   expect(
     describeUnrepresentableLocalSetting({ kind: "unrepresentable", setting: "model", raw: "Opus 6" }, null),
   ).toBe(`claude is now on "Opus 6", which agetor can't store — task model left as unset`);
@@ -828,12 +833,12 @@ function latestStatus(taskId: string): string[] {
   return runs.events(run.id).filter((e) => e.stream === "status").map((e) => e.data);
 }
 
-test("applyClaudeLocalSetting syncs task.model from a typed alias and advances updatedAt", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting syncs task.model from a typed alias and advances updatedAt", async () => {
   const task = await makeClaudeTask("opus-4.8", "xhigh");
   // Give Date.now() room to tick so "updatedAt advanced" is unambiguous.
   await new Promise((r) => setTimeout(r, 5));
 
-  const changed = applyClaudeLocalSetting(task.id, {
+  const changed = await applyClaudeLocalSetting(task.id, {
     setting: "model",
     args: "sonnet",
     stdout: "Set model to Sonnet 5 and saved as your default for new sessions",
@@ -848,10 +853,10 @@ test("applyClaudeLocalSetting syncs task.model from a typed alias and advances u
   expect(after?.updatedAt).toBeGreaterThan(task.updatedAt);
 });
 
-test("applyClaudeLocalSetting is a no-op when the parsed model already matches the row", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting is a no-op when the parsed model already matches the row", async () => {
   const task = await makeClaudeTask("sonnet-5", "xhigh");
 
-  const changed = applyClaudeLocalSetting(task.id, {
+  const changed = await applyClaudeLocalSetting(task.id, {
     setting: "model",
     args: "sonnet",
     stdout: "Set model to Sonnet 5 and saved as your default for new sessions",
@@ -864,7 +869,7 @@ test("applyClaudeLocalSetting is a no-op when the parsed model already matches t
   expect(after?.updatedAt).toBe(task.updatedAt); // no tasks.update call at all on the unchanged path
 });
 
-test("applyClaudeLocalSetting does not flip an already-equivalent model id reported via its claude arg", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting does not flip an already-equivalent model id reported via its claude arg", async () => {
   // NOTE: today's CLAUDE_MODEL_FLAG table is injective (no two agetor ids
   // map to the same claude flag), so the `toClaudeModelArg(next) ===
   // toClaudeModelArg(current)` half of the "unchanged" check in
@@ -874,7 +879,7 @@ test("applyClaudeLocalSetting does not flip an already-equivalent model id repor
   // alias check is what pins "the row keeps its original id" rather than
   // flipping to whichever id happened to round-trip through the flag.
   const task = await makeClaudeTask("opus-5", "xhigh");
-  const changed = applyClaudeLocalSetting(task.id, {
+  const changed = await applyClaudeLocalSetting(task.id, {
     setting: "model",
     args: "claude-opus-5",
     stdout: "Set model to Opus 5 and saved as your default for new sessions",
@@ -884,7 +889,7 @@ test("applyClaudeLocalSetting does not flip an already-equivalent model id repor
   expect(tasks.get(task.id)?.model).toBe("opus-5");
 });
 
-test("applyClaudeLocalSetting 'Kept model as' corrects a row that already drifted to a different value", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting 'Kept model as' corrects a row that already drifted to a different value", async () => {
   // Simulates: the dropdown mirror already wrote "sonnet-5.5" onto the row
   // (the PATCH that triggered `reconcileTaskSession`'s /model mirror), but
   // the user answered "No, go back" on claude's "Switch model?" confirm —
@@ -892,7 +897,7 @@ test("applyClaudeLocalSetting 'Kept model as' corrects a row that already drifte
   // back to what claude actually kept, not left pointing at what was asked
   // for.
   const task = await makeClaudeTaskWithRun("sonnet-5.5", "xhigh");
-  const changed = applyClaudeLocalSetting(task.id, {
+  const changed = await applyClaudeLocalSetting(task.id, {
     setting: "model",
     args: "",
     stdout: "Kept model as Opus 4.8",
@@ -906,7 +911,7 @@ test("applyClaudeLocalSetting 'Kept model as' corrects a row that already drifte
   expect(latestStatus(task.id).some((d) => d === "model synced from claude: opus-4.8")).toBe(true);
 });
 
-test("applyClaudeLocalSetting 'Kept model as' with viaMirror: false leaves a drifted row alone and breadcrumbs the split", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting 'Kept model as' with viaMirror: false leaves a drifted row alone and breadcrumbs the split", async () => {
   // Mirror image of the test above: no agetor-driven mirror provoked this
   // "Switch model?" — the user opened a bare `/model` themselves and pressed
   // Esc. Claude restates the live session's model ("Sonnet 5"), which
@@ -914,7 +919,7 @@ test("applyClaudeLocalSetting 'Kept model as' with viaMirror: false leaves a dri
   // model the installed picker can't even select) — that choice must survive
   // untouched, and the split is explained via `describeKeptModelNotSynced`.
   const task = await makeClaudeTaskWithRun("opus-4.8", "xhigh");
-  const changed = applyClaudeLocalSetting(task.id, {
+  const changed = await applyClaudeLocalSetting(task.id, {
     setting: "model",
     args: "",
     stdout: "Kept model as Sonnet 5",
@@ -929,14 +934,14 @@ test("applyClaudeLocalSetting 'Kept model as' with viaMirror: false leaves a dri
   ).toBe(true);
 });
 
-test("applyClaudeLocalSetting 'Kept model as' with viaMirror: false is a silent no-op when it already agrees with the row", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting 'Kept model as' with viaMirror: false is a silent no-op when it already agrees with the row", async () => {
   // Same bare `/model` + Esc scenario, but this time claude restates a model
   // that already matches the row — the `unchanged` early return fires before
   // the `viaMirror` gate is ever reached, so there is nothing to explain and
   // no breadcrumb should be emitted (a status line on every ordinary
   // open-and-dismiss would be pure noise).
   const task = await makeClaudeTaskWithRun("sonnet-5", "xhigh");
-  const changed = applyClaudeLocalSetting(task.id, {
+  const changed = await applyClaudeLocalSetting(task.id, {
     setting: "model",
     args: "",
     stdout: "Kept model as Sonnet 5",
@@ -947,14 +952,14 @@ test("applyClaudeLocalSetting 'Kept model as' with viaMirror: false is a silent 
   expect(latestStatus(task.id)).toHaveLength(0);
 });
 
-test("applyClaudeLocalSetting 'Set model to' with viaMirror: false still syncs — the gate only applies to 'Kept model as'", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting 'Set model to' with viaMirror: false still syncs — the gate only applies to 'Kept model as'", async () => {
   // Contrast with the two tests above: `info.viaMirror` only gates a `kept:
   // true` outcome. A real "Set model to" change (`kept` absent) is an
   // unconditional sync regardless of who or what provoked it — the user
   // could have typed `/model sonnet` directly in the terminal, with no
   // agetor mirror involved at all, and the row must still follow it.
   const task = await makeClaudeTaskWithRun("opus-4.8", "xhigh");
-  const changed = applyClaudeLocalSetting(task.id, {
+  const changed = await applyClaudeLocalSetting(task.id, {
     setting: "model",
     args: "",
     stdout: "Set model to Sonnet 5 and saved as your default for new sessions",
@@ -985,7 +990,7 @@ async function makeNullModelClaudeTask(): Promise<Task> {
   return updated;
 }
 
-test("applyClaudeLocalSetting: 'Kept model as <default>' on a null-model task is a no-op — the row stays null", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting: 'Kept model as <default>' on a null-model task is a no-op — the row stays null", async () => {
   const task = await makeNullModelClaudeTask();
   expect(task.model).toBeNull();
 
@@ -993,7 +998,7 @@ test("applyClaudeLocalSetting: 'Kept model as <default>' on a null-model task is
     (m) => m.id === DEFAULT_MODEL["claude-code"],
   )!.label;
 
-  const changed = applyClaudeLocalSetting(task.id, {
+  const changed = await applyClaudeLocalSetting(task.id, {
     setting: "model",
     args: "",
     stdout: `Kept model as ${defaultLabel}`,
@@ -1004,10 +1009,10 @@ test("applyClaudeLocalSetting: 'Kept model as <default>' on a null-model task is
   expect(tasks.get(task.id)?.model).toBeNull();
 });
 
-test("applyClaudeLocalSetting: a genuine model change on a null-model task still pins the explicit id", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting: a genuine model change on a null-model task still pins the explicit id", async () => {
   const task = await makeNullModelClaudeTask();
 
-  const changed = applyClaudeLocalSetting(task.id, {
+  const changed = await applyClaudeLocalSetting(task.id, {
     setting: "model",
     args: "",
     stdout: "Set model to Sonnet 5 and saved as your default for new sessions",
@@ -1018,10 +1023,10 @@ test("applyClaudeLocalSetting: a genuine model change on a null-model task still
   expect(tasks.get(task.id)?.model).toBe("sonnet-5");
 });
 
-test("applyClaudeLocalSetting syncs task.effort; an unsupported claude id and a cancel are no-ops", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting syncs task.effort; an unsupported claude id and a cancel are no-ops", async () => {
   const task = await makeClaudeTaskWithRun("opus-4.8", "medium");
 
-  const changed = applyClaudeLocalSetting(task.id, {
+  const changed = await applyClaudeLocalSetting(task.id, {
     setting: "effort",
     args: "high",
     stdout: "Set effort level to high (saved as your default for new sessions): …",
@@ -1030,7 +1035,7 @@ test("applyClaudeLocalSetting syncs task.effort; an unsupported claude id and a 
   expect(changed).toBe(true);
   expect(tasks.get(task.id)?.effort).toBe("high");
 
-  const afterUnrepresentable = applyClaudeLocalSetting(task.id, {
+  const afterUnrepresentable = await applyClaudeLocalSetting(task.id, {
     setting: "effort",
     args: "",
     stdout: "Set effort level to ultracode (saved as your default for new sessions): …",
@@ -1042,7 +1047,7 @@ test("applyClaudeLocalSetting syncs task.effort; an unsupported claude id and a 
     latestStatus(task.id).some((d) => d === `claude is now on "ultracode", which agetor can't store — task effort left as high`),
   ).toBe(true);
 
-  const afterCancel = applyClaudeLocalSetting(task.id, {
+  const afterCancel = await applyClaudeLocalSetting(task.id, {
     setting: "effort",
     args: "",
     stdout: "Cancelled",
@@ -1052,7 +1057,7 @@ test("applyClaudeLocalSetting syncs task.effort; an unsupported claude id and a 
   expect(tasks.get(task.id)?.effort).toBe("high"); // untouched
 });
 
-test("applyClaudeLocalSetting rejects an effort claude reports that isn't supported on the task's model", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting rejects an effort claude reports that isn't supported on the task's model", async () => {
   // sonnet-4.6 supports max/high/medium/low but NOT xhigh (MODEL_EFFORT_SUPPORT).
   // "xhigh" is a perfectly representable agetor id (unlike "ultracode"), but
   // this specific (model, effort) pair is one the RunPanel picker would
@@ -1060,7 +1065,7 @@ test("applyClaudeLocalSetting rejects an effort claude reports that isn't suppor
   // instead of silently widening the row past what the UI permits.
   const task = await makeClaudeTaskWithRun("sonnet-4.6", "medium");
 
-  const changed = applyClaudeLocalSetting(task.id, {
+  const changed = await applyClaudeLocalSetting(task.id, {
     setting: "effort",
     args: "",
     stdout: "Set effort level to xhigh (saved as your default for new sessions): …",
@@ -1074,14 +1079,14 @@ test("applyClaudeLocalSetting rejects an effort claude reports that isn't suppor
   ).toBe(true);
 });
 
-test("applyClaudeLocalSetting adjusts an unsupported effort in the SAME update when the model sync causes it", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting adjusts an unsupported effort in the SAME update when the model sync causes it", async () => {
   // sonnet-5 supports xhigh; sonnet-4.6 does not (MODEL_EFFORT_SUPPORT).
   // Switching FROM a model that supports the saved effort TO one that
   // doesn't must land the effort fallback in the same tasks.update rather
   // than leaving an impossible (model, effort) pair on the row.
   const task = await makeClaudeTaskWithRun("sonnet-5", "xhigh");
 
-  const changed = applyClaudeLocalSetting(task.id, {
+  const changed = await applyClaudeLocalSetting(task.id, {
     setting: "model",
     args: "",
     stdout: "Set model to Sonnet 4.6 and saved as your default for new sessions",
@@ -1099,12 +1104,12 @@ test("applyClaudeLocalSetting adjusts an unsupported effort in the SAME update w
   ).toBe(true);
 });
 
-test("applyClaudeLocalSetting clears the effort in the SAME update when the new model accepts none at all", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting clears the effort in the SAME update when the new model accepts none at all", async () => {
   // haiku-4.5 has an EMPTY MODEL_EFFORT_SUPPORT entry — no effort id is
   // valid for it, so the fallback is null (cleared), not a substitute id.
   const task = await makeClaudeTaskWithRun("opus-4.8", "xhigh");
 
-  const changed = applyClaudeLocalSetting(task.id, {
+  const changed = await applyClaudeLocalSetting(task.id, {
     setting: "model",
     args: "",
     stdout: "Set model to Haiku 4.5 and saved as your default for new sessions",
@@ -1120,10 +1125,10 @@ test("applyClaudeLocalSetting clears the effort in the SAME update when the new 
   ).toBe(true);
 });
 
-test("applyClaudeLocalSetting: an unrepresentable model (unknown display name) is false + breadcrumb, row untouched", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting: an unrepresentable model (unknown display name) is false + breadcrumb, row untouched", async () => {
   const task = await makeClaudeTaskWithRun("opus-4.8", "xhigh");
 
-  const changed = applyClaudeLocalSetting(task.id, {
+  const changed = await applyClaudeLocalSetting(task.id, {
     setting: "model",
     args: "",
     stdout: "Set model to Opus 6 and saved as your default for new sessions",
@@ -1139,7 +1144,7 @@ test("applyClaudeLocalSetting: an unrepresentable model (unknown display name) i
   ).toBe(true);
 });
 
-test("applyClaudeLocalSetting no-ops for a non-claude-code task and leaves the row untouched", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting no-ops for a non-claude-code task and leaves the row untouched", async () => {
   const created = await createTask({
     title: `codex task ${crypto.randomUUID()}`,
     prompt: "noop",
@@ -1152,7 +1157,7 @@ test("applyClaudeLocalSetting no-ops for a non-claude-code task and leaves the r
   if ("error" in created) throw new Error(created.error);
   const task = created.task;
 
-  const changed = applyClaudeLocalSetting(task.id, {
+  const changed = await applyClaudeLocalSetting(task.id, {
     setting: "model",
     args: "sonnet",
     stdout: "Set model to Sonnet 5 and saved as your default for new sessions",
@@ -1166,8 +1171,8 @@ test("applyClaudeLocalSetting no-ops for a non-claude-code task and leaves the r
   expect(after?.updatedAt).toBe(task.updatedAt);
 });
 
-test("applyClaudeLocalSetting returns false for an unknown task id", () => {
-  const changed = applyClaudeLocalSetting("no-such-task-id", {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting returns false for an unknown task id", async () => {
+  const changed = await applyClaudeLocalSetting("no-such-task-id", {
     setting: "model",
     args: "sonnet",
     stdout: "Set model to Sonnet 5 and saved as your default for new sessions",
@@ -1176,7 +1181,7 @@ test("applyClaudeLocalSetting returns false for an unknown task id", () => {
   expect(changed).toBe(false);
 });
 
-test("applyClaudeLocalSetting appends a 'synced from claude' status breadcrumb to the task's most recent run", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting appends a 'synced from claude' status breadcrumb to the task's most recent run", async () => {
   const task = await makeClaudeTask("opus-4.8", "xhigh");
 
   // Insert a run row directly via the `runs` module rather than starting a
@@ -1198,7 +1203,7 @@ test("applyClaudeLocalSetting appends a 'synced from claude' status breadcrumb t
     fxSessionId: null,
   });
 
-  const changed = applyClaudeLocalSetting(task.id, {
+  const changed = await applyClaudeLocalSetting(task.id, {
     setting: "model",
     args: "sonnet",
     stdout: "Set model to Sonnet 5 and saved as your default for new sessions",
@@ -1211,25 +1216,22 @@ test("applyClaudeLocalSetting appends a 'synced from claude' status breadcrumb t
   expect(statusEvents.some((e) => e.data === "model synced from claude: sonnet-5")).toBe(true);
 });
 
-test("applyClaudeLocalSetting still returns true and updates the row (without throwing) when the task has no run row", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting still returns true and updates the row (without throwing) when the task has no run row", async () => {
   const task = await makeClaudeTask("opus-4.8", "xhigh");
   expect(runs.listForTask(task.id)).toHaveLength(0);
 
-  let changed: boolean | undefined;
-  expect(() => {
-    changed = applyClaudeLocalSetting(task.id, {
-      setting: "model",
-      args: "sonnet",
-      stdout: "Set model to Sonnet 5 and saved as your default for new sessions",
-      viaMirror: false,
-    });
-  }).not.toThrow();
+  const changed = await applyClaudeLocalSetting(task.id, {
+    setting: "model",
+    args: "sonnet",
+    stdout: "Set model to Sonnet 5 and saved as your default for new sessions",
+    viaMirror: false,
+  });
 
   expect(changed).toBe(true);
   expect(tasks.get(task.id)?.model).toBe("sonnet-5");
 });
 
-test("applyClaudeLocalSetting never re-mirrors the change back into a live claude session", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("applyClaudeLocalSetting never re-mirrors the change back into a live claude session", async () => {
   // Per the plan (docs/plans/model-effort-local-command-turns.md §10):
   // applyClaudeLocalSetting is the mirror image of reconcileTaskSession's
   // /model and /effort branch — that path pushes an agetor-side dropdown
@@ -1242,7 +1244,7 @@ test("applyClaudeLocalSetting never re-mirrors the change back into a live claud
   // (server.ts), after the DB row is updated — never from
   // applyClaudeLocalSetting.
   //
-  // applyClaudeLocalSetting is a plain (non-async) function that only calls
+  // applyClaudeLocalSetting is a plain function that only calls
   // tasks.get/tasks.update/runs.listForTask/runs.appendEvent/emit — reading
   // its body confirms there is no tmux call site to spy on. As a runtime
   // regression guard: no in-memory SessionState exists for this task (we
@@ -1253,14 +1255,13 @@ test("applyClaudeLocalSetting never re-mirrors the change back into a live claud
   const task = await makeClaudeTask("opus-4.8", "xhigh");
   expect(hasSessionState(task.id)).toBe(false);
 
-  expect(() => {
-    applyClaudeLocalSetting(task.id, {
-      setting: "effort",
-      args: "high",
-      stdout: "Set effort level to high (saved as your default for new sessions): …",
-      viaMirror: false,
-    });
-  }).not.toThrow();
+  // Resolves (a rejection would fail the test here).
+  await applyClaudeLocalSetting(task.id, {
+    setting: "effort",
+    args: "high",
+    stdout: "Set effort level to high (saved as your default for new sessions): …",
+    viaMirror: false,
+  });
 
   expect(hasSessionState(task.id)).toBe(false);
 });
@@ -1272,11 +1273,11 @@ test("applyClaudeLocalSetting never re-mirrors the change back into a live claud
 // command-turns.md §10).
 // ---------------------------------------------------------------------------
 
-test("handlePasteWithheld: 'pre-paste' re-stashes the text into the backlog with a status breadcrumb", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("handlePasteWithheld: 'pre-paste' re-stashes the text into the backlog with a status breadcrumb", async () => {
   const task = await makeClaudeTaskWithRun("opus-4.8", "xhigh");
   const run = runs.listForTask(task.id)[0]!;
 
-  __handlePasteWithheldForTest(task.id, run.id, "hello claude", {
+  await __handlePasteWithheldForTest(task.id, run.id, "hello claude", {
     ok: false,
     op: "modal-guard",
     phase: "pre-paste",
@@ -1293,17 +1294,17 @@ test("handlePasteWithheld: 'pre-paste' re-stashes the text into the backlog with
   ).toBe(true);
 });
 
-test("handlePasteWithheld: two 'pre-paste' withholds with identical text dedupe to a single backlog item", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("handlePasteWithheld: two 'pre-paste' withholds with identical text dedupe to a single backlog item", async () => {
   const task = await makeClaudeTaskWithRun("opus-4.8", "xhigh");
   const run = runs.listForTask(task.id)[0]!;
 
-  __handlePasteWithheldForTest(task.id, run.id, "same text", {
+  await __handlePasteWithheldForTest(task.id, run.id, "same text", {
     ok: false,
     op: "modal-guard",
     phase: "pre-paste",
     stderr: "",
   });
-  __handlePasteWithheldForTest(task.id, run.id, "same text", {
+  await __handlePasteWithheldForTest(task.id, run.id, "same text", {
     ok: false,
     op: "modal-guard",
     phase: "pre-paste",
@@ -1314,7 +1315,7 @@ test("handlePasteWithheld: two 'pre-paste' withholds with identical text dedupe 
   expect(after?.backlog).toHaveLength(1);
 });
 
-test("handlePasteWithheld: 'pre-enter' IS re-stashed too — the composer-clear flow wipes the leftover text before the next send", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("handlePasteWithheld: 'pre-enter' IS re-stashed too — the composer-clear flow wipes the leftover text before the next send", async () => {
   // Wave 2 change (finding #3, §10 re-review): the driver's composer-clear
   // flow now actively CLEARS a stranded pre-enter paste with "Escape Escape"
   // before the session's NEXT paste — so leaving this un-stashed here would
@@ -1326,7 +1327,7 @@ test("handlePasteWithheld: 'pre-enter' IS re-stashed too — the composer-clear 
   const task = await makeClaudeTaskWithRun("opus-4.8", "xhigh");
   const run = runs.listForTask(task.id)[0]!;
 
-  __handlePasteWithheldForTest(task.id, run.id, "hello claude", {
+  await __handlePasteWithheldForTest(task.id, run.id, "hello claude", {
     ok: false,
     op: "modal-guard",
     phase: "pre-enter",
@@ -1345,17 +1346,17 @@ test("handlePasteWithheld: 'pre-enter' IS re-stashed too — the composer-clear 
   ).toBe(true);
 });
 
-test("handlePasteWithheld: two 'pre-enter' withholds with identical text dedupe to a single backlog item", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("handlePasteWithheld: two 'pre-enter' withholds with identical text dedupe to a single backlog item", async () => {
   const task = await makeClaudeTaskWithRun("opus-4.8", "xhigh");
   const run = runs.listForTask(task.id)[0]!;
 
-  __handlePasteWithheldForTest(task.id, run.id, "same text", {
+  await __handlePasteWithheldForTest(task.id, run.id, "same text", {
     ok: false,
     op: "modal-guard",
     phase: "pre-enter",
     stderr: "",
   });
-  __handlePasteWithheldForTest(task.id, run.id, "same text", {
+  await __handlePasteWithheldForTest(task.id, run.id, "same text", {
     ok: false,
     op: "modal-guard",
     phase: "pre-enter",
@@ -1366,7 +1367,7 @@ test("handlePasteWithheld: two 'pre-enter' withholds with identical text dedupe 
   expect(after?.backlog).toHaveLength(1);
 });
 
-test("handlePasteWithheld: a genuine tmux subprocess failure (op !== 'modal-guard', no phase) re-stashes with the driver's own stderr, not the modal wording", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("handlePasteWithheld: a genuine tmux subprocess failure (op !== 'modal-guard', no phase) re-stashes with the driver's own stderr, not the modal wording", async () => {
   // finding #5, §10 re-review: load-buffer/paste-buffer/send-keys exiting
   // non-zero is a REAL tmux failure, not a modal withhold — it must be
   // checked BEFORE the phase-based branches, and its wording must not claim
@@ -1377,7 +1378,7 @@ test("handlePasteWithheld: a genuine tmux subprocess failure (op !== 'modal-guar
   const task = await makeClaudeTaskWithRun("opus-4.8", "xhigh");
   const run = runs.listForTask(task.id)[0]!;
 
-  __handlePasteWithheldForTest(task.id, run.id, "hello claude", {
+  await __handlePasteWithheldForTest(task.id, run.id, "hello claude", {
     ok: false,
     op: "send-keys",
     stderr: "no server running on socket",
@@ -1393,16 +1394,16 @@ test("handlePasteWithheld: a genuine tmux subprocess failure (op !== 'modal-guar
   ).toBe(true);
 });
 
-test("handlePasteWithheld: tmux-failure outcomes with 'load-buffer' or 'paste-buffer' ops also thread the driver's stderr through", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("handlePasteWithheld: tmux-failure outcomes with 'load-buffer' or 'paste-buffer' ops also thread the driver's stderr through", async () => {
   const task = await makeClaudeTaskWithRun("opus-4.8", "xhigh");
   const run = runs.listForTask(task.id)[0]!;
 
-  __handlePasteWithheldForTest(task.id, run.id, "load-buffer failure", {
+  await __handlePasteWithheldForTest(task.id, run.id, "load-buffer failure", {
     ok: false,
     op: "load-buffer",
     stderr: "boom",
   });
-  __handlePasteWithheldForTest(task.id, run.id, "paste-buffer failure", {
+  await __handlePasteWithheldForTest(task.id, run.id, "paste-buffer failure", {
     ok: false,
     op: "paste-buffer",
     stderr: "boom",
@@ -1414,14 +1415,14 @@ test("handlePasteWithheld: tmux-failure outcomes with 'load-buffer' or 'paste-bu
   ).toBe(2);
 });
 
-test("handlePasteWithheld: a tmux-failure outcome with an EMPTY stderr falls back to the generic wording", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("handlePasteWithheld: a tmux-failure outcome with an EMPTY stderr falls back to the generic wording", async () => {
   // `outcome.stderr || "the paste to claude's session failed"` — an empty
   // string is falsy, so the generic fallback phrase is what actually reaches
   // the status line when the driver has nothing descriptive to report.
   const task = await makeClaudeTaskWithRun("opus-4.8", "xhigh");
   const run = runs.listForTask(task.id)[0]!;
 
-  __handlePasteWithheldForTest(task.id, run.id, "hello claude", {
+  await __handlePasteWithheldForTest(task.id, run.id, "hello claude", {
     ok: false,
     op: "send-keys",
     stderr: "",
@@ -1436,11 +1437,11 @@ test("handlePasteWithheld: a tmux-failure outcome with an EMPTY stderr falls bac
   ).toBe(true);
 });
 
-test("handlePasteWithheld: 'composer-dirty' re-stashes the NEW text with its own status wording", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("handlePasteWithheld: 'composer-dirty' re-stashes the NEW text with its own status wording", async () => {
   const task = await makeClaudeTaskWithRun("opus-4.8", "xhigh");
   const run = runs.listForTask(task.id)[0]!;
 
-  __handlePasteWithheldForTest(task.id, run.id, "second message", {
+  await __handlePasteWithheldForTest(task.id, run.id, "second message", {
     ok: false,
     op: "modal-guard",
     phase: "composer-dirty",
@@ -1457,12 +1458,12 @@ test("handlePasteWithheld: 'composer-dirty' re-stashes the NEW text with its own
   ).toBe(true);
 });
 
-test("handlePasteWithheld: an archived task is never re-stashed", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("handlePasteWithheld: an archived task is never re-stashed", async () => {
   const task = await makeClaudeTaskWithRun("opus-4.8", "xhigh");
   const run = runs.listForTask(task.id)[0]!;
   tasks.update(task.id, { archivedAt: Date.now() });
 
-  __handlePasteWithheldForTest(task.id, run.id, "hello claude", {
+  await __handlePasteWithheldForTest(task.id, run.id, "hello claude", {
     ok: false,
     op: "modal-guard",
     phase: "pre-paste",

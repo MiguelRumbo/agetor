@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 // A pipeline step waiting on a harness-stack all-exhausted retry has no live
 // run, but work is still scheduled. The pipeline Stop must find it (not 409)
 // and cancel the timer; otherwise the retry fires after the user asked for
@@ -25,7 +30,7 @@ let failover: typeof import("./harness-failover.ts");
 let runner: typeof import("./pipeline-runner.ts");
 let restore: () => void;
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   db = await import("./db.ts");
   stacks = await import("./harness-stacks.ts");
   failover = await import("./harness-failover.ts");
@@ -33,7 +38,7 @@ beforeAll(async () => {
   restore = (await import("./test-harness-state.ts")).snapshotHarnessState();
 });
 
-afterAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(async () => {
   failover.stopAllAutoRetryTimers();
   restore();
   for (const key of ENV_KEYS) {
@@ -82,11 +87,11 @@ function account(label: string): string {
   return id;
 }
 
-describe("pipeline Stop and a pending harness-stack retry", () => {
-  test("cancels the armed retry instead of 409ing, and the run reads cancelled", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("pipeline Stop and a pending harness-stack retry", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cancels the armed retry instead of 409ing, and the run reads cancelled", async () => {
     const a = account("a");
     const b = account("b");
-    const stack = stacks.harnessStacks.create({ label: "pipeline-retry", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "pipeline-retry", kind: "claude-code", members: [a, b] });
 
     const pipelineId = randomUUID();
     const parentId = randomUUID();
@@ -170,13 +175,13 @@ describe("pipeline Stop and a pending harness-stack retry", () => {
     expect(stopped.status).toBe("cancelled");
     expect(stopped.history[0]!.outcome).toBe("cancelled");
 
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   });
 
-  test("a harness-swap successor's running event does not resume a stopped step", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a harness-swap successor's running event does not resume a stopped step", async () => {
     const a = account("swap-a");
     const b = account("swap-b");
-    const stack = stacks.harnessStacks.create({ label: "pipeline-stop-swap", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "pipeline-stop-swap", kind: "claude-code", members: [a, b] });
 
     const pipelineId = randomUUID();
     const parentId = randomUUID();
@@ -265,15 +270,15 @@ describe("pipeline Stop and a pending harness-stack retry", () => {
     expect(after.status).toBe("cancelled");
     expect(after.history[0]!.outcome).toBeNull();
     expect(after.history[0]!.stoppedRunId).toBe(oldRunId);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   });
 
-  test("a Stop on a step's own panel during the swap window settles the step cancelled (Q5)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a Stop on a step's own panel during the swap window settles the step cancelled (Q5)", async () => {
     const FAKE_CLAUDE_LIMIT_PROMPT_MARKER = "__agetor_fake_claude_limit__";
     const orch = await import("./orchestrator.ts");
     const a = account("q5-a");
     const b = account("q5-b");
-    const stack = stacks.harnessStacks.create({ label: "pipeline-q5", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "pipeline-q5", kind: "claude-code", members: [a, b] });
     const pipelineId = randomUUID();
     const parentId = randomUUID();
     const stepId = randomUUID();
@@ -346,7 +351,7 @@ describe("pipeline Stop and a pending harness-stack retry", () => {
     expect(runs[0]!.status).toBe("cancelled");
     // A user Stop, not a step failure.
     expect(db.tasks.get(parentId)!.pipelineRun!.history[0]!.outcome).toBe("cancelled");
-    stacks.harnessStacks.clearLimitState(a);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.clearLimitState(a);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 });

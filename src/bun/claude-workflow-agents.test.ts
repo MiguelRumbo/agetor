@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/tmux/ssh stubs and macOS paths).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 /* ────────────────────────────────────────────────────────────────────────── *
  * Workflow (`/workflow`) tracking behavior in claude-subagents.ts — the
  * CONTAINER row (`parentKind: "workflow"`) that holds a task in `running` for
@@ -40,7 +45,7 @@ let originalEmitter: ((e: RunEvent) => void) | null = null;
 let originalSettleHook: ((taskId: string) => void) | null = null;
 let originalParkedDiscovery: ((taskId: string) => void) | null = null;
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   await import("./db.ts");
   const { setSubagentEmitter, setSubagentSettleHook, setParkedDiscoveryHandler } = await import(
     "./claude-subagents.ts"
@@ -62,7 +67,7 @@ beforeAll(async () => {
 // process's SQLite db (e.g. reconcile.test.ts).
 const createdTaskIds: string[] = [];
 
-afterEach(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterEach(async () => {
   const {
     detachWatcherFor,
     setSubagentEmitter,
@@ -232,8 +237,8 @@ function wfAgentMeta(): string {
  * 1. Container discovery from the launch line
  * ────────────────────────────────────────────────────────────────────────── */
 
-describe("workflow container discovery (launch line)", () => {
-  test("registers a running container row, fires parked-discovery once, and holds the task", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("workflow container discovery (launch line)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("registers a running container row, fires parked-discovery once, and holds the task", async () => {
     const { subagents } = await import("./db.ts");
     const { attachSubagentWatcher, setParkedDiscoveryHandler } = await import("./claude-subagents.ts");
     const { taskId, jsonlPath, subagentsDir } = await seed();
@@ -249,7 +254,8 @@ describe("workflow container discovery (launch line)", () => {
     setParkedDiscoveryHandler((tid) => parked.push(tid));
 
     const w = attachSubagentWatcher({ taskId, jsonlPath, manual: true });
-    w.pump(Date.now());
+    await w.ready;
+    await w.pump(Date.now());
 
     const row = subagents.get(wtaskId);
     expect(row).not.toBeNull();
@@ -272,8 +278,8 @@ describe("workflow container discovery (launch line)", () => {
  * 2. Workflow-agent discovery inside the transcript dir
  * ────────────────────────────────────────────────────────────────────────── */
 
-describe("workflow agent discovery (agent-*.jsonl + meta.json inside the wf dir)", () => {
-  test("discovers a workflow_agent row, tags tailed events with the agent id, and falls back the description to the workflow's name", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("workflow agent discovery (agent-*.jsonl + meta.json inside the wf dir)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("discovers a workflow_agent row, tags tailed events with the agent id, and falls back the description to the workflow's name", async () => {
     const { subagents } = await import("./db.ts");
     const { attachSubagentWatcher, setSubagentEmitter } = await import("./claude-subagents.ts");
     const { taskId, jsonlPath, subagentsDir } = await seed();
@@ -289,10 +295,11 @@ describe("workflow agent discovery (agent-*.jsonl + meta.json inside the wf dir)
     setSubagentEmitter((e) => captured.push(e));
 
     const w = attachSubagentWatcher({ taskId, jsonlPath, manual: true });
+    await w.ready;
     // Cycle 1: registers the container. No agent files exist yet, so
     // `discoverWorkflowAgents` (which runs BEFORE `scanMainSignals` inside
     // one cycle) finds nothing this pass.
-    w.pump(Date.now());
+    await w.pump(Date.now());
     expect(subagents.get(wtaskId)!.parentKind).toBe("workflow");
 
     // Now the agent file appears — after the container is already known, so
@@ -304,7 +311,7 @@ describe("workflow agent discovery (agent-*.jsonl + meta.json inside the wf dir)
       sidechainUserLine(agentId, `u-${agentId}`) + sidechainToolUseLine(agentId, `t-${agentId}`),
     );
 
-    w.pump(Date.now());
+    await w.pump(Date.now());
 
     const row = subagents.get(agentId);
     expect(row).not.toBeNull();
@@ -320,7 +327,7 @@ describe("workflow agent discovery (agent-*.jsonl + meta.json inside the wf dir)
     w.detach();
   });
 
-  test("with no container ever registered, description falls back to the wf dir name", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("with no container ever registered, description falls back to the wf dir name", async () => {
     const { subagents } = await import("./db.ts");
     const { attachSubagentWatcher, setSubagentEmitter } = await import("./claude-subagents.ts");
     const { taskId, jsonlPath, subagentsDir } = await seed();
@@ -339,7 +346,8 @@ describe("workflow agent discovery (agent-*.jsonl + meta.json inside the wf dir)
     writeFileSync(path.join(dir, `agent-${agentId}.jsonl`), sidechainUserLine(agentId, `u-${agentId}`));
 
     const w = attachSubagentWatcher({ taskId, jsonlPath, manual: true });
-    w.pump(Date.now());
+    await w.ready;
+    await w.pump(Date.now());
 
     const row = subagents.get(agentId);
     expect(row).not.toBeNull();
@@ -354,8 +362,8 @@ describe("workflow agent discovery (agent-*.jsonl + meta.json inside the wf dir)
  * 3. journal.jsonl receipts — the flush-loss backstop
  * ────────────────────────────────────────────────────────────────────────── */
 
-describe("journal.jsonl receipts settle an agent row without a terminal end_turn", () => {
-  test("a journal 'result' line settles the agent even though its own jsonl never got an end_turn", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("journal.jsonl receipts settle an agent row without a terminal end_turn", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a journal 'result' line settles the agent even though its own jsonl never got an end_turn", async () => {
     const { subagents } = await import("./db.ts");
     const { attachSubagentWatcher, setSubagentEmitter } = await import("./claude-subagents.ts");
     const { taskId, jsonlPath, subagentsDir } = await seed();
@@ -377,13 +385,14 @@ describe("journal.jsonl receipts settle an agent row without a terminal end_turn
     );
 
     const w = attachSubagentWatcher({ taskId, jsonlPath, manual: true });
+    await w.ready;
     const t0 = Date.now();
-    w.pump(t0);
+    await w.pump(t0);
     expect(subagents.get(agentId)!.status).toBe("running");
 
     // The harness's own completion receipt lands in the wf dir's journal.
     writeFileSync(path.join(dir, "journal.jsonl"), journalLine("started", "k1", agentId) + journalLine("result", "k1", agentId, "ok"));
-    w.pump(t0 + 1); // no DONE_IDLE_MS wait needed — the journal settle is immediate
+    await w.pump(t0 + 1); // no DONE_IDLE_MS wait needed — the journal settle is immediate
 
     const row = subagents.get(agentId)!;
     expect(row.status).toBe("completed");
@@ -392,7 +401,7 @@ describe("journal.jsonl receipts settle an agent row without a terminal end_turn
     w.detach();
   });
 
-  test("a 'started' journal line alone does not settle the agent", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a 'started' journal line alone does not settle the agent", async () => {
     const { subagents } = await import("./db.ts");
     const { attachSubagentWatcher, setSubagentEmitter } = await import("./claude-subagents.ts");
     const { taskId, jsonlPath, subagentsDir } = await seed();
@@ -410,11 +419,12 @@ describe("journal.jsonl receipts settle an agent row without a terminal end_turn
     writeFileSync(path.join(dir, `agent-${agentId}.jsonl`), sidechainUserLine(agentId, `u-${agentId}`));
 
     const w = attachSubagentWatcher({ taskId, jsonlPath, manual: true });
+    await w.ready;
     const t0 = Date.now();
-    w.pump(t0);
+    await w.pump(t0);
 
     writeFileSync(path.join(dir, "journal.jsonl"), journalLine("started", "k1", agentId));
-    w.pump(t0 + 1);
+    await w.pump(t0 + 1);
 
     expect(subagents.get(agentId)!.status).toBe("running");
 
@@ -426,8 +436,8 @@ describe("journal.jsonl receipts settle an agent row without a terminal end_turn
  * 4. tailPastSettle — trailing transcript lines after a journal settle
  * ────────────────────────────────────────────────────────────────────────── */
 
-describe("tailPastSettle: an agent settled early by its journal keeps tailing while the container runs", () => {
-  test("lines appended after the journal settle still produce events", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("tailPastSettle: an agent settled early by its journal keeps tailing while the container runs", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("lines appended after the journal settle still produce events", async () => {
     const { subagents } = await import("./db.ts");
     const { attachSubagentWatcher, setSubagentEmitter } = await import("./claude-subagents.ts");
     const { taskId, jsonlPath, subagentsDir } = await seed();
@@ -447,13 +457,14 @@ describe("tailPastSettle: an agent settled early by its journal keeps tailing wh
     writeFileSync(path.join(dir, `agent-${agentId}.jsonl`), sidechainUserLine(agentId, `u-${agentId}`));
 
     const w = attachSubagentWatcher({ taskId, jsonlPath, manual: true });
+    await w.ready;
     const t0 = Date.now();
-    w.pump(t0); // registers container + agent
+    await w.pump(t0); // registers container + agent
 
     // Settle via journal receipt WITHOUT a terminal end_turn — the container
     // itself is untouched and stays running.
     writeFileSync(path.join(dir, "journal.jsonl"), journalLine("result", "k1", agentId, "ok"));
-    w.pump(t0 + 1);
+    await w.pump(t0 + 1);
     expect(subagents.get(agentId)!.status).toBe("completed");
     expect(subagents.get(wtaskId)!.status).toBe("running");
 
@@ -461,7 +472,7 @@ describe("tailPastSettle: an agent settled early by its journal keeps tailing wh
 
     // More of the agent's own transcript flushes late — must not be lost.
     appendFileSync(path.join(dir, `agent-${agentId}.jsonl`), sidechainEndTurnLine(agentId, `e-${agentId}`, "late text"));
-    w.pump(t0 + 2);
+    await w.pump(t0 + 2);
 
     const lateEvents = captured.filter((e) => e.subagentId === agentId);
     expect(lateEvents.length).toBeGreaterThan(0);
@@ -487,8 +498,8 @@ describe("tailPastSettle: an agent settled early by its journal keeps tailing wh
  * 5. Completion notification: container settle + cascade + single settle-hook fire
  * ────────────────────────────────────────────────────────────────────────── */
 
-describe("workflow completion notification (queue-operation enqueue)", () => {
-  test("settles the container, cascade-settles a still-running agent row, and fires the settle hook exactly once", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("workflow completion notification (queue-operation enqueue)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("settles the container, cascade-settles a still-running agent row, and fires the settle hook exactly once", async () => {
     const { subagents } = await import("./db.ts");
     const { attachSubagentWatcher, setSubagentEmitter, setSubagentSettleHook } = await import(
       "./claude-subagents.ts"
@@ -512,14 +523,15 @@ describe("workflow completion notification (queue-operation enqueue)", () => {
     setSubagentSettleHook((tid) => settleCalls.push(tid));
 
     const w = attachSubagentWatcher({ taskId, jsonlPath, manual: true });
+    await w.ready;
     const t0 = Date.now();
-    w.pump(t0);
+    await w.pump(t0);
     expect(subagents.get(wtaskId)!.status).toBe("running");
     expect(subagents.get(agentId)!.status).toBe("running");
     expect(settleCalls.length).toBe(0);
 
     appendFileSync(jsonlPath, notificationLine({ wtaskId, toolUseId }));
-    w.pump(t0 + 1);
+    await w.pump(t0 + 1);
 
     expect(subagents.get(wtaskId)!.status).toBe("completed");
     expect(subagents.get(agentId)!.status).toBe("completed"); // cascade
@@ -529,7 +541,7 @@ describe("workflow completion notification (queue-operation enqueue)", () => {
     w.detach();
   });
 
-  test("a failed/killed/stopped status still settles the container (the hold releases either way)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a failed/killed/stopped status still settles the container (the hold releases either way)", async () => {
     const { subagents } = await import("./db.ts");
     const { attachSubagentWatcher, setSubagentEmitter } = await import("./claude-subagents.ts");
     const { taskId, jsonlPath, subagentsDir } = await seed();
@@ -542,12 +554,13 @@ describe("workflow completion notification (queue-operation enqueue)", () => {
     writeFileSync(jsonlPath, launchLine({ wtaskId, workflowName: "kill-wf", wfRunId, transcriptDir: dir, toolUseId }));
 
     const w = attachSubagentWatcher({ taskId, jsonlPath, manual: true });
+    await w.ready;
     const t0 = Date.now();
-    w.pump(t0);
+    await w.pump(t0);
     expect(subagents.get(wtaskId)!.status).toBe("running");
 
     appendFileSync(jsonlPath, notificationLine({ wtaskId, toolUseId, status: "killed" }));
-    w.pump(t0 + 1);
+    await w.pump(t0 + 1);
 
     expect(subagents.get(wtaskId)!.status).toBe("completed");
 
@@ -559,8 +572,8 @@ describe("workflow completion notification (queue-operation enqueue)", () => {
  * 6. Notification anchoring — a bare <task-id> mention must not settle
  * ────────────────────────────────────────────────────────────────────────── */
 
-describe("notification anchoring: a bare <task-id> mention is not a settle signal", () => {
-  test("a line quoting <task-id> WITHOUT the enclosing <task-notification> tag leaves the container running", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("notification anchoring: a bare <task-id> mention is not a settle signal", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a line quoting <task-id> WITHOUT the enclosing <task-notification> tag leaves the container running", async () => {
     const { subagents } = await import("./db.ts");
     const { attachSubagentWatcher, setSubagentEmitter } = await import("./claude-subagents.ts");
     const { taskId, jsonlPath, subagentsDir } = await seed();
@@ -573,12 +586,13 @@ describe("notification anchoring: a bare <task-id> mention is not a settle signa
     writeFileSync(jsonlPath, launchLine({ wtaskId, workflowName: "quote-wf", wfRunId, transcriptDir: dir, toolUseId }));
 
     const w = attachSubagentWatcher({ taskId, jsonlPath, manual: true });
+    await w.ready;
     const t0 = Date.now();
-    w.pump(t0);
+    await w.pump(t0);
     expect(subagents.get(wtaskId)!.status).toBe("running");
 
     appendFileSync(jsonlPath, quoteOnlyLine(wtaskId));
-    w.pump(t0 + 1);
+    await w.pump(t0 + 1);
 
     expect(subagents.get(wtaskId)!.status).toBe("running");
     expect(subagents.hasRunning(taskId)).toBe(true);
@@ -591,8 +605,8 @@ describe("notification anchoring: a bare <task-id> mention is not a settle signa
  * 7. Replay idempotency on reattach
  * ────────────────────────────────────────────────────────────────────────── */
 
-describe("replay idempotency across reattach", () => {
-  test("a settled container is not resurrected, no duplicate parked-discovery, no re-emitted 'started' lifecycle", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("replay idempotency across reattach", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a settled container is not resurrected, no duplicate parked-discovery, no re-emitted 'started' lifecycle", async () => {
     const { subagents } = await import("./db.ts");
     const { attachSubagentWatcher, setSubagentEmitter, setParkedDiscoveryHandler } = await import(
       "./claude-subagents.ts"
@@ -611,12 +625,13 @@ describe("replay idempotency across reattach", () => {
     writeFileSync(jsonlPath, launchLine({ wtaskId, workflowName: "replay-wf", wfRunId, transcriptDir: dir, toolUseId }));
 
     const w = attachSubagentWatcher({ taskId, jsonlPath, manual: true });
+    await w.ready;
     const t0 = Date.now();
-    w.pump(t0);
+    await w.pump(t0);
     expect(parked).toEqual([taskId]);
 
     appendFileSync(jsonlPath, notificationLine({ wtaskId, toolUseId }));
-    w.pump(t0 + 1);
+    await w.pump(t0 + 1);
     expect(subagents.get(wtaskId)!.status).toBe("completed");
 
     w.detach();
@@ -627,7 +642,8 @@ describe("replay idempotency across reattach", () => {
     // clamp applies — this replays the FULL main JSONL from offset 0 and
     // re-sees BOTH the launch line and the notification line.
     const w2 = attachSubagentWatcher({ taskId, jsonlPath, manual: true });
-    w2.pump(t0 + 2);
+    await w2.ready;
+    await w2.pump(t0 + 2);
 
     expect(subagents.get(wtaskId)!.status).toBe("completed"); // not resurrected to running
     expect(parked.length).toBe(0); // no duplicate parked-discovery fire
@@ -645,8 +661,8 @@ describe("replay idempotency across reattach", () => {
  * 8. pumpWatcherForHoldCheck — synchronous registration ahead of the poll timer
  * ────────────────────────────────────────────────────────────────────────── */
 
-describe("pumpWatcherForHoldCheck", () => {
-  test("registers a just-written launch line synchronously", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("pumpWatcherForHoldCheck", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("registers a just-written launch line synchronously", async () => {
     const { subagents } = await import("./db.ts");
     const { attachSubagentWatcher, pumpWatcherForHoldCheck } = await import("./claude-subagents.ts");
     const { taskId, jsonlPath, subagentsDir } = await seed();
@@ -659,9 +675,10 @@ describe("pumpWatcherForHoldCheck", () => {
     // `manual: true` suppresses the self-scheduling poll timer entirely —
     // nothing discovers the launch line unless something pumps explicitly.
     const w = attachSubagentWatcher({ taskId, jsonlPath, manual: true });
+    await w.ready;
     writeFileSync(jsonlPath, launchLine({ wtaskId, workflowName: "hold-wf", wfRunId, transcriptDir: dir, toolUseId }));
 
-    pumpWatcherForHoldCheck(taskId);
+    await pumpWatcherForHoldCheck(taskId);
 
     const row = subagents.get(wtaskId);
     expect(row).not.toBeNull();
@@ -671,9 +688,9 @@ describe("pumpWatcherForHoldCheck", () => {
     w.detach();
   });
 
-  test("no-ops on an unknown taskId", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("no-ops on an unknown taskId", async () => {
     const { pumpWatcherForHoldCheck } = await import("./claude-subagents.ts");
-    expect(() => pumpWatcherForHoldCheck(`no-such-task-${randomUUID()}`)).not.toThrow();
+    await expect(pumpWatcherForHoldCheck(`no-such-task-${randomUUID()}`)).resolves.toBeUndefined();
   });
 });
 
@@ -681,8 +698,8 @@ describe("pumpWatcherForHoldCheck", () => {
  * 9. AGETOR_TRACK_WORKFLOWS=0 kill switch
  * ────────────────────────────────────────────────────────────────────────── */
 
-describe("AGETOR_TRACK_WORKFLOWS=0 kill switch", () => {
-  test("no container or agent rows are created when the workflow flag is off", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("AGETOR_TRACK_WORKFLOWS=0 kill switch", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("no container or agent rows are created when the workflow flag is off", async () => {
     const prev = process.env.AGETOR_TRACK_WORKFLOWS;
     process.env.AGETOR_TRACK_WORKFLOWS = "0";
     // Re-import fresh so the module-level WORKFLOWS_ENABLED flag re-reads the
@@ -703,7 +720,8 @@ describe("AGETOR_TRACK_WORKFLOWS=0 kill switch", () => {
     writeFileSync(path.join(dir, `agent-${agentId}.jsonl`), sidechainUserLine(agentId, `u-${agentId}`));
 
     const w = mod.attachSubagentWatcher({ taskId, jsonlPath, manual: true });
-    w.pump(Date.now());
+    await w.ready;
+    await w.pump(Date.now());
 
     expect(subagents.get(wtaskId)).toBeNull();
     expect(subagents.get(agentId)).toBeNull();
@@ -720,8 +738,8 @@ describe("AGETOR_TRACK_WORKFLOWS=0 kill switch", () => {
  * 10. REPLAY_WINDOW_BYTES clamp on attach
  * ────────────────────────────────────────────────────────────────────────── */
 
-describe("REPLAY_WINDOW_BYTES clamp on attach", () => {
-  test("a fresh watcher's first scan is clamped to the last ~4MB: an old launch line outside the window is never registered, one inside it is", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("REPLAY_WINDOW_BYTES clamp on attach", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a fresh watcher's first scan is clamped to the last ~4MB: an old launch line outside the window is never registered, one inside it is", async () => {
     const { subagents } = await import("./db.ts");
     const { attachSubagentWatcher, setSubagentEmitter, setParkedDiscoveryHandler } = await import(
       "./claude-subagents.ts"
@@ -750,7 +768,8 @@ describe("REPLAY_WINDOW_BYTES clamp on attach", () => {
     writeFileSync(jsonlPath, oldLine + gap + recentLine);
 
     const w = attachSubagentWatcher({ taskId, jsonlPath, manual: true });
-    w.pump(Date.now());
+    await w.ready;
+    await w.pump(Date.now());
 
     expect(subagents.get(oldWtaskId)).toBeNull(); // outside the replay window — never seen
     const recentRow = subagents.get(recentWtaskId);
@@ -766,8 +785,8 @@ describe("REPLAY_WINDOW_BYTES clamp on attach", () => {
  * (docs/plans/fix-stuck-subagent-running-detection.md §3)
  * ────────────────────────────────────────────────────────────────────────── */
 
-describe("W6: journal cursor rewind on late agent discovery", () => {
-  test("a result receipt consumed before its agent's file existed still settles it once the file appears", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("W6: journal cursor rewind on late agent discovery", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a result receipt consumed before its agent's file existed still settles it once the file appears", async () => {
     const { subagents } = await import("./db.ts");
     const { attachSubagentWatcher, setSubagentEmitter, setParkedDiscoveryHandler } = await import(
       "./claude-subagents.ts"
@@ -786,8 +805,9 @@ describe("W6: journal cursor rewind on late agent discovery", () => {
     const agentId = `rwagent-${randomUUID().slice(0, 8)}`;
 
     const w = attachSubagentWatcher({ taskId, jsonlPath, manual: true });
+    await w.ready;
     const t0 = Date.now();
-    w.pump(t0); // registers the container; arms this dir's journal cursor at 0
+    await w.pump(t0); // registers the container; arms this dir's journal cursor at 0
 
     // The harness's own completion receipt for `agentId` lands in the journal
     // BEFORE its own `agent-<id>.jsonl` ever becomes readdir-visible — the
@@ -796,13 +816,13 @@ describe("W6: journal cursor rewind on late agent discovery", () => {
     // doesn't exist yet in the DB, so `settleSubagentById` is a silent no-op —
     // but the journal cursor has already moved past this line.
     writeFileSync(path.join(dir, "journal.jsonl"), journalLine("result", "k1", agentId, "ok"));
-    w.pump(t0 + 1);
+    await w.pump(t0 + 1);
     expect(subagents.get(agentId)).toBeNull(); // nothing to settle yet — the row doesn't exist
 
     // The agent's transcript materializes late (readdir-visibility race).
     writeFileSync(path.join(dir, `agent-${agentId}.meta.json`), wfAgentMeta());
     writeFileSync(path.join(dir, `agent-${agentId}.jsonl`), sidechainUserLine(agentId, `u-${agentId}`));
-    w.pump(t0 + 2);
+    await w.pump(t0 + 2);
 
     // `discoverWorkflowAgents` rewound this dir's journal cursor back to 0 the
     // moment it registered the new file, so the already-consumed receipt was
@@ -822,8 +842,8 @@ describe("W6: journal cursor rewind on late agent discovery", () => {
  * (docs/plans/fix-stuck-subagent-running-detection.md §3)
  * ────────────────────────────────────────────────────────────────────────── */
 
-describe("W7: settle-on-discovery under an already-settled container", () => {
-  test("a workflow agent discovered after its container already settled is inserted completed, never running — no parked-discovery, hasRunning stays false", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("W7: settle-on-discovery under an already-settled container", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a workflow agent discovered after its container already settled is inserted completed, never running — no parked-discovery, hasRunning stays false", async () => {
     const { subagents } = await import("./db.ts");
     const { attachSubagentWatcher, setSubagentEmitter, setParkedDiscoveryHandler } = await import(
       "./claude-subagents.ts"
@@ -843,8 +863,9 @@ describe("W7: settle-on-discovery under an already-settled container", () => {
     writeFileSync(jsonlPath, launchLine({ wtaskId, workflowName: "late-wf", wfRunId, transcriptDir: dir, toolUseId }));
 
     const w = attachSubagentWatcher({ taskId, jsonlPath, manual: true });
+    await w.ready;
     const t0 = Date.now();
-    w.pump(t0);
+    await w.pump(t0);
     expect(parked).toEqual([taskId]);
     expect(subagents.hasRunning(taskId)).toBe(true);
 
@@ -853,7 +874,7 @@ describe("W7: settle-on-discovery under an already-settled container", () => {
     // pins is: nothing under a settled container may ever read as running,
     // including a row discovered after the fact.
     appendFileSync(jsonlPath, notificationLine({ wtaskId, toolUseId }));
-    w.pump(t0 + 1);
+    await w.pump(t0 + 1);
     expect(subagents.get(wtaskId)!.status).toBe("completed");
     expect(subagents.hasRunning(taskId)).toBe(false);
     parked.length = 0;
@@ -864,7 +885,7 @@ describe("W7: settle-on-discovery under an already-settled container", () => {
     const agentId = `lateagent-${randomUUID().slice(0, 8)}`;
     writeFileSync(path.join(dir, `agent-${agentId}.meta.json`), wfAgentMeta());
     writeFileSync(path.join(dir, `agent-${agentId}.jsonl`), sidechainUserLine(agentId, `u-${agentId}`));
-    w.pump(t0 + 2);
+    await w.pump(t0 + 2);
 
     const row = subagents.get(agentId)!;
     expect(row).not.toBeNull();
@@ -899,8 +920,8 @@ describe("W7: settle-on-discovery under an already-settled container", () => {
     // backstop is what would otherwise re-tail it, finding nothing new).
     captured.length = 0;
     parked.length = 0;
-    w.pump(t0 + 3);
-    w.pump(t0 + 4);
+    await w.pump(t0 + 3);
+    await w.pump(t0 + 4);
     expect(subagents.get(agentId)!.status).toBe("completed");
     expect(subagents.hasRunning(taskId)).toBe(false);
     expect(parked.length).toBe(0);

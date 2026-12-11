@@ -7,7 +7,7 @@ import { join } from "node:path";
 process.env.AGETOR_DATA_DIR = mkdtempSync(join(tmpdir(), "agetor-i18n-"));
 const { rmTestDataDir } = await import("./test-data-dir.ts");
 const { preferences } = await import("./db.ts");
-const { ct, coreLocale } = await import("./i18n.ts");
+const { ct, coreLocale, refreshCoreLocale } = await import("./i18n.ts");
 const { esCore } = await import("./i18n-es.ts");
 
 afterAll(() => {
@@ -16,13 +16,15 @@ afterAll(() => {
 });
 
 describe("core i18n", () => {
-  test("inglés por defecto: el mensaje no cambia", () => {
+  test("inglés por defecto: el mensaje no cambia", async () => {
     preferences.set("locale", "en");
+    await refreshCoreLocale();
     expect(coreLocale()).toBe("en");
     expect(ct("task not found")).toBe("task not found");
   });
-  test("en español traduce exactos y plantillas con valores", () => {
+  test("en español traduce exactos y plantillas con valores", async () => {
     preferences.set("locale", "es");
+    await refreshCoreLocale();
     expect(ct("task not found")).toBe("tarea no encontrada");
     expect(ct('unknown harness "foo"')).toBe('harness desconocido "foo"');
     expect(ct("path does not exist: /a/b")).toBe("la ruta no existe: /a/b");
@@ -31,8 +33,9 @@ describe("core i18n", () => {
       "iniciada — created worktree x — y — agente=claude-code, modelo=opus, modo=auto",
     );
   });
-  test("sin entrada o con prefijo parseado por el cliente queda en inglés", () => {
+  test("sin entrada o con prefijo parseado por el cliente queda en inglés", async () => {
     preferences.set("locale", "es");
+    await refreshCoreLocale();
     expect(ct("something unknown")).toBe("something unknown");
     expect(ct("session ended: killed")).toBe("session ended: killed");
     expect(ct("tmux binary not found — install tmux (brew install tmux) or enable the bundled tmux in Settings")).toContain("tmux binary not found");

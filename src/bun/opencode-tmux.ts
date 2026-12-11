@@ -12,11 +12,22 @@ import {
 } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import path from "node:path";
-import { dataDir } from "./db.ts";
+import { dataDir } from "./db-path.ts";
+import { buildCaptureTail } from "./capture-command.ts";
 import { resolveTmuxBin, tmuxSocketArgs, spawnTmuxNewSession, tmuxEnv } from "./tmux-resolution.ts";
 import { coreSpawn } from "./core-spawn.ts";
 import { openReadNoFollow, readTextNoFollow } from "./no-follow.ts";
-import { createDeathProbe } from "./session-liveness.ts";
+import {
+  createAdaptiveDeathWatch,
+  createDeathProbe,
+  type AdaptiveDeathWatchHandle,
+} from "./session-liveness.ts";
+import {
+  isControlSessionAlive,
+  notifyTmuxServerLive,
+  runViaTmuxControlClient,
+  subscribeSessionGone,
+} from "./tmux-control.ts";
 import { opencodeQuotaHint, opencodeResumeFailedStatusLine } from "../shared/opencode.ts";
 import {
   FX_USAGE_STATUS_PREFIX,
@@ -410,7 +421,7 @@ interface OpencodeSessionState {
   resolved: boolean;
   watcher: FSWatcher | null;
   pollTimer: ReturnType<typeof setInterval> | null;
-  deathTimer: ReturnType<typeof setInterval> | null;
+  deathTimer: AdaptiveDeathWatchHandle | null;
   stopTimer: ReturnType<typeof setTimeout> | null;
   beforeSettle?: OpencodeLaunchOptions["beforeSettle"];
   resolveDone: (code: number) => void;
@@ -433,6 +444,8 @@ const RECONCILE_EXPORT_TIMEOUT_MS = 10_000;
 
 /** One-shot tmux command on agetor's socket. Never throws. */
 async function tmuxRun(args: string[]): Promise<boolean> {
+  const viaControl = await runViaTmuxControlClient(args);
+  if (viaControl !== null) return viaControl.ok;
   try {
     // coreSpawn like every tmux client call (D22): the client binary comes
     // from a PATH an agent can influence, and `tmuxEnv()` keeps the master
@@ -446,7 +459,9 @@ async function tmuxRun(args: string[]): Promise<boolean> {
       env: tmuxEnv(bin),
     }) as Bun.Subprocess<"ignore", "pipe", "pipe">;
     await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-    return (await proc.exited) === 0;
+    const ok = (await proc.exited) === 0;
+    if (ok) notifyTmuxServerLive();
+    return ok;
   } catch {
     return false;
   }
@@ -470,7 +485,7 @@ function emitOwn(state: OpencodeSessionState, stream: RunEventStream, data: stri
 function stopWatchers(state: OpencodeSessionState): void {
   if (state.watcher) { try { state.watcher.close(); } catch { /* noop */ } state.watcher = null; }
   if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
-  if (state.deathTimer) { clearInterval(state.deathTimer); state.deathTimer = null; }
+  if (state.deathTimer) { state.deathTimer.stop(); state.deathTimer = null; }
 }
 
 function clearStopTimer(state: OpencodeSessionState): void {
@@ -529,45 +544,43 @@ function startWatchers(state: OpencodeSessionState): void {
     sessionName: state.sessionName,
     authoritative: sessionLiveness,
     resolvePid: panePidFor,
+    controlKnownAlive: isControlSessionAlive,
   });
   let misses = 0;
-  let tickInFlight = false;
-  state.deathTimer = setInterval(() => {
-    if (tickInFlight || state.settling || state.resolved) return;
-    tickInFlight = true;
-    void (async () => {
-      try {
-        const liveness = await probe.probe();
-        const outcome = deathTickOutcome({
-          liveness,
-          logFresh: liveness === "gone" && fileWrittenWithin(state.logPath, DEATH_JSONL_QUIET_MS),
-          misses,
-          threshold: DEATH_MISS_THRESHOLD,
-        });
-        if (outcome === "reset") { misses = 0; return; }
-        if (outcome === "wait") { misses++; return; }
-        if (state.deathTimer) { clearInterval(state.deathTimer); state.deathTimer = null; }
-        setTimeout(() => {
-          if (state.settling || state.resolved) return;
-          const code = readOpencodeExitCode(state.runId);
-          if (code !== null) { void settle(state, code); return; }
-          // No exit file: the shell itself was killed. A Stop/drop in flight
-          // reads as cancelled (A1); anything else is an unexpected death.
-          if (state.cancelled) { void settle(state, 130); return; }
-          emitOwn(
-            state,
-            "status",
-            `${SESSION_DIED_STATUS_PREFIX}tmux session ${state.sessionName} ended unexpectedly — task blocked`,
-          );
-          void settle(state, 1);
-        }, DEATH_GRACE_MS);
-      } catch {
-        /* never crash the watch */
-      } finally {
-        tickInFlight = false;
-      }
-    })();
-  }, DEATH_POLL_MS);
+  state.deathTimer = createAdaptiveDeathWatch({
+    sessionName: state.sessionName,
+    pollMs: DEATH_POLL_MS,
+    controlKnownAlive: isControlSessionAlive,
+    subscribeSessionGone,
+    onTick: async () => {
+      if (state.settling || state.resolved) return "stop";
+      const liveness = await probe.probe();
+      const outcome = deathTickOutcome({
+        liveness,
+        logFresh: liveness === "gone" && fileWrittenWithin(state.logPath, DEATH_JSONL_QUIET_MS),
+        misses,
+        threshold: DEATH_MISS_THRESHOLD,
+      });
+      if (outcome === "reset") { misses = 0; return "ok"; }
+      if (outcome === "wait") { misses++; return "fast"; }
+      state.deathTimer = null;
+      setTimeout(() => {
+        if (state.settling || state.resolved) return;
+        const code = readOpencodeExitCode(state.runId);
+        if (code !== null) { void settle(state, code); return; }
+        // No exit file: the shell itself was killed. A Stop/drop in flight
+        // reads as cancelled (A1); anything else is an unexpected death.
+        if (state.cancelled) { void settle(state, 130); return; }
+        emitOwn(
+          state,
+          "status",
+          `${SESSION_DIED_STATUS_PREFIX}tmux session ${state.sessionName} ended unexpectedly — task blocked`,
+        );
+        void settle(state, 1);
+      }, DEATH_GRACE_MS);
+      return "stop";
+    },
+  });
 }
 
 function shellQuote(s: string): string {
@@ -590,13 +603,25 @@ async function launchTmux(
   const envArgs: string[] = [];
   if (process.env.PATH) envArgs.push("-e", `PATH=${process.env.PATH}`);
   for (const [k, v] of Object.entries(launch.env)) envArgs.push("-e", `${k}=${v}`);
+  const captureTail = buildCaptureTail(
+    {
+      argv,
+      stdinPath: opencodePromptPath(state.runId),
+      stdoutPath: opencodeLogPath(state.runId),
+      stderrPath: opencodeLogPath(state.runId),
+      appendStdout: true,
+      exitCodePath: opencodeExitPath(state.runId),
+      posixArgs: ["sh", ...argv],
+    },
+    opencodeInnerScript(state.runId),
+  );
   const args = [
     ...tmuxSocketArgs(),
     "new-session", "-d", "-s", state.sessionName,
     "-x", "200", "-y", "50",
     "-c", launch.cwd,
     ...envArgs,
-    "--", "sh", "-c", opencodeInnerScript(state.runId), "sh", ...argv,
+    "--", ...captureTail,
   ];
   const res = await spawnTmuxNewSession(tmux, args);
   if (res.status === 0) return { ok: true };

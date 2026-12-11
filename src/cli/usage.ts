@@ -1,3 +1,4 @@
+import { COMPANION_ENABLED } from "../shared/build-flags.ts";
 import { COLUMNS, OPENCODE_SERVER_MODES, SPEEDS, type Speed } from "../shared/types.ts";
 import { isSpeed } from "../shared/speed.ts";
 import { parseOpencodeServerInput } from "../shared/opencode.ts";
@@ -56,7 +57,7 @@ export const USAGE: Record<string, string> = {
   List tasks. Filters combine (substring match for --repo/--search):
     --column <c>   --agent <id>   --type <t>   --repo <s>   --search <s>
     --archived     archived only        --all   include archived
-    --steps        also list hidden pipeline step tasks (hidden by default)`,
+    --steps        also list hidden pipeline step and helper tasks (hidden by default)`,
 
   ps: `usage: agetor ps
 
@@ -104,7 +105,13 @@ export const USAGE: Record<string, string> = {
                      takes no reason.
     --skip           skip an OpenCode question (the agent continues without an
                      answer; add --reason to tell it why).
-  A question that takes typed text has a '✎ Other' row.`,
+  An Antigravity question takes --skip too, with no reason.
+  A question that takes typed text has a '✎ Other' row. After you pick one
+  option on such a question you are asked for an optional "Note (optional)":
+  empty Enter sends the option alone, a note is sent with the option in one
+  answer. In the dashboard (g), n on an option opens the same note box (Esc
+  goes back); on a multiple choice it covers the ticked rows plus the
+  highlighted one.`,
 
   resume: `usage: agetor resume <task-id> [--cancel]
 
@@ -140,10 +147,10 @@ export const USAGE: Record<string, string> = {
   attach: `usage: agetor attach <task-id>
 
   Attach your terminal to the task's live tmux session. claude-code keeps one
-  for the whole task; for the one-shot kinds — codex, gemini, antigravity,
-  copilot and an OpenCode 1.x turn — it exists only while a turn is in flight.
-  fx, cursor and an OpenCode 2.x turn (it runs on the agetor-managed OpenCode
-  server) have none. Detach with Ctrl-b d.`,
+  for the whole task; for the one-shot kinds — codex, gemini, copilot and an
+  OpenCode 1.x turn — it exists only while a turn is in flight. fx, cursor,
+  antigravity (all ACP child processes) and an OpenCode 2.x turn (it runs on
+  the agetor-managed OpenCode server) have none. Detach with Ctrl-b d.`,
 
   shell: `usage: agetor shell <task-id> [--repo <name>] [--print]
 
@@ -177,13 +184,21 @@ export const USAGE: Record<string, string> = {
 
   Move a task between columns (mark done = move <id> done).`,
 
-  archive: `usage: agetor archive <task-id>
+  archive: `usage: agetor archive <task-id> [--discard-changes]
 
-  Archive a done task (unarchive <id> to restore).`,
+  Archive a done task (unarchive <id> to restore). Archiving removes the
+  task's worktree; its branch and commits are kept, and unarchive re-creates
+  the worktree from them. When the worktree has uncommitted changes the
+  archive is refused, unless --discard-changes says to throw them away.
+
+  The command waits for the removal and lists what it removed and kept, with
+  a ! line if a checkout is still on disk. --json prints the archived task
+  with the outcome under "teardown".`,
 
   unarchive: `usage: agetor unarchive <task-id>
 
-  Restore an archived task.`,
+  Restore an archived task. Its worktree is re-created from the branch the
+  archive kept, and the command shows where.`,
 
   diff: `usage: agetor diff <task-id> [--repo <name>]
 
@@ -426,7 +441,7 @@ export const USAGE: Record<string, string> = {
     retry / advance / review / restart / status take a pipeline TASK <ref>
                                         (id or short-id prefix, like every
                                         other task-targeting command; a
-                                        hidden step task's id is refused —
+                                        hidden step or helper task's id is refused —
                                         target its pipeline task instead)
     review decides a pending human gate (accept, or return to the previous
                                         step with a required comment).
@@ -502,7 +517,20 @@ export const USAGE: Record<string, string> = {
   background off    Turn off "Keep Agetor running in the background". Only the
                     Agetor app can turn it on.`,
 
-  remote: `usage: agetor remote [status | off]
+  remote: COMPANION_ENABLED
+    ? `usage: agetor remote [status | off | devices | revoke <device> | revoke-all --yes | log [--limit N]]
+
+  Remote access for the Agetor Companion app. status prints the switch, the
+  relay, the paired phones and any warning; off turns it off. devices lists the
+  paired phones (and any row that is not trusted, with why); revoke <device>
+  (an id prefix of 4+ characters, or an exact name) ends one phone's access
+  within a second; revoke-all --yes revokes every phone and replaces this Mac's
+  key, so each phone must pair again; log prints the hash-chained audit log,
+  newest first.
+
+  There is no \`on\` and no \`pair\`: only the Agetor app can turn remote access
+  on (Agetor › Remote Access…) and pair a phone (Agetor › Pair a Phone…).`
+    : `usage: agetor remote [status | off]
 
   Remote access (preview). status prints on or off; off turns it off. Only the
   Agetor app (Agetor › Remote Access…) can turn it on.`,

@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 // The assembled harness-stack swap (TT5): a fake-driver limit on the primary
 // account settles the old run, transfers the conversation and keeps the task
 // running on the backup. Nothing here touches a real CLI.
@@ -41,7 +46,7 @@ let claude: typeof import("./claude-tmux.ts");
 let restore: () => void;
 let seq = 0;
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   db = await import("./db.ts");
   restore = (await import("./test-harness-state.ts")).snapshotHarnessState();
   orch = await import("./orchestrator.ts");
@@ -50,7 +55,7 @@ beforeAll(async () => {
   claude = await import("./claude-tmux.ts");
 });
 
-afterAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(async () => {
   // No retry timer armed by these tests may outlive the file: clear every
   // seeded schedule and stop the timers before restoring anything else.
   for (const task of db.tasks.list()) {
@@ -116,10 +121,10 @@ function makeTask(agent: string, prompt: string, extra: Partial<Task> = {}): Tas
   return db.tasks.get(id)!;
 }
 
-async function waitFor(fn: () => boolean, ms = 5000): Promise<void> {
+async function waitFor(fn: () => boolean | Promise<boolean>, ms = 5000): Promise<void> {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
-    if (fn()) return;
+    if (await fn()) return;
     await Bun.sleep(15);
   }
 }
@@ -163,15 +168,15 @@ function seedPriorConversation(task: Task, harnessId: string, sessionId: string)
   return runId;
 }
 
-describe("harness-stack swap", () => {
-  test("a limit on the primary transfers the conversation and keeps the task running", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("harness-stack swap", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a limit on the primary transfers the conversation and keeps the task running", async () => {
     const idA = `swap-a-${seq}`;
     const idB = `swap-b-${seq}`;
     const homeA = home(idA);
     const homeB = home(idB);
     alias(idA, homeA);
     alias(idB, homeB);
-    const stack = stacks.harnessStacks.create({ label: "swap", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "swap", kind: "claude-code", members: [idA, idB] });
     const task = makeTask(idA, `do it ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
 
     const started = await orch.startTask(task.id);
@@ -204,10 +209,10 @@ describe("harness-stack swap", () => {
     expect(final.agent).toBe(idB);
     expect(final.column).toBe("review");
     expect(final.harnessState?.pendingSwap ?? null).toBeNull();
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("a Codex quota limit (the real CLI prose) swaps and resumes the transferred rollout on the backup (S24, R-S15)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a Codex quota limit (the real CLI prose) swaps and resumes the transferred rollout on the backup (S24, R-S15)", async () => {
     const FAKE_CODEX_LIMIT_PROMPT_MARKER = "__agetor_fake_codex_limit__";
     const idA = `codex-swap-a-${seq}`;
     const idB = `codex-swap-b-${seq}`;
@@ -221,11 +226,20 @@ describe("harness-stack swap", () => {
     };
     const rootA = codexHome(idA);
     const rootB = codexHome(idB);
-    const stack = stacks.harnessStacks.create({ label: "codex-swap", kind: "codex", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "codex-swap", kind: "codex", members: [idA, idB] });
     const prevDriver = process.env.AGETOR_CODEX_DRIVER;
     const prevBin = process.env.AGETOR_CODEX_BIN;
     process.env.AGETOR_CODEX_DRIVER = "fake";
     process.env.AGETOR_CODEX_BIN = "/bin/echo";
+    // The real prose's reset is a wall-clock time, so build it relative to the
+    // test's clock: the top of the hour three hours ahead is always future
+    // (never a "just passed" 3 PM, which the parser reads as null).
+    const prevReset = process.env.AGETOR_FAKE_CODEX_LIMIT_RESET;
+    const resetDate = new Date();
+    resetDate.setMinutes(0, 0, 0);
+    resetDate.setHours(resetDate.getHours() + 3);
+    const expectedResetHour = resetDate.getHours();
+    process.env.AGETOR_FAKE_CODEX_LIMIT_RESET = `${expectedResetHour % 12 === 0 ? 12 : expectedResetHour % 12}:00 ${expectedResetHour >= 12 ? "PM" : "AM"}`;
     const prompts: string[] = [];
     let taskId = "";
     const prevPrompt = orch.__setHarnessSwapPromptHookForTest((hooked, prompt) => {
@@ -276,35 +290,37 @@ describe("harness-stack swap", () => {
       expect(db.harnessSessionHandoffs.get(task.id, idB, "codex_session_id")?.sessionId).toBe(threadId);
       // The real prose classified as quota with its parsed 3 PM reset, which
       // the swap notice carries.
-      const cooldown = stacks.harnessStacks.getLimitState(idA);
+      const cooldown = await stacks.harnessStacks.getLimitState(idA);
       expect(cooldown?.reason).toBe("quota");
       const noticeRaw = statusLines(successor!.id).find((l) => l.startsWith("harness-swap: "));
       const resetsAtMs = parseHarnessSwapNotice(noticeRaw ?? "")?.resetsAtMs;
       expect(typeof resetsAtMs).toBe("number");
       expect(resetsAtMs!).toBeGreaterThan(Date.now());
-      expect(new Date(resetsAtMs!).getHours()).toBe(15);
+      expect(new Date(resetsAtMs!).getHours()).toBe(expectedResetHour);
       expect(new Date(resetsAtMs!).getMinutes()).toBe(0);
       // The provider-reported reset is the account's cooldown, not a fallback.
       expect(cooldown?.exhaustedUntilMs).toBe(resetsAtMs!);
       expect(db.tasks.get(task.id)!.agent).toBe(idB);
     } finally {
       orch.__setHarnessSwapPromptHookForTest(prevPrompt);
-      stacks.harnessStacks.clearLimitState(idA);
-      stacks.harnessStacks.clearLimitState(idB);
-      stacks.harnessStacks.delete(stack.id);
+      await stacks.harnessStacks.clearLimitState(idA);
+      await stacks.harnessStacks.clearLimitState(idB);
+      await stacks.harnessStacks.delete(stack.id);
       if (prevDriver === undefined) delete process.env.AGETOR_CODEX_DRIVER;
       else process.env.AGETOR_CODEX_DRIVER = prevDriver;
       if (prevBin === undefined) delete process.env.AGETOR_CODEX_BIN;
       else process.env.AGETOR_CODEX_BIN = prevBin;
+      if (prevReset === undefined) delete process.env.AGETOR_FAKE_CODEX_LIMIT_RESET;
+      else process.env.AGETOR_FAKE_CODEX_LIMIT_RESET = prevReset;
     }
   }, 20_000);
 
-  test("a stacked Claude 429 API error swaps without ever painting a blocked api-error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a stacked Claude 429 API error swaps without ever painting a blocked api-error", async () => {
     const idA = `api-limit-a-${seq}`;
     const idB = `api-limit-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "api-limit", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "api-limit", kind: "claude-code", members: [idA, idB] });
     const globals: GlobalEvent[] = [];
     const unsub = orch.subscribeGlobal((e) => globals.push(e));
     let taskId = "";
@@ -339,22 +355,22 @@ describe("harness-stack swap", () => {
     } finally {
       unsub();
       if (taskId) {
-        stacks.harnessStacks.clearLimitState(idA);
-        stacks.harnessStacks.clearLimitState(idB);
-        stacks.harnessStacks.delete(stack.id);
+        await stacks.harnessStacks.clearLimitState(idA);
+        await stacks.harnessStacks.clearLimitState(idB);
+        await stacks.harnessStacks.delete(stack.id);
       }
     }
   }, 15_000);
 
 
-  test("when every account is cooling the task blocks with a counted retry", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("when every account is cooling the task blocks with a counted retry", async () => {
     const idA = `ex-a-${seq}`;
     const idB = `ex-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "exhausted", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "exhausted", kind: "claude-code", members: [idA, idB] });
     // The backup is already cooling, so the walk has nowhere to go.
-    stacks.harnessStacks.setLimitState(idB, {
+    await stacks.harnessStacks.setLimitState(idB, {
       reason: "quota",
       resetAtMs: Date.now() + 120_000,
       message: "usage limit",
@@ -377,18 +393,18 @@ describe("harness-stack swap", () => {
     expect(runs[0]!.status).toBe("failed");
     const { cancelAutoRetry } = await import("./harness-failover.ts");
     cancelAutoRetry(task.id);
-    stacks.harnessStacks.clearLimitState(idB);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.clearLimitState(idB);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("an all-exhausted retry skips the still-cooling account and resumes the conversation", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("an all-exhausted retry skips the still-cooling account and resumes the conversation", async () => {
     const idA = `retry-a-${seq}`;
     const idB = `retry-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "retry", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "retry", kind: "claude-code", members: [idA, idB] });
     // Force the first settlement to block: the backup is cooling too.
-    stacks.harnessStacks.setLimitState(idB, {
+    await stacks.harnessStacks.setLimitState(idB, {
       reason: "quota",
       resetAtMs: Date.now() + 120_000,
       message: "usage limit",
@@ -406,7 +422,7 @@ describe("harness-stack swap", () => {
     // the fallback quota backoff. The current account A is still cooling, so
     // the retry must move to B — and because the first turn recorded a tool
     // call, it must transfer and resume the session, not start fresh.
-    stacks.harnessStacks.clearLimitState(idB);
+    await stacks.harnessStacks.clearLimitState(idB);
     const state = blocked.harnessState!;
     const nextAttemptAt = Date.now();
     db.tasks.setHarnessState(task.id, {
@@ -427,11 +443,11 @@ describe("harness-stack swap", () => {
     expect(runs[1]!.origin).toBe("harness-swap");
     expect(runs[1]!.claudeSessionId).toBe(`fake-swap-${task.id}`);
     expect(db.tasks.get(task.id)?.agent).toBe(idB);
-    stacks.harnessStacks.clearLimitState(idA);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.clearLimitState(idA);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("an all-exhausted retry surfaces the mirror warnings on the successor run (R13-M2)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("an all-exhausted retry surfaces the mirror warnings on the successor run (R13-M2)", async () => {
     const idA = `retry-warn-a-${seq}`;
     const idB = `retry-warn-b-${seq}`;
     const homeA = home(idA);
@@ -443,8 +459,8 @@ describe("harness-stack swap", () => {
     // success; it must now land on the successor's message stream.
     writeFileSync(path.join(homeA, "settings.json"), "{}\n");
     writeFileSync(path.join(homeB, "settings.json"), "[]\n");
-    const stack = stacks.harnessStacks.create({ label: "retry-warn", kind: "claude-code", members: [idA, idB] });
-    stacks.harnessStacks.setLimitState(idB, {
+    const stack = await stacks.harnessStacks.create({ label: "retry-warn", kind: "claude-code", members: [idA, idB] });
+    await stacks.harnessStacks.setLimitState(idB, {
       reason: "quota",
       resetAtMs: Date.now() + 120_000,
       message: "usage limit",
@@ -455,7 +471,7 @@ describe("harness-stack swap", () => {
     await waitFor(() => db.tasks.get(task.id)?.column === "blocked");
 
     const blocked = db.tasks.get(task.id)!;
-    stacks.harnessStacks.clearLimitState(idB);
+    await stacks.harnessStacks.clearLimitState(idB);
     const state = blocked.harnessState!;
     const nextAttemptAt = Date.now();
     db.tasks.setHarnessState(task.id, {
@@ -475,19 +491,19 @@ describe("harness-stack swap", () => {
     // The wording names what actually failed (a JSON array is valid JSON but
     // not a settings object), instead of claiming invalid JSON.
     expect(successorLines.some((line) => line.includes("not a JSON object"))).toBe(true);
-    stacks.harnessStacks.clearLimitState(idA);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.clearLimitState(idA);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("an all-exhausted retry blocks when the recorded transcript is gone", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("an all-exhausted retry blocks when the recorded transcript is gone", async () => {
     const idA = `retry-gone-a-${seq}`;
     const idB = `retry-gone-b-${seq}`;
     const homeA = home(idA);
     alias(idA, homeA);
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "retry-gone", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "retry-gone", kind: "claude-code", members: [idA, idB] });
     // Force the first settlement to block: the backup is cooling too.
-    stacks.harnessStacks.setLimitState(idB, {
+    await stacks.harnessStacks.setLimitState(idB, {
       reason: "quota",
       resetAtMs: Date.now() + 120_000,
       message: "usage limit",
@@ -508,7 +524,7 @@ describe("harness-stack swap", () => {
     unlinkSync(transcript);
 
     // Let the backup serve, then fire the retry "now".
-    stacks.harnessStacks.clearLimitState(idB);
+    await stacks.harnessStacks.clearLimitState(idB);
     const state = blocked.harnessState!;
     const nextAttemptAt = Date.now();
     db.tasks.setHarnessState(task.id, {
@@ -535,14 +551,14 @@ describe("harness-stack swap", () => {
     // A hard block is a manual fix: the stale all-exhausted marker must be
     // cleared, or the card/badge/CLI would claim "Retrying…" with no timer.
     expect(after.harnessState?.allExhausted ?? null).toBeNull();
-    expect(orch.hasPendingHarnessRetry(task.id)).toBe(false);
+    expect(await orch.hasPendingHarnessRetry(task.id)).toBe(false);
     const { harnessStackBannerMode } = await import("../shared/harness-stack.ts");
     expect(harnessStackBannerMode(after.harnessState)).not.toBe("exhausted");
-    stacks.harnessStacks.clearLimitState(idA);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.clearLimitState(idA);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("a none-usable backup blocks with a manual-fix line, not a phantom quota retry", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a none-usable backup blocks with a manual-fix line, not a phantom quota retry", async () => {
     const idA = `none-a-${seq}`;
     const idB = `none-b-${seq}`;
     const idC = `none-c-${seq}`;
@@ -555,17 +571,17 @@ describe("harness-stack swap", () => {
       mkdirSync(dir, { recursive: true });
       alias(id, dir);
     }
-    const stack = stacks.harnessStacks.create({ label: "none-usable", kind: "claude-code", members: [idA, idB, idC] });
+    const stack = await stacks.harnessStacks.create({ label: "none-usable", kind: "claude-code", members: [idA, idB, idC] });
     const task = makeTask(idA, `limit ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
 
     // Remove the account that hit the limit from the stack before the
     // settlement resolves. Its own cooldown is then not a member cooldown, so
     // the remaining two logged-out accounts are `none-usable` rather than a
     // quota-exhausted train.
-    const prev = orch.__setHarnessLimitObservedHookForTest((observedTaskId) => {
+    const prev = orch.__setHarnessLimitObservedHookForTest(async (observedTaskId) => {
       orch.__setHarnessLimitObservedHookForTest(null);
       expect(observedTaskId).toBe(task.id);
-      stacks.harnessStacks.update(stack.id, { members: [idB, idC] });
+      await stacks.harnessStacks.update(stack.id, { members: [idB, idC] });
     });
     // Platform-independent login evidence: on darwin a credential-less
     // config dir would otherwise fall through to a keychain probe. Pin a
@@ -589,17 +605,17 @@ describe("harness-stack swap", () => {
     // No timer was armed, so the transcript must not claim a quota retry.
     expect(lines.some((l) => /retrying at/i.test(l))).toBe(false);
     expect(lines.some((l) => /out of quota/i.test(l))).toBe(false);
-    stacks.harnessStacks.clearLimitState(idA);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.clearLimitState(idA);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("a same-account retry after the reset resumes the existing session", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a same-account retry after the reset resumes the existing session", async () => {
     const idA = `same-a-${seq}`;
     const idB = `same-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "same", kind: "claude-code", members: [idA, idB] });
-    stacks.harnessStacks.setLimitState(idB, {
+    const stack = await stacks.harnessStacks.create({ label: "same", kind: "claude-code", members: [idA, idB] });
+    await stacks.harnessStacks.setLimitState(idB, {
       reason: "quota",
       resetAtMs: Date.now() + 120_000,
       message: "usage limit",
@@ -613,7 +629,7 @@ describe("harness-stack swap", () => {
     // A's reset arrives first; B is still cooling. The retry stays on A and
     // must resume the same provider session rather than resending the prompt
     // on a fresh one.
-    stacks.harnessStacks.clearLimitState(idA);
+    await stacks.harnessStacks.clearLimitState(idA);
     const state = db.tasks.get(task.id)!.harnessState!;
     const nextAttemptAt = Date.now();
     db.tasks.setHarnessState(task.id, {
@@ -631,19 +647,19 @@ describe("harness-stack swap", () => {
     expect(runs[1]!.agent).toBe(idA);
     expect(runs[1]!.origin).toBe("harness-swap");
     expect(runs[1]!.claudeSessionId).toBe(`fake-swap-${task.id}`);
-    stacks.harnessStacks.clearLimitState(idA);
-    stacks.harnessStacks.clearLimitState(idB);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.clearLimitState(idA);
+    await stacks.harnessStacks.clearLimitState(idB);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("a retry that fails for a non-limit reason ends the failover loop", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a retry that fails for a non-limit reason ends the failover loop", async () => {
     const idA = `retry-fail-a-${seq}`;
     const idB = `retry-fail-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "retry-fail", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "retry-fail", kind: "claude-code", members: [idA, idB] });
     // Force the first settlement to block: the backup is cooling too.
-    stacks.harnessStacks.setLimitState(idB, {
+    await stacks.harnessStacks.setLimitState(idB, {
       reason: "quota",
       resetAtMs: Date.now() + 120_000,
       message: "usage limit",
@@ -659,7 +675,7 @@ describe("harness-stack swap", () => {
     // API error). The retry marker must end the loop — leaving `inFlight`
     // armed is what lets the normal settle clear `allExhausted` instead of
     // showing "Retrying…" forever with `nextAttemptAt: 0` and no timer.
-    stacks.harnessStacks.clearLimitState(idB);
+    await stacks.harnessStacks.clearLimitState(idB);
     const state = db.tasks.get(task.id)!.harnessState!;
     const nextAttemptAt = Date.now();
     db.tasks.setHarnessState(task.id, {
@@ -682,12 +698,12 @@ describe("harness-stack swap", () => {
       }, 8000);
       runs = [...db.runs.listForTask(task.id)].sort((a, b) => a.startedAt - b.startedAt);
       allExhausted = db.tasks.get(task.id)!.harnessState?.allExhausted ?? null;
-      pendingRetry = orch.hasPendingHarnessRetry(task.id);
+      pendingRetry = await orch.hasPendingHarnessRetry(task.id);
     } finally {
       delete process.env.AGETOR_FAKE_CLAUDE_API_ERROR;
-      stacks.harnessStacks.clearLimitState(idA);
-      stacks.harnessStacks.clearLimitState(idB);
-      stacks.harnessStacks.delete(stack.id);
+      await stacks.harnessStacks.clearLimitState(idA);
+      await stacks.harnessStacks.clearLimitState(idB);
+      await stacks.harnessStacks.delete(stack.id);
     }
 
     expect(runs).toHaveLength(2);
@@ -697,15 +713,15 @@ describe("harness-stack swap", () => {
     expect(pendingRetry).toBe(false);
   }, 15_000);
 
-  test("a retry successor whose spawn throws emits only the reason-tagged failure and re-arms", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a retry successor whose spawn throws emits only the reason-tagged failure and re-arms", async () => {
     const idA = `retry-spawn-a-${seq}`;
     const idB = `retry-spawn-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "retry-spawn-throw", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "retry-spawn-throw", kind: "claude-code", members: [idA, idB] });
     // Force the first settlement to block so the retry timer is what starts the
     // successor (the R8-M1 path: the retry is re-armed after a failed spawn).
-    stacks.harnessStacks.setLimitState(idB, {
+    await stacks.harnessStacks.setLimitState(idB, {
       reason: "quota",
       resetAtMs: Date.now() + 120_000,
       message: "usage limit",
@@ -725,7 +741,7 @@ describe("harness-stack swap", () => {
     let runsAfter: ReturnType<typeof db.runs.listForTask> = [];
     let retryState: { attempts: number; inFlight?: boolean; nextAttemptAt: number } | null = null;
     try {
-      stacks.harnessStacks.clearLimitState(idB);
+      await stacks.harnessStacks.clearLimitState(idB);
       // A deterministic synchronous throw inside `spawnAgent` → the swap's
       // `spawnAgentOrFail` catch. `buildCommand` requires a model; the empty
       // string reaches it as-is (nullish coalescing does not fall back).
@@ -750,9 +766,9 @@ describe("harness-stack swap", () => {
       unsubscribe();
       db.tasks.update(task.id, { model: "sonnet-4.6" });
       failover.cancelAutoRetry(task.id);
-      stacks.harnessStacks.clearLimitState(idA);
-      stacks.harnessStacks.clearLimitState(idB);
-      stacks.harnessStacks.delete(stack.id);
+      await stacks.harnessStacks.clearLimitState(idA);
+      await stacks.harnessStacks.clearLimitState(idB);
+      await stacks.harnessStacks.delete(stack.id);
     }
 
     expect(runsAfter).toHaveLength(2);
@@ -774,13 +790,13 @@ describe("harness-stack swap", () => {
     expect(retryState!.nextAttemptAt).toBeGreaterThan(Date.now());
   }, 20_000);
 
-  test("a throw inside the auto-retry handler clears inFlight and re-arms the timer", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a throw inside the auto-retry handler clears inFlight and re-arms the timer", async () => {
     const idA = `retry-throw-a-${seq}`;
     const idB = `retry-throw-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "retry-throw", kind: "claude-code", members: [idA, idB] });
-    stacks.harnessStacks.setLimitState(idB, {
+    const stack = await stacks.harnessStacks.create({ label: "retry-throw", kind: "claude-code", members: [idA, idB] });
+    await stacks.harnessStacks.setLimitState(idB, {
       reason: "quota",
       resetAtMs: Date.now() + 120_000,
       message: "usage limit",
@@ -801,7 +817,7 @@ describe("harness-stack swap", () => {
     let runCount = 0;
     let pending = false;
     try {
-      stacks.harnessStacks.clearLimitState(idB);
+      await stacks.harnessStacks.clearLimitState(idB);
       const state = db.tasks.get(task.id)!.harnessState!;
       const nextAttemptAt = Date.now();
       db.tasks.setHarnessState(task.id, {
@@ -818,13 +834,13 @@ describe("harness-stack swap", () => {
       }, 8000);
       after = db.tasks.get(task.id)!.harnessState;
       runCount = db.runs.listForTask(task.id).length;
-      pending = orch.hasPendingHarnessRetry(task.id);
+      pending = await orch.hasPendingHarnessRetry(task.id);
     } finally {
       orch.__setHarnessSwapSpawnHookForTest(prevHook);
       failover.cancelAutoRetry(task.id);
-      stacks.harnessStacks.clearLimitState(idA);
-      stacks.harnessStacks.clearLimitState(idB);
-      stacks.harnessStacks.delete(stack.id);
+      await stacks.harnessStacks.clearLimitState(idA);
+      await stacks.harnessStacks.clearLimitState(idB);
+      await stacks.harnessStacks.delete(stack.id);
     }
 
     expect(after?.allExhausted?.inFlight).not.toBe(true);
@@ -835,7 +851,7 @@ describe("harness-stack swap", () => {
     expect(pending).toBe(true);
   }, 20_000);
 
-  test("a failed delete keeps the copied conversation resumable", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a failed delete keeps the copied conversation resumable", async () => {
     const idA = `del-copy-a-${seq}`;
     const homeA = home(idA);
     alias(idA, homeA);
@@ -887,14 +903,14 @@ describe("harness-stack swap", () => {
     expect(existsSync(copied)).toBe(false);
   }, 15_000);
 
-  test("before any tool call the original prompt is retried on a fresh session", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("before any tool call the original prompt is retried on a fresh session", async () => {
     const idA = `clean-a-${seq}`;
     const idB = `clean-b-${seq}`;
     const homeA = home(idA);
     const homeB = home(idB);
     alias(idA, homeA);
     alias(idB, homeB);
-    const stack = stacks.harnessStacks.create({ label: "clean", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "clean", kind: "claude-code", members: [idA, idB] });
     const task = makeTask(idA, `no tools yet ${FAKE_CLAUDE_LIMIT_CLEAN_PROMPT_MARKER}`);
 
     // The clean-retry branch has no transfer and the fake driver does not echo
@@ -950,17 +966,17 @@ describe("harness-stack swap", () => {
     const text = formatHarnessSwapNotice(notice);
     expect(text).toContain("Restarting the request on this account.");
     expect(text).not.toContain("transferred conversation");
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("a follow-up turn that limits before its first tool call keeps the earlier conversation", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a follow-up turn that limits before its first tool call keeps the earlier conversation", async () => {
     const idA = `follow-a-${seq}`;
     const idB = `follow-b-${seq}`;
     const homeA = home(idA);
     const homeB = home(idB);
     alias(idA, homeA);
     alias(idB, homeB);
-    const stack = stacks.harnessStacks.create({ label: "follow-up", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "follow-up", kind: "claude-code", members: [idA, idB] });
     const task = makeTask(idA, "first ask");
 
     // An earlier turn on A already produced a provider conversation; the first
@@ -1007,16 +1023,16 @@ describe("harness-stack swap", () => {
     // parser); the formatted divider is what must not claim a restart.
     expect(notice.continuation).not.toBe("restarted");
     expect(formatHarnessSwapNotice(notice)).toContain("Continuing from the transferred conversation.");
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("a same-account retry after a follow-up limit also resumes the earlier conversation", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a same-account retry after a follow-up limit also resumes the earlier conversation", async () => {
     const idA = `follow-same-a-${seq}`;
     const idB = `follow-same-b-${seq}`;
     const homeA = home(idA);
     alias(idA, homeA);
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "follow-same", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "follow-same", kind: "claude-code", members: [idA, idB] });
     const task = makeTask(idA, "first ask");
     const sessionId = `prior-same-${task.id}`;
     const priorRunId = seedPriorConversation(task, idA, sessionId);
@@ -1024,7 +1040,7 @@ describe("harness-stack swap", () => {
     // The backup is still cooling, so the follow-up limit cannot leave the
     // account. A's own reset then re-picks A — the same-account retry must
     // resume the conversation a fresh session would throw away (R11-M1).
-    stacks.harnessStacks.setLimitState(idB, {
+    await stacks.harnessStacks.setLimitState(idB, {
       reason: "quota",
       resetAtMs: Date.now() + 120_000,
       message: "usage limit",
@@ -1040,7 +1056,7 @@ describe("harness-stack swap", () => {
       await waitFor(() => db.tasks.get(task.id)?.column === "blocked");
       expect(db.tasks.get(task.id)!.harnessState?.allExhausted).toBeTruthy();
 
-      stacks.harnessStacks.clearLimitState(idA);
+      await stacks.harnessStacks.clearLimitState(idA);
       const state = db.tasks.get(task.id)!.harnessState!;
       const nextAttemptAt = Date.now();
       db.tasks.setHarnessState(task.id, {
@@ -1055,8 +1071,8 @@ describe("harness-stack swap", () => {
       }, 8000);
     } finally {
       orch.__setHarnessSwapPromptHookForTest(prevPromptHook);
-      stacks.harnessStacks.clearLimitState(idA);
-      stacks.harnessStacks.clearLimitState(idB);
+      await stacks.harnessStacks.clearLimitState(idA);
+      await stacks.harnessStacks.clearLimitState(idB);
     }
 
     const runs = [...db.runs.listForTask(task.id)].sort((a, b) => a.startedAt - b.startedAt);
@@ -1070,15 +1086,15 @@ describe("harness-stack swap", () => {
     const { composeHarnessStackContinuationPrompt } = await import("../shared/harness-stack.ts");
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toBe(composeHarnessStackContinuationPrompt());
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("boot keeps a settled successor's outcome instead of blocking a stale pending swap", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("boot keeps a settled successor's outcome instead of blocking a stale pending swap", async () => {
     const idA = `boot-a-${seq}`;
     const idB = `boot-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "boot-reconcile", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "boot-reconcile", kind: "claude-code", members: [idA, idB] });
     const task = makeTask(idB, "already continued");
     const oldRunId = randomUUID();
     const successorId = randomUUID();
@@ -1123,13 +1139,13 @@ describe("harness-stack swap", () => {
     // The successor already succeeded; boot must not overwrite that with a
     // "core restarted mid-switch" block.
     expect(after.column).toBe("review");
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("a 1-member stack settles like a lone account and drains a follow-up typed during the limit", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a 1-member stack settles like a lone account and drains a follow-up typed during the limit", async () => {
     const idA = `inert-a-${seq}`;
     alias(idA, home(idA));
-    const stack = stacks.harnessStacks.create({ label: "inert", kind: "claude-code", members: [idA] });
+    const stack = await stacks.harnessStacks.create({ label: "inert", kind: "claude-code", members: [idA] });
     const task = makeTask(idA, `limit ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
 
     const prev = orch.__setHarnessSwapSettleHookForTest(async (hookedTaskId, runId, phase) => {
@@ -1171,15 +1187,54 @@ describe("harness-stack swap", () => {
       .flatMap((r) => db.runs.events(r.id))
       .filter((e) => e.stream === "user" && e.data.includes("follow-up during the limit"));
     expect(userBubbles).toHaveLength(1);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 
-  test("a pending all-exhausted retry is reported and can be cancelled before it fires", async () => {
+  // The card moves to `blocked` before the retry is armed: whoever reacts to
+  // that event must still be told the task may continue.
+  test.skipIf(AGETOR_WINDOWS_SKIP)("an exhausted task still counts as continuing when its card turns blocked", async () => {
+    const idA = `undecided-a-${seq}`;
+    const idB = `undecided-b-${seq}`;
+    alias(idA, home(idA));
+    alias(idB, home(idB));
+    const stack = await stacks.harnessStacks.create({ label: "undecided", kind: "claude-code", members: [idA, idB] });
+    await stacks.harnessStacks.setLimitState(idB, {
+      reason: "quota",
+      resetAtMs: Date.now() + 120_000,
+      message: "usage limit",
+      source: "claude-pane",
+    });
+    const task = makeTask(idA, `limit ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
+    let atBlocked: Promise<boolean> | null = null;
+    const unsubscribe = orch.subscribeGlobal((e: GlobalEvent) => {
+      if (e.kind === "column" && e.taskId === task.id && e.column === "blocked") {
+        atBlocked ??= orch.mayContinueOnHarnessStack(task.id);
+      }
+    });
+    try {
+      expect(await orch.startTask(task.id)).toHaveProperty("runId");
+      await waitFor(() => atBlocked !== null);
+      expect(await atBlocked!).toBe(true);
+      await waitFor(() => (db.tasks.get(task.id)!.harnessState?.allExhausted?.nextAttemptAt ?? 0) > 0);
+      expect(await orch.mayContinueOnHarnessStack(task.id)).toBe(true);
+      await orch.cancelHarnessRetryForTask(task.id);
+      // The settlement may still be closing its window.
+      await waitFor(async () => !await orch.mayContinueOnHarnessStack(task.id));
+      expect(await orch.mayContinueOnHarnessStack(task.id)).toBe(false);
+    } finally {
+      unsubscribe();
+      failover.cancelAutoRetry(task.id);
+      await stacks.harnessStacks.clearLimitState(idB);
+      await stacks.harnessStacks.delete(stack.id);
+    }
+  }, 15_000);
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a pending all-exhausted retry is reported and can be cancelled before it fires", async () => {
     const idA = `pending-a-${seq}`;
     const idB = `pending-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "pending-retry", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "pending-retry", kind: "claude-code", members: [idA, idB] });
     const task = makeTask(idA, "never runs");
     const now = Date.now();
     db.tasks.setHarnessState(task.id, {
@@ -1200,26 +1255,26 @@ describe("harness-stack swap", () => {
     });
     failover.armAutoRetry(task.id, now + 60);
 
-    expect(orch.hasPendingHarnessRetry(task.id)).toBe(true);
-    expect(orch.cancelHarnessRetryForTask(task.id)).toBe(true);
-    expect(orch.hasPendingHarnessRetry(task.id)).toBe(false);
+    expect(await orch.hasPendingHarnessRetry(task.id)).toBe(true);
+    expect(await orch.cancelHarnessRetryForTask(task.id)).toBe(true);
+    expect(await orch.hasPendingHarnessRetry(task.id)).toBe(false);
     expect(db.tasks.get(task.id)!.harnessState!.allExhausted).toBeNull();
-    expect(orch.cancelHarnessRetryForTask(task.id)).toBe(false);
+    expect(await orch.cancelHarnessRetryForTask(task.id)).toBe(false);
     // The handle itself is gone, not merely a state the callback would ignore.
     expect(failover.hasArmedAutoRetry(task.id)).toBe(false);
 
     await new Promise((r) => setTimeout(r, 150));
     // The timer was cleared, not fired: no run appeared.
     expect(db.runs.listForTask(task.id)).toHaveLength(0);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("a Stop in the settlement window aborts the swap before a successor exists", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a Stop in the settlement window aborts the swap before a successor exists", async () => {
     const idA = `stop-window-a-${seq}`;
     const idB = `stop-window-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "stop-window", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "stop-window", kind: "claude-code", members: [idA, idB] });
     const task = makeTask(idA, `limit ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
 
     const prev = orch.__setHarnessSwapSettleHookForTest(async (stoppedTaskId, runId, phase) => {
@@ -1248,16 +1303,16 @@ describe("harness-stack swap", () => {
     expect(after.agent).toBe(idA);
     expect(after.harnessState?.pendingSwap ?? null).toBeNull();
     expect(after.harnessState?.allExhausted ?? null).toBeNull();
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("a Stop while the train is exhausted blocks no card and arms no retry", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a Stop while the train is exhausted blocks no card and arms no retry", async () => {
     const idA = `stop-ex-a-${seq}`;
     const idB = `stop-ex-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "stop-exhausted", kind: "claude-code", members: [idA, idB] });
-    stacks.harnessStacks.setLimitState(idB, {
+    const stack = await stacks.harnessStacks.create({ label: "stop-exhausted", kind: "claude-code", members: [idA, idB] });
+    await stacks.harnessStacks.setLimitState(idB, {
       reason: "quota",
       resetAtMs: Date.now() + 120_000,
       message: "usage limit",
@@ -1275,22 +1330,22 @@ describe("harness-stack swap", () => {
       await waitFor(() => db.tasks.get(task.id)?.column === "ready");
     } finally {
       orch.__setHarnessSwapSettleHookForTest(prev);
-      stacks.harnessStacks.clearLimitState(idB);
+      await stacks.harnessStacks.clearLimitState(idB);
     }
 
     const after = db.tasks.get(task.id)!;
     expect(after.column).toBe("ready");
     expect(after.harnessState?.allExhausted ?? null).toBeNull();
     expect(db.runs.listForTask(task.id)).toHaveLength(1);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("an archive during the mirror/transfer never resurrects the swap", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("an archive during the mirror/transfer never resurrects the swap", async () => {
     const idA = `arch-a-${seq}`;
     const idB = `arch-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "archive", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "archive", kind: "claude-code", members: [idA, idB] });
     const task = makeTask(idA, `limit ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
 
     const prev = orch.__setHarnessSwapSettleHookForTest(async (archivedTaskId, _runId, phase) => {
@@ -1309,26 +1364,26 @@ describe("harness-stack swap", () => {
     expect(db.runs.listForTask(task.id)).toHaveLength(1);
     expect(db.tasks.get(task.id)?.agent).toBe(idA);
     expect(db.tasks.get(task.id)?.harnessState?.pendingSwap ?? null).toBeNull();
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("a pane limit passthrough drops the paused REPL session", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a pane limit passthrough drops the paused REPL session", async () => {
     const idA = `pane-pass-a-${seq}`;
     const idB = `pane-pass-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "pane-pass", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "pane-pass", kind: "claude-code", members: [idA, idB] });
     const task = makeTask(idA, `pane limit ${FAKE_CLAUDE_LIMIT_PANE_PROMPT_MARKER}`);
     // The pane notice leaves the REPL parked; model that state explicitly.
     claude.__forTest.installSession(task.id, path.join(DATA_DIR, "pane-session.jsonl"));
 
     let observed = 0;
-    const prev = orch.__setHarnessLimitObservedHookForTest((observedTaskId) => {
+    const prev = orch.__setHarnessLimitObservedHookForTest(async (observedTaskId) => {
       orch.__setHarnessLimitObservedHookForTest(null);
       expect(observedTaskId).toBe(task.id);
       observed++;
       // No swap target left when the settlement resolves (M1 window).
-      stacks.harnessStacks.delete(stack.id);
+      await stacks.harnessStacks.delete(stack.id);
     });
     try {
       await orch.startTask(task.id);
@@ -1353,20 +1408,20 @@ describe("harness-stack swap", () => {
     expect(claude.hasSessionState(task.id)).toBe(false);
   }, 15_000);
 
-  test("a limit on a stack deleted mid-turn is recorded failed, never a false success", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a limit on a stack deleted mid-turn is recorded failed, never a false success", async () => {
     const idA = `gone-a-${seq}`;
     const idB = `gone-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "gone", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "gone", kind: "claude-code", members: [idA, idB] });
     const task = makeTask(idA, `limit ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
 
-    const prev = orch.__setHarnessLimitObservedHookForTest((observedTaskId) => {
+    const prev = orch.__setHarnessLimitObservedHookForTest(async (observedTaskId) => {
       orch.__setHarnessLimitObservedHookForTest(null);
       expect(observedTaskId).toBe(task.id);
       // The user deletes the stack while the limited turn is still settling,
       // so there is no swap target left when the done handler decides.
-      stacks.harnessStacks.delete(stack.id);
+      await stacks.harnessStacks.delete(stack.id);
     });
     try {
       const started = await orch.startTask(task.id);
@@ -1395,12 +1450,12 @@ describe("harness-stack swap", () => {
     expect(lines.some((l) => l.includes("not in a stack"))).toBe(false);
   }, 15_000);
 
-  test("a refused archive keeps an armed failover retry and its lap state", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a refused archive keeps an armed failover retry and its lap state", async () => {
     const idA = `arch-refuse-a-${seq}`;
     const idB = `arch-refuse-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "arch-refuse", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "arch-refuse", kind: "claude-code", members: [idA, idB] });
     const task = makeTask(idA, "never runs");
     const now = Date.now();
     db.tasks.setHarnessState(task.id, {
@@ -1420,7 +1475,7 @@ describe("harness-stack swap", () => {
       lastMove: null,
     });
     failover.armAutoRetry(task.id, now + 60_000);
-    expect(orch.hasPendingHarnessRetry(task.id)).toBe(true);
+    expect(await orch.hasPendingHarnessRetry(task.id)).toBe(true);
 
     // The card is not in Done, so the archive is refused — and a refused
     // archive must not cancel the retry or drop the exhausted countdown.
@@ -1428,16 +1483,16 @@ describe("harness-stack swap", () => {
     expect("error" in result).toBe(true);
     expect(db.tasks.get(task.id)!.archivedAt).toBeNull();
     expect(db.tasks.get(task.id)!.harnessState?.allExhausted).not.toBeNull();
-    expect(orch.hasPendingHarnessRetry(task.id)).toBe(true);
+    expect(await orch.hasPendingHarnessRetry(task.id)).toBe(true);
 
-    expect(orch.cancelHarnessRetryForTask(task.id)).toBe(true);
-    stacks.harnessStacks.delete(stack.id);
+    expect(await orch.cancelHarnessRetryForTask(task.id)).toBe(true);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("a one-member stack is inert: the limit settles normally with no retry", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a one-member stack is inert: the limit settles normally with no retry", async () => {
     const idA = `solo-a-${seq}`;
     alias(idA, home(idA));
-    const stack = stacks.harnessStacks.create({ label: "solo", kind: "claude-code", members: [idA] });
+    const stack = await stacks.harnessStacks.create({ label: "solo", kind: "claude-code", members: [idA] });
     const task = makeTask(idA, `limit ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
     await orch.startTask(task.id);
     await waitFor(() => db.tasks.get(task.id)?.column !== "running");
@@ -1447,10 +1502,10 @@ describe("harness-stack swap", () => {
     expect(after.harnessState?.allExhausted ?? null).toBeNull();
     expect(after.harnessState?.pendingSwap ?? null).toBeNull();
     expect(db.runs.listForTask(task.id)).toHaveLength(1);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("only Claude's synthetic api-error status is classified from raw text", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("only Claude's synthetic api-error status is classified from raw text", () => {
     // The classifier itself would flag all of these — that is why the gate
     // must keep arbitrary status prose (a compaction/background summary, an
     // account label) away from it. A false positive swaps/duplicates work.
@@ -1479,13 +1534,13 @@ describe("harness-stack swap", () => {
 // route, records a `manual-switch` move (not "the previous account left"), and
 // holds the task's start claim for the whole transcript copy so a Run or a
 // message cannot touch the old account's still-live REPL.
-describe("manual same-stack account switch", () => {
-  test("records lastMove reason manual-switch and copies the conversation", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("manual same-stack account switch", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("records lastMove reason manual-switch and copies the conversation", async () => {
     const idA = `manual-a-${seq}`;
     const idB = `manual-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "manual", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "manual", kind: "claude-code", members: [idA, idB] });
     const task = makeTask(idA, "manual switch");
     seedPriorConversation(task, idA, "11111111-1111-4111-8111-111111111111");
 
@@ -1500,15 +1555,15 @@ describe("manual same-stack account switch", () => {
     // The conversation genuinely moved: the handoff is what a later resume reads.
     expect(db.harnessSessionHandoffs.get(task.id, idB, "claude_session_id")?.sessionId)
       .toBe("11111111-1111-4111-8111-111111111111");
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("records manual-switch even when the task has no recorded session (review S2)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("records manual-switch even when the task has no recorded session (review S2)", async () => {
     const idA = `manual-nosession-a-${seq}`;
     const idB = `manual-nosession-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "manual-nosession", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "manual-nosession", kind: "claude-code", members: [idA, idB] });
     const task = makeTask(idA, "manual switch without a session");
     // Nothing ran on the old account: there is no transcript to copy, but the
     // user still made a manual move inside the stack.
@@ -1525,15 +1580,15 @@ describe("manual same-stack account switch", () => {
     expect(state?.lastMove).toMatchObject({ from: idA, to: idB, reason: "manual-switch" });
     expect(state?.pendingSwap ?? null).toBeNull();
     expect(db.harnessSessionHandoffs.get(task.id, idB, "claude_session_id")).toBeNull();
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("a held switch claim refuses a Run and a message, then clears", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a held switch claim refuses a Run and a message, then clears", async () => {
     const idA = `hold-a-${seq}`;
     const idB = `hold-b-${seq}`;
     alias(idA, home(idA));
     alias(idB, home(idB));
-    const stack = stacks.harnessStacks.create({ label: "hold", kind: "claude-code", members: [idA, idB] });
+    const stack = await stacks.harnessStacks.create({ label: "hold", kind: "claude-code", members: [idA, idB] });
     const task = makeTask(idA, "hold");
 
     // A run row so `sendInput` has something to address (it declines before
@@ -1556,19 +1611,19 @@ describe("manual same-stack account switch", () => {
     } as never);
     db.tasks.update(task.id, { runId, column: "review" });
 
-    expect(orch.claimTaskForAccountSwitch(task.id)).toBe(true);
+    expect(await orch.claimTaskForAccountSwitch(task.id)).toBe(true);
     // A second switch cannot steal the claim.
-    expect(orch.claimTaskForAccountSwitch(task.id)).toBe(false);
+    expect(await orch.claimTaskForAccountSwitch(task.id)).toBe(false);
     const started = await orch.startTask(task.id);
     expect("error" in started && started.error).toContain("switching accounts");
     const sent = await orch.sendInput(runId, "hello during the copy", { bounded: false });
     expect(sent.delivered).toBe(false);
     if (!sent.delivered) expect(sent.reason).toContain("switching accounts");
 
-    orch.releaseTaskAccountSwitch(task.id);
+    await orch.releaseTaskAccountSwitch(task.id);
     // After release the claim is free again; nothing is left gate-closed.
-    expect(orch.claimTaskForAccountSwitch(task.id)).toBe(true);
-    orch.releaseTaskAccountSwitch(task.id);
-    stacks.harnessStacks.delete(stack.id);
+    expect(await orch.claimTaskForAccountSwitch(task.id)).toBe(true);
+    await orch.releaseTaskAccountSwitch(task.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 });

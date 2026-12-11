@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/tmux/ssh stubs and macOS paths).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { describe, test, expect, beforeEach, afterEach, setSystemTime } from "bun:test";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,7 +28,7 @@ const checkAgent = (kind: AgentKind) => checkHarness(builtin(kind));
 const ORIGINAL_PATH = process.env.PATH;
 let sandbox: string | null = null;
 
-beforeEach(() => {
+if (!AGETOR_WINDOWS_SKIP) beforeEach(() => {
   delete process.env.AGETOR_CODEX_BIN;
   delete process.env.AGETOR_CLAUDE_BIN;
   delete process.env.AGETOR_GEMINI_BIN;
@@ -36,12 +41,12 @@ beforeEach(() => {
   __testing.clearStatusCache();
 });
 
-afterEach(() => {
+if (!AGETOR_WINDOWS_SKIP) afterEach(() => {
   process.env.PATH = ORIGINAL_PATH;
   if (sandbox) rmSync(sandbox, { recursive: true, force: true });
 });
 
-test("returns available=true with version for a real binary (claude needs tmux too)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("returns available=true with version for a real binary (claude needs tmux too)", async () => {
   // /bin/echo stands in for both claude and tmux so the dual probe passes
   // without either CLI installed. We don't assert the version string — just
   // that the probe completes and reports available.
@@ -53,7 +58,7 @@ test("returns available=true with version for a real binary (claude needs tmux t
   expect(status.reason).toBeNull();
 });
 
-test("claude-code is unavailable when tmux is missing, with the install hint", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claude-code is unavailable when tmux is missing, with the install hint", async () => {
   process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
   process.env.AGETOR_TMUX_BIN = "definitely-not-tmux-xyz123";
   const status = await checkAgent("claude-code");
@@ -62,7 +67,7 @@ test("claude-code is unavailable when tmux is missing, with the install hint", a
   expect(status.installHint).toContain("tmux");
 });
 
-test("returns available=false with install hint when the bin is missing", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("returns available=false with install hint when the bin is missing", async () => {
   process.env.AGETOR_CODEX_BIN = "definitely-not-a-real-binary-xyz123";
   const status = await checkAgent("codex");
   expect(status.available).toBe(false);
@@ -71,7 +76,7 @@ test("returns available=false with install hint when the bin is missing", async 
   expect(status.installHint).toContain("codex");
 });
 
-test("returns available=true with version for a real gemini binary (no tmux dependency, like codex)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("returns available=true with version for a real gemini binary (no tmux dependency, like codex)", async () => {
   process.env.AGETOR_GEMINI_BIN = "/bin/echo";
   const status = await checkAgent("gemini");
   expect(status.available).toBe(true);
@@ -79,7 +84,7 @@ test("returns available=true with version for a real gemini binary (no tmux depe
   expect(status.reason).toBeNull();
 });
 
-test("gemini returns available=false with install hint when the bin is missing", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("gemini returns available=false with install hint when the bin is missing", async () => {
   process.env.AGETOR_GEMINI_BIN = "definitely-not-a-real-binary-xyz123";
   const status = await checkAgent("gemini");
   expect(status.available).toBe(false);
@@ -116,7 +121,7 @@ function plantFakeNativeClaude(): { harnessHome: string } {
   return { harnessHome };
 }
 
-test("claude-code alias with a CLAUDE_CONFIG_DIR override is available without pre-linking the harness home", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claude-code alias with a CLAUDE_CONFIG_DIR override is available without pre-linking the harness home", async () => {
   // Regression: previously we set HOME=<harness home> on spawn and so had to
   // pre-link <harness home>/.local/bin/claude to satisfy claude's native-
   // install integrity check. After switching to CLAUDE_CONFIG_DIR=<home> the
@@ -146,7 +151,7 @@ test("claude-code alias with a CLAUDE_CONFIG_DIR override is available without p
 // probes `--help` and looks for a marker string unique to Vercel's fx
 // ("coding agent"). See agent-status.ts's probeHelp/FX_HELP_MARKER.
 
-test("fx returns available=false with install hint when the bin is missing", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx returns available=false with install hint when the bin is missing", async () => {
   process.env.AGETOR_FX_BIN = "definitely-not-a-real-binary-xyz123";
   const status = await checkAgent("fx");
   expect(status.available).toBe(false);
@@ -177,7 +182,7 @@ function plantFakeFxBin(helpText: string): string {
   return bin;
 }
 
-test("fx returns available=true when --version succeeds and --help contains the 'coding agent' marker", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx returns available=true when --version succeeds and --help contains the 'coding agent' marker", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxBin("Fast, native coding agent for the terminal");
   const status = await checkAgent("fx");
   expect(status.available).toBe(true);
@@ -186,7 +191,7 @@ test("fx returns available=true when --version succeeds and --help contains the 
   expect(status.installHint).toBeNull();
 });
 
-test("fx returns available=false with the wrong-binary hint when --help lacks the marker (e.g. the npm JSON-viewer 'fx')", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx returns available=false with the wrong-binary hint when --help lacks the marker (e.g. the npm JSON-viewer 'fx')", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxBin("Terminal JSON viewer");
   const status = await checkAgent("fx");
   expect(status.available).toBe(false);
@@ -225,7 +230,7 @@ function plantFakeFxStatusBin(statusBody: string): string {
   return bin;
 }
 
-test("fx status --json auth:missing with auth_help -> loggedIn:false, authHelp verbatim, available stays true", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json auth:missing with auth_help -> loggedIn:false, authHelp verbatim, available stays true", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(
     `echo '{"auth":"missing","auth_help":"Run fx login"}'\n  exit 0`,
   );
@@ -235,7 +240,7 @@ test("fx status --json auth:missing with auth_help -> loggedIn:false, authHelp v
   expect(status.authHelp).toBe("Run fx login");
 });
 
-test("fx status --json auth:missing without auth_help -> fallback authHelp text", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json auth:missing without auth_help -> fallback authHelp text", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(`echo '{"auth":"missing"}'\n  exit 0`);
   const status = await checkAgent("fx");
   expect(status.available).toBe(true);
@@ -245,7 +250,7 @@ test("fx status --json auth:missing without auth_help -> fallback authHelp text"
   expect(status.authHelp).toBe("Run fx login to sign in.");
 });
 
-test("fx status --json auth:ok (any non-'missing' value) -> loggedIn:true, authHelp:null", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json auth:ok (any non-'missing' value) -> loggedIn:true, authHelp:null", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(`echo '{"auth":"ok","plan":"pro"}'\n  exit 0`);
   const status = await checkAgent("fx");
   expect(status.available).toBe(true);
@@ -253,7 +258,7 @@ test("fx status --json auth:ok (any non-'missing' value) -> loggedIn:true, authH
   expect(status.authHelp).toBeNull();
 });
 
-test("fx status --json prints nothing -> fail-open (loggedIn:null, authHelp:null), available still true", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json prints nothing -> fail-open (loggedIn:null, authHelp:null), available still true", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(`exit 0`);
   const status = await checkAgent("fx");
   expect(status.available).toBe(true);
@@ -261,7 +266,7 @@ test("fx status --json prints nothing -> fail-open (loggedIn:null, authHelp:null
   expect(status.authHelp).toBeNull();
 });
 
-test("fx status --json prints non-JSON -> fail-open (loggedIn:null, authHelp:null)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json prints non-JSON -> fail-open (loggedIn:null, authHelp:null)", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(`echo 'not json at all'\n  exit 0`);
   const status = await checkAgent("fx");
   expect(status.available).toBe(true);
@@ -269,7 +274,7 @@ test("fx status --json prints non-JSON -> fail-open (loggedIn:null, authHelp:nul
   expect(status.authHelp).toBeNull();
 });
 
-test("fx status --json exits non-zero (even with parseable JSON on stdout) -> fail-open (loggedIn:null)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json exits non-zero (even with parseable JSON on stdout) -> fail-open (loggedIn:null)", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(`echo '{"auth":"missing"}'\n  exit 1`);
   const status = await checkAgent("fx");
   expect(status.available).toBe(true);
@@ -277,7 +282,7 @@ test("fx status --json exits non-zero (even with parseable JSON on stdout) -> fa
   expect(status.authHelp).toBeNull();
 });
 
-test("a non-fx kind never populates loggedIn/authHelp (stays null even when available)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a non-fx kind never populates loggedIn/authHelp (stays null even when available)", async () => {
   process.env.AGETOR_CODEX_BIN = "/bin/echo";
   const status = await checkAgent("codex");
   expect(status.available).toBe(true);
@@ -294,7 +299,7 @@ test("a non-fx kind never populates loggedIn/authHelp (stays null even when avai
 // (`AI_GATEWAY_API_KEY`/`VERCEL_OIDC_TOKEN`) is exempt from this gate
 // entirely — see agent-status.ts's probeStatus doc comment.
 
-test("fx status --json expired + non-refreshable login, no auth_help -> loggedIn:false, fallback expired-login text", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json expired + non-refreshable login, no auth_help -> loggedIn:false, fallback expired-login text", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(
     `echo '{"auth":"fx login","auth_expired":true,"auth_refreshable":false}'\n  exit 0`,
   );
@@ -306,7 +311,7 @@ test("fx status --json expired + non-refreshable login, no auth_help -> loggedIn
   expect(status.authHelp).toBe("fx login has expired — run fx login to sign in again.");
 });
 
-test("fx status --json expired + non-refreshable login, with auth_help -> authHelp verbatim from fx", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json expired + non-refreshable login, with auth_help -> authHelp verbatim from fx", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(
     `echo '{"auth":"fx login","auth_expired":true,"auth_refreshable":false,"auth_help":"custom fx text"}'\n  exit 0`,
   );
@@ -315,7 +320,7 @@ test("fx status --json expired + non-refreshable login, with auth_help -> authHe
   expect(status.authHelp).toBe("custom fx text");
 });
 
-test("fx status --json expired but still refreshable -> stays fail-open, loggedIn:true", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json expired but still refreshable -> stays fail-open, loggedIn:true", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(
     `echo '{"auth":"fx login","auth_expired":true,"auth_refreshable":true}'\n  exit 0`,
   );
@@ -324,14 +329,14 @@ test("fx status --json expired but still refreshable -> stays fail-open, loggedI
   expect(status.authHelp).toBeNull();
 });
 
-test("fx status --json 0.0.6-shaped payload (auth_expired/auth_refreshable absent entirely) -> loggedIn:true (pre-0.0.7 regression)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json 0.0.6-shaped payload (auth_expired/auth_refreshable absent entirely) -> loggedIn:true (pre-0.0.7 regression)", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(`echo '{"auth":"fx login"}'\n  exit 0`);
   const status = await checkAgent("fx");
   expect(status.loggedIn).toBe(true);
   expect(status.authHelp).toBeNull();
 });
 
-test('fx status --json auth_expired is a non-boolean string ("yes") -> fails open, loggedIn:true', async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)('fx status --json auth_expired is a non-boolean string ("yes") -> fails open, loggedIn:true', async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(
     `echo '{"auth":"fx login","auth_expired":"yes","auth_refreshable":false}'\n  exit 0`,
   );
@@ -340,7 +345,7 @@ test('fx status --json auth_expired is a non-boolean string ("yes") -> fails ope
   expect(status.authHelp).toBeNull();
 });
 
-test("fx status --json auth_expired is a non-boolean number (1) -> fails open, loggedIn:true", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json auth_expired is a non-boolean number (1) -> fails open, loggedIn:true", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(
     `echo '{"auth":"fx login","auth_expired":1,"auth_refreshable":false}'\n  exit 0`,
   );
@@ -349,7 +354,7 @@ test("fx status --json auth_expired is a non-boolean number (1) -> fails open, l
   expect(status.authHelp).toBeNull();
 });
 
-test('fx status --json auth_refreshable is a non-boolean string ("false") -> fails open, loggedIn:true', async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)('fx status --json auth_refreshable is a non-boolean string ("false") -> fails open, loggedIn:true', async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(
     `echo '{"auth":"fx login","auth_expired":true,"auth_refreshable":"false"}'\n  exit 0`,
   );
@@ -358,7 +363,7 @@ test('fx status --json auth_refreshable is a non-boolean string ("false") -> fai
   expect(status.authHelp).toBeNull();
 });
 
-test("fx status --json auth_refreshable is a non-boolean number (0) -> fails open, loggedIn:true", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json auth_refreshable is a non-boolean number (0) -> fails open, loggedIn:true", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(
     `echo '{"auth":"fx login","auth_expired":true,"auth_refreshable":0}'\n  exit 0`,
   );
@@ -367,7 +372,7 @@ test("fx status --json auth_refreshable is a non-boolean number (0) -> fails ope
   expect(status.authHelp).toBeNull();
 });
 
-test("fx status --json auth:AI_GATEWAY_API_KEY is exempt from the expired-login gate -> always loggedIn:true", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json auth:AI_GATEWAY_API_KEY is exempt from the expired-login gate -> always loggedIn:true", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(
     `echo '{"auth":"AI_GATEWAY_API_KEY","auth_expired":true,"auth_refreshable":false}'\n  exit 0`,
   );
@@ -376,7 +381,7 @@ test("fx status --json auth:AI_GATEWAY_API_KEY is exempt from the expired-login 
   expect(status.authHelp).toBeNull();
 });
 
-test("fx status --json auth:VERCEL_OIDC_TOKEN is exempt from the expired-login gate -> always loggedIn:true", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json auth:VERCEL_OIDC_TOKEN is exempt from the expired-login gate -> always loggedIn:true", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(
     `echo '{"auth":"VERCEL_OIDC_TOKEN","auth_expired":true,"auth_refreshable":false}'\n  exit 0`,
   );
@@ -417,7 +422,7 @@ function fullFxStatusPayload(authRefreshable: boolean): string {
   });
 }
 
-test("fx status --json full realistic 0.0.7 payload (mcp/team/etc additive fields) with auth_refreshable:true -> parses fine, loggedIn:true", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json full realistic 0.0.7 payload (mcp/team/etc additive fields) with auth_refreshable:true -> parses fine, loggedIn:true", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(`echo '${fullFxStatusPayload(true)}'\n  exit 0`);
   const status = await checkAgent("fx");
   expect(status.available).toBe(true);
@@ -425,7 +430,7 @@ test("fx status --json full realistic 0.0.7 payload (mcp/team/etc additive field
   expect(status.authHelp).toBeNull();
 });
 
-test("fx status --json full realistic 0.0.7 payload with auth_refreshable:false -> parses fine, loggedIn:false", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json full realistic 0.0.7 payload with auth_refreshable:false -> parses fine, loggedIn:false", async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBin(`echo '${fullFxStatusPayload(false)}'\n  exit 0`);
   const status = await checkAgent("fx");
   expect(status.available).toBe(true);
@@ -489,7 +494,7 @@ function plantFakeFxStatusBinVersioned(version: string, statusBody: string): str
   return bin;
 }
 
-test("fx status --json realistic 0.0.8 payload (AI_GATEWAY_API_KEY, no top-level version, no auth_expired) -> loggedIn:true, authHelp:null; stub reports version 0.0.8", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json realistic 0.0.8 payload (AI_GATEWAY_API_KEY, no top-level version, no auth_expired) -> loggedIn:true, authHelp:null; stub reports version 0.0.8", async () => {
   const payload = fx008StatusPayload("AI_GATEWAY_API_KEY");
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBinVersioned("0.0.8", `echo '${payload}'\n  exit 0`);
   const status = await checkAgent("fx");
@@ -499,8 +504,8 @@ test("fx status --json realistic 0.0.8 payload (AI_GATEWAY_API_KEY, no top-level
   expect(status.authHelp).toBeNull();
 });
 
-describe("fx upgrade notice (fx < 0.0.15)", () => {
-  test.each([
+describe.skipIf(AGETOR_WINDOWS_SKIP)("fx upgrade notice (fx < 0.0.15)", () => {
+  if (!AGETOR_WINDOWS_SKIP) test.each([
     ["0.0.14", true],
     ["0.0.8", true],
     ["0.0.15", false],
@@ -516,7 +521,7 @@ describe("fx upgrade notice (fx < 0.0.15)", () => {
   });
 });
 
-test('fx status --json auth:"host managed" (FX_AUTH_MODE=host-managed, an embedding-host feature agetor never sets) -> fail-open fallthrough, loggedIn:true, authHelp:null', async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)('fx status --json auth:"host managed" (FX_AUTH_MODE=host-managed, an embedding-host feature agetor never sets) -> fail-open fallthrough, loggedIn:true, authHelp:null', async () => {
   const payload = fx008StatusPayload("host managed");
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBinVersioned("0.0.8", `echo '${payload}'\n  exit 0`);
   const status = await checkAgent("fx");
@@ -525,7 +530,7 @@ test('fx status --json auth:"host managed" (FX_AUTH_MODE=host-managed, an embedd
   expect(status.authHelp).toBeNull();
 });
 
-test("fx status --json auth:missing with fx 0.0.8's real auth_help sentence -> loggedIn:false, authHelp verbatim", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json auth:missing with fx 0.0.8's real auth_help sentence -> loggedIn:false, authHelp verbatim", async () => {
   const payload = fx008StatusPayload("missing", {
     auth_help:
       "fx needs access to Vercel AI Gateway. Run fx login to sign in, fx setup to use an API key, or set AI_GATEWAY_API_KEY.",
@@ -574,7 +579,7 @@ function fx010StatusPayload(auth: string, extra: Record<string, unknown> = {}): 
   });
 }
 
-test("fx status --json realistic 0.0.10 payload (AI_GATEWAY_API_KEY, build_revision 1210c2756ea8) -> loggedIn:true, authHelp:null; stub reports version 0.0.10", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json realistic 0.0.10 payload (AI_GATEWAY_API_KEY, build_revision 1210c2756ea8) -> loggedIn:true, authHelp:null; stub reports version 0.0.10", async () => {
   const payload = fx010StatusPayload("AI_GATEWAY_API_KEY");
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBinVersioned("0.0.10", `echo '${payload}'\n  exit 0`);
   const status = await checkAgent("fx");
@@ -584,7 +589,7 @@ test("fx status --json realistic 0.0.10 payload (AI_GATEWAY_API_KEY, build_revis
   expect(status.authHelp).toBeNull();
 });
 
-test('fx status --json 0.0.10 auth:"host managed" (FX_AUTH_MODE=host-managed) -> fail-open fallthrough, loggedIn:true, authHelp:null', async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)('fx status --json 0.0.10 auth:"host managed" (FX_AUTH_MODE=host-managed) -> fail-open fallthrough, loggedIn:true, authHelp:null', async () => {
   const payload = fx010StatusPayload("host managed");
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBinVersioned("0.0.10", `echo '${payload}'\n  exit 0`);
   const status = await checkAgent("fx");
@@ -593,7 +598,7 @@ test('fx status --json 0.0.10 auth:"host managed" (FX_AUTH_MODE=host-managed) ->
   expect(status.authHelp).toBeNull();
 });
 
-test("fx status --json 0.0.10 auth:missing with fx 0.0.10's real auth_help sentence -> loggedIn:false, authHelp verbatim", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json 0.0.10 auth:missing with fx 0.0.10's real auth_help sentence -> loggedIn:false, authHelp verbatim", async () => {
   const payload = fx010StatusPayload("missing", {
     auth_help:
       "fx needs access to Vercel AI Gateway. Run fx login to sign in, fx setup to use an API key, or set AI_GATEWAY_API_KEY.",
@@ -607,7 +612,7 @@ test("fx status --json 0.0.10 auth:missing with fx 0.0.10's real auth_help sente
   );
 });
 
-test("fx status --json 0.0.10 payload with permission_mode:\"yolo\" (the live full-access probe's on-wire value, full-access -> yolo) -> surfaced as fxProfilePermissionMode, loggedIn unaffected", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json 0.0.10 payload with permission_mode:\"yolo\" (the live full-access probe's on-wire value, full-access -> yolo) -> surfaced as fxProfilePermissionMode, loggedIn unaffected", async () => {
   const payload = fx010StatusPayload("AI_GATEWAY_API_KEY", { permission_mode: "yolo" });
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBinVersioned("0.0.10", `echo '${payload}'\n  exit 0`);
   const status = await checkAgent("fx");
@@ -651,7 +656,7 @@ function fx014StatusPayload(extra: Record<string, unknown> = {}): string {
   return JSON.stringify(payload);
 }
 
-test('fx 0.0.14 status --json permission_mode:"ask" -> fxProfilePermissionMode "ask", login state unaffected', async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)('fx 0.0.14 status --json permission_mode:"ask" -> fxProfilePermissionMode "ask", login state unaffected', async () => {
   const payload = fx014StatusPayload({ permission_mode: "ask", mode: "ask" });
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBinVersioned("0.0.14", `echo '${payload}'\n  exit 0`);
   const status = await checkAgent("fx");
@@ -662,12 +667,12 @@ test('fx 0.0.14 status --json permission_mode:"ask" -> fxProfilePermissionMode "
   expect(status.fxProfilePermissionMode).toBe("ask");
 });
 
-test('fx 0.0.14 status --json permission_mode:"auto" -> fxProfilePermissionMode "auto"', async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)('fx 0.0.14 status --json permission_mode:"auto" -> fxProfilePermissionMode "auto"', async () => {
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBinVersioned("0.0.14", `echo '${fx014StatusPayload()}'\n  exit 0`);
   expect((await checkAgent("fx")).fxProfilePermissionMode).toBe("auto");
 });
 
-test("fx status --json without permission_mode (absent field) -> fxProfilePermissionMode null", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json without permission_mode (absent field) -> fxProfilePermissionMode null", async () => {
   const payload = fx014StatusPayload({ permission_mode: undefined });
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBinVersioned("0.0.14", `echo '${payload}'\n  exit 0`);
   const status = await checkAgent("fx");
@@ -675,7 +680,7 @@ test("fx status --json without permission_mode (absent field) -> fxProfilePermis
   expect(status.fxProfilePermissionMode).toBeNull();
 });
 
-test("fx status --json permission_mode that isn't a non-empty string -> fxProfilePermissionMode null", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json permission_mode that isn't a non-empty string -> fxProfilePermissionMode null", async () => {
   for (const value of ["", 42, null, ["ask"]]) {
     __testing.clearStatusCache();
     const payload = fx014StatusPayload({ permission_mode: value });
@@ -684,7 +689,7 @@ test("fx status --json permission_mode that isn't a non-empty string -> fxProfil
   }
 });
 
-test("fx status --json failed probes (empty, non-JSON, non-zero exit) -> fxProfilePermissionMode null, loggedIn still fail-open null", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json failed probes (empty, non-JSON, non-zero exit) -> fxProfilePermissionMode null, loggedIn still fail-open null", async () => {
   const askPayload = fx014StatusPayload({ permission_mode: "ask" });
   for (const body of [`exit 0`, `echo 'not json'\n  exit 0`, `echo '${askPayload}'\n  exit 1`]) {
     __testing.clearStatusCache();
@@ -697,7 +702,7 @@ test("fx status --json failed probes (empty, non-JSON, non-zero exit) -> fxProfi
   }
 });
 
-test("fx status --json with an unparseable auth still reports permission_mode, and login stays fail-open (null)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json with an unparseable auth still reports permission_mode, and login stays fail-open (null)", async () => {
   const payload = fx014StatusPayload({ auth: undefined, permission_mode: "ask" });
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBinVersioned("0.0.14", `echo '${payload}'\n  exit 0`);
   const status = await checkAgent("fx");
@@ -705,7 +710,7 @@ test("fx status --json with an unparseable auth still reports permission_mode, a
   expect(status.fxProfilePermissionMode).toBe("ask");
 });
 
-test("fx status --json auth:missing still carries permission_mode beside the logged-out state", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status --json auth:missing still carries permission_mode beside the logged-out state", async () => {
   const payload = fx014StatusPayload({ auth: "missing", auth_help: "Run fx login", permission_mode: "ask" });
   process.env.AGETOR_FX_BIN = plantFakeFxStatusBinVersioned("0.0.14", `echo '${payload}'\n  exit 0`);
   const status = await checkAgent("fx");
@@ -714,7 +719,7 @@ test("fx status --json auth:missing still carries permission_mode beside the log
   expect(status.fxProfilePermissionMode).toBe("ask");
 });
 
-test("fx status probe runs WITHOUT FX_PERMISSION_MODE, even when both agetor's env and the harness env map set it", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx status probe runs WITHOUT FX_PERMISSION_MODE, even when both agetor's env and the harness env map set it", async () => {
   // The stub records its env, then answers like real 0.0.14 would: the env
   // override when FX_PERMISSION_MODE is set, else the saved profile ("ask").
   const envDir = mkdtempSync(path.join(tmpdir(), "agetor-agent-status-fx-env-"));
@@ -749,14 +754,14 @@ test("fx status probe runs WITHOUT FX_PERMISSION_MODE, even when both agetor's e
   }
 });
 
-test("a non-fx kind reports fxProfilePermissionMode null", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a non-fx kind reports fxProfilePermissionMode null", async () => {
   process.env.AGETOR_CODEX_BIN = "/bin/echo";
   const status = await checkAgent("codex");
   expect(status.available).toBe(true);
   expect(status.fxProfilePermissionMode).toBeNull();
 });
 
-test("a wrong 'fx' binary (fails the --help marker) reports fxProfilePermissionMode null even when status --json answers", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a wrong 'fx' binary (fails the --help marker) reports fxProfilePermissionMode null even when status --json answers", async () => {
   sandbox = mkdtempSync(path.join(tmpdir(), "agetor-agent-status-fx-wrong-"));
   const bin = path.join(sandbox, "fx");
   writeFileSync(
@@ -809,7 +814,7 @@ function countInvocations(counterFile: string): number {
   }
 }
 
-test("checkHarness memoizes fx status --json: a second call within the TTL doesn't re-spawn", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("checkHarness memoizes fx status --json: a second call within the TTL doesn't re-spawn", async () => {
   const counterDir = mkdtempSync(path.join(tmpdir(), "agetor-agent-status-fx-counter-"));
   const counterFile = path.join(counterDir, "count");
   try {
@@ -830,7 +835,7 @@ test("checkHarness memoizes fx status --json: a second call within the TTL doesn
   }
 });
 
-test("checkHarness({ freshAuth: true }) bypasses the cache and re-spawns status --json every call", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("checkHarness({ freshAuth: true }) bypasses the cache and re-spawns status --json every call", async () => {
   const counterDir = mkdtempSync(path.join(tmpdir(), "agetor-agent-status-fx-counter-"));
   const counterFile = path.join(counterDir, "count");
   try {
@@ -852,65 +857,65 @@ test("checkHarness({ freshAuth: true }) bypasses the cache and re-spawns status 
 // (no dependency on what's actually installed under /opt/homebrew or
 // /usr/local on the machine running the tests).
 
-describe("upgradeHintFor", () => {
-  test("codex under /opt/homebrew -> brew upgrade codex", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("upgradeHintFor", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("codex under /opt/homebrew -> brew upgrade codex", () => {
     expect(upgradeHintFor("codex", "/opt/homebrew/bin/codex-x")).toBe("brew upgrade codex");
   });
 
-  test("codex under a Cellar path -> brew upgrade codex", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("codex under a Cellar path -> brew upgrade codex", () => {
     expect(upgradeHintFor("codex", "/usr/local/Cellar/codex/1/bin/codex-x")).toBe("brew upgrade codex");
   });
 
-  test("codex under /usr/local/bin (not Homebrew-managed) -> npm install hint", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("codex under /usr/local/bin (not Homebrew-managed) -> npm install hint", () => {
     expect(upgradeHintFor("codex", "/usr/local/bin/codex-x")).toBe("npm i -g @openai/codex");
   });
 
-  test("codex with a null path -> npm install hint", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("codex with a null path -> npm install hint", () => {
     expect(upgradeHintFor("codex", null)).toBe("npm i -g @openai/codex");
   });
 
-  test("claude-code under a brew path -> brew upgrade claude-code", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("claude-code under a brew path -> brew upgrade claude-code", () => {
     expect(upgradeHintFor("claude-code", "/opt/homebrew/bin/claude-x")).toBe("brew upgrade claude-code");
   });
 
-  test("claude-code under a non-brew path -> claude update (self-updater)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("claude-code under a non-brew path -> claude update (self-updater)", () => {
     expect(upgradeHintFor("claude-code", "/usr/local/bin/claude-x")).toBe("claude update");
   });
 
-  test("claude-code with a null path -> claude update (self-updater)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("claude-code with a null path -> claude update (self-updater)", () => {
     expect(upgradeHintFor("claude-code", null)).toBe("claude update");
   });
 
-  test("gemini under a brew path -> brew upgrade gemini-cli", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("gemini under a brew path -> brew upgrade gemini-cli", () => {
     expect(upgradeHintFor("gemini", "/opt/homebrew/bin/gemini-x")).toBe("brew upgrade gemini-cli");
   });
 
-  test("gemini under a non-brew path -> npm install hint (gemini isn't in BREW_PACKAGES' claude/cursor-style fallback)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("gemini under a non-brew path -> npm install hint (gemini isn't in BREW_PACKAGES' claude/cursor-style fallback)", () => {
     expect(upgradeHintFor("gemini", "/usr/local/bin/gemini-x")).toBe(INSTALL_HINTS.gemini);
   });
 
-  test("cursor under a brew-looking path still -> cursor-agent update (cursor isn't Homebrew-distributed)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cursor under a brew-looking path still -> cursor-agent update (cursor isn't Homebrew-distributed)", () => {
     expect(upgradeHintFor("cursor", "/opt/homebrew/bin/cursor-agent-x")).toBe("cursor-agent update");
   });
 
-  test("cursor with a null path -> cursor-agent update", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cursor with a null path -> cursor-agent update", () => {
     expect(upgradeHintFor("cursor", null)).toBe("cursor-agent update");
   });
 
-  test("fx under any path -> fx's own `fx upgrade`", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("fx under any path -> fx's own `fx upgrade`", () => {
     expect(upgradeHintFor("fx", "/opt/homebrew/bin/fx-x")).toBe("fx upgrade");
   });
 
-  test("fx with a null path -> fx upgrade", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("fx with a null path -> fx upgrade", () => {
     expect(upgradeHintFor("fx", null)).toBe("fx upgrade");
   });
 
-  test("INSTALL_HINTS.codex is the npm install command (the fallback upgradeHintFor uses for a non-brew codex)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("INSTALL_HINTS.codex is the npm install command (the fallback upgradeHintFor uses for a non-brew codex)", () => {
     expect(INSTALL_HINTS.codex).toBe("npm i -g @openai/codex");
   });
 });
 
-test("checkHarness re-probes once the cached entry's TTL has expired (stale-cache-then-fresh)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("checkHarness re-probes once the cached entry's TTL has expired (stale-cache-then-fresh)", async () => {
   const counterDir = mkdtempSync(path.join(tmpdir(), "agetor-agent-status-fx-counter-"));
   const counterFile = path.join(counterDir, "count");
   try {
@@ -942,27 +947,27 @@ test("checkHarness re-probes once the cached entry's TTL has expired (stale-cach
 const OPENCODE_FIXTURES = path.join(import.meta.dir, "fixtures", "opencode");
 const fixture = (name: string) => readFileSync(path.join(OPENCODE_FIXTURES, name), "utf8");
 
-describe("opencode install / upgrade hints", () => {
-  test("install hint is the Homebrew formula", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("opencode install / upgrade hints", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("install hint is the Homebrew formula", () => {
     expect(INSTALL_HINTS.opencode).toBe("brew install opencode");
   });
-  test("a Homebrew install upgrades through brew", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a Homebrew install upgrades through brew", () => {
     expect(upgradeHintFor("opencode", "/opt/homebrew/bin/opencode-x")).toBe("brew upgrade opencode");
   });
-  test("any other install (or an unknown path) uses opencode's own updater", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("any other install (or an unknown path) uses opencode's own updater", () => {
     expect(upgradeHintFor("opencode", "/usr/local/bin/opencode-x")).toBe("opencode upgrade");
     expect(upgradeHintFor("opencode", null)).toBe("opencode upgrade");
   });
 });
 
-describe("parseOpencodeAuthList", () => {
-  test("v2 JSON: [] is empty, a connection list is not, garbage is unknown", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("parseOpencodeAuthList", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("v2 JSON: [] is empty, a connection list is not, garbage is unknown", () => {
     expect(parseOpencodeAuthList(fixture("v2-auth-list-empty.json"), 2)).toBe(true);
     expect(parseOpencodeAuthList(fixture("v2-auth-list-env.json"), 2)).toBe(false);
     expect(parseOpencodeAuthList("No authenticated integrations", 2)).toBeNull();
     expect(parseOpencodeAuthList('{"a":1}', 2)).toBeNull();
   });
-  test("v1 text (ANSI): 0 credentials and no env line is empty; an env variable is not", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("v1 text (ANSI): 0 credentials and no env line is empty; an env variable is not", () => {
     expect(parseOpencodeAuthList(fixture("v1-auth-list-empty.txt"), 1)).toBe(true);
     expect(parseOpencodeAuthList(fixture("v1-auth-list-env.txt"), 1)).toBe(false);
     expect(parseOpencodeAuthList("\u001b[0m└  2 credentials", 1)).toBe(false);
@@ -1015,14 +1020,14 @@ const callLines = (dir: string): string[] => {
   }
 };
 
-describe("opencode status notices", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("opencode status notices", () => {
   let dir: string;
   beforeEach(() => {
     dir = mkdtempSync(path.join(tmpdir(), "agetor-agent-status-opencode-"));
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  test("v2 with no credentials: neutral login hint, loggedIn stays null, no upgrade note", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("v2 with no credentials: neutral login hint, loggedIn stays null, no upgrade note", async () => {
     const bin = plantFakeOpencode(dir, { version: "opencode v2.1.3", authV2: fixture("v2-auth-list-empty.json") });
     const status = await checkHarness(opencodeHarness(bin));
     expect(status.available).toBe(true);
@@ -1034,7 +1039,7 @@ describe("opencode status notices", () => {
     expect(callLines(dir)).not.toContain("auth list");
   });
 
-  test("v2 auth probe losing the cold-home db race is retried once (live W4 smoke)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("v2 auth probe losing the cold-home db race is retried once (live W4 smoke)", async () => {
     const bin = plantFakeOpencode(dir, { version: "opencode v2.1.3", authV2: fixture("v2-auth-list-empty.json") });
     // First standalone call fails the way a real v2 does when a concurrent
     // `--standalone` probe is still creating a fresh home's opencode.db.
@@ -1050,14 +1055,14 @@ describe("opencode status notices", () => {
     expect(callLines(dir)).not.toContain("auth list");
   });
 
-  test("v2 with a credential: no notices at all", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("v2 with a credential: no notices at all", async () => {
     const bin = plantFakeOpencode(dir, { version: "opencode v2.1.3", authV2: fixture("v2-auth-list-env.json") });
     const status = await checkHarness(opencodeHarness(bin));
     expect(status.notices).toBeUndefined();
     expect(status.loggedIn).toBeNull();
   });
 
-  test("v1 with 0 credentials: falls back to the text form, adds the login hint and the OpenCode 2 note", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("v1 with 0 credentials: falls back to the text form, adds the login hint and the OpenCode 2 note", async () => {
     const bin = plantFakeOpencode(dir, { version: "1.19.4", authV1: fixture("v1-auth-list-empty.txt") });
     const status = await checkHarness(opencodeHarness(bin));
     expect(status.version).toBe("1.19.4");
@@ -1068,7 +1073,7 @@ describe("opencode status notices", () => {
     expect(callLines(dir)).toContain("auth list");
   });
 
-  test("v1 sharing a home with OpenCode 2's opencode.db: the shared-data-dir notice replaces the credentials one (live W4 smoke)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("v1 sharing a home with OpenCode 2's opencode.db: the shared-data-dir notice replaces the credentials one (live W4 smoke)", async () => {
     // ANSI-wrapped, on stderr, exit 1 — the way v1 reports it.
     const bin = plantFakeOpencode(dir, { version: "1.19.4" });
     const conflicting = path.join(dir, "opencode-conflict");
@@ -1086,13 +1091,13 @@ describe("opencode status notices", () => {
     ]);
   });
 
-  test("v1 with an environment key: only the upgrade note", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("v1 with an environment key: only the upgrade note", async () => {
     const bin = plantFakeOpencode(dir, { version: "1.19.4", authV1: fixture("v1-auth-list-env.txt") });
     const status = await checkHarness(opencodeHarness(bin));
     expect(status.notices).toEqual(["OpenCode 2 is available: `opencode upgrade --major`"]);
   });
 
-  test("a failing auth probe gives no credential notice and never blocks (v2 and v1)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a failing auth probe gives no credential notice and never blocks (v2 and v1)", async () => {
     const v2 = plantFakeOpencode(dir, { version: "opencode v2.1.3" });
     const s2 = await checkHarness(opencodeHarness(v2, "oc-v2"));
     expect(s2.available).toBe(true);
@@ -1105,7 +1110,7 @@ describe("opencode status notices", () => {
     expect(s1.notices).toEqual(["OpenCode 2 is available: `opencode upgrade --major`"]);
   });
 
-  test("the auth probe is cached for 60s per harness+path, then re-run", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("the auth probe is cached for 60s per harness+path, then re-run", async () => {
     const bin = plantFakeOpencode(dir, { version: "opencode v2.1.3", authV2: "[]" });
     const harness = opencodeHarness(bin);
     const authCalls = () => callLines(dir).filter((l) => l.startsWith("auth")).length;
@@ -1123,7 +1128,7 @@ describe("opencode status notices", () => {
     }
   });
 
-  test("a harness whose home changed re-probes credentials instead of reusing the cached answer", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a harness whose home changed re-probes credentials instead of reusing the cached answer", async () => {
     const bin = plantFakeOpencode(dir, { version: "opencode v2.1.3", authV2: "[]" });
     const authCalls = () => callLines(dir).filter((l) => l.startsWith("auth")).length;
     await checkHarness(opencodeHarness(bin));
@@ -1135,13 +1140,13 @@ describe("opencode status notices", () => {
     expect(authCalls()).toBe(2);
   });
 
-  test("non-opencode kinds never get notices", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("non-opencode kinds never get notices", async () => {
     process.env.AGETOR_GEMINI_BIN = "/bin/echo";
     expect((await checkAgent("gemini")).notices).toBeUndefined();
   });
 });
 
-describe("cachedCliVersion", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("cachedCliVersion", () => {
   let dir: string;
   beforeEach(() => {
     dir = mkdtempSync(path.join(tmpdir(), "agetor-agent-status-opencode-ver-"));
@@ -1149,7 +1154,7 @@ describe("cachedCliVersion", () => {
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
   const versionCalls = () => callLines(dir).filter((l) => l === "--version").length;
 
-  test("memoizes the version for 60s, then re-probes", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("memoizes the version for 60s, then re-probes", async () => {
     const harness = opencodeHarness(plantFakeOpencode(dir, { version: "opencode v2.1.3" }));
     expect(await cachedCliVersion(harness)).toBe("opencode v2.1.3");
     expect(await cachedCliVersion(harness)).toBe("opencode v2.1.3");
@@ -1164,7 +1169,7 @@ describe("cachedCliVersion", () => {
     }
   });
 
-  test("checkHarness primes it: no extra --version spawn afterwards", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("checkHarness primes it: no extra --version spawn afterwards", async () => {
     const harness = opencodeHarness(plantFakeOpencode(dir, { version: "1.19.4", authV1: fixture("v1-auth-list-empty.txt") }));
     await checkHarness(harness);
     expect(versionCalls()).toBe(1);
@@ -1172,7 +1177,23 @@ describe("cachedCliVersion", () => {
     expect(versionCalls()).toBe(1);
   });
 
-  test("a missing binary or a failed probe is null and not cached", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("the probe deadline bounds the stdout read: a grandchild holding the pipe open can't stall it or later callers", async () => {
+    // The CLI exits at once, but its background child keeps stdout open, so a
+    // read bounded only by the child's exit would wait the full 20 s.
+    const bin = path.join(dir, "held-pipe");
+    writeFileSync(bin, "#!/bin/sh\necho 9.9.9\nsleep 20 &\nexit 0\n", { mode: 0o755 });
+    const harness = opencodeHarness(bin, "held-pipe");
+    const started = Date.now();
+    expect(await cachedCliVersion(harness)).toBeNull();
+    expect(Date.now() - started).toBeLessThan(5_000);
+    // The stalled probe left no in-flight entry behind: the next caller starts
+    // its own probe and is bounded the same way.
+    const again = Date.now();
+    expect(await cachedCliVersion(harness)).toBeNull();
+    expect(Date.now() - again).toBeLessThan(5_000);
+  }, 15_000);
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a missing binary or a failed probe is null and not cached", async () => {
     expect(await cachedCliVersion(opencodeHarness("definitely-not-a-real-binary-xyz123"))).toBeNull();
     const bin = path.join(dir, "flaky");
     writeFileSync(bin, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
@@ -1182,7 +1203,7 @@ describe("cachedCliVersion", () => {
     expect(await cachedCliVersion(harness)).toBe("1.2.3");
   });
 
-  test("a failed re-probe returns the last version the binary reported, not null (null would read as v2)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a failed re-probe returns the last version the binary reported, not null (null would read as v2)", async () => {
     const bin = path.join(dir, "flaky-later");
     writeFileSync(bin, "#!/bin/sh\necho 1.19.4\n", { mode: 0o755 });
     const harness = opencodeHarness(bin, "flaky-later");
@@ -1200,7 +1221,7 @@ describe("cachedCliVersion", () => {
     }
   });
 
-  test("probes OpenCode with OPENCODE_DISABLE_AUTOUPDATE=1 unless the harness env sets it", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("probes OpenCode with OPENCODE_DISABLE_AUTOUPDATE=1 unless the harness env sets it", async () => {
     const bin = path.join(dir, "env-echo");
     writeFileSync(bin, `#!/bin/sh\necho "v-$OPENCODE_DISABLE_AUTOUPDATE"\n`, { mode: 0o755 });
     expect(await cachedCliVersion(opencodeHarness(bin, "env-a"))).toBe("v-1");
@@ -1210,8 +1231,8 @@ describe("cachedCliVersion", () => {
   });
 });
 
-describe("claude account fields read where the spawn reads (CR1)", () => {
-  test("an env-map HOME account's identity comes from <HOME>/.claude.json, not the user's real one", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("claude account fields read where the spawn reads (CR1)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("an env-map HOME account's identity comes from <HOME>/.claude.json, not the user's real one", async () => {
     // Pinning nothing for such an account is deliberate (review R-M1): claude
     // keeps `<HOME>/.claude` for sessions and `<HOME>/.claude.json` for the
     // account blob. The status must read exactly there.
@@ -1240,6 +1261,268 @@ describe("claude account fields read where the spawn reads (CR1)", () => {
       if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
       else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
       rmSync(envHome, { recursive: true, force: true });
+    }
+  });
+});
+
+// --- claude-code login probe (`claude auth status`) --------------------------
+// Plan docs/plans/claude-enter-to-confirm-prompts.md T3. The probe reads ONLY
+// `loggedIn`, fails open, is skipped when the account has no `.claude.json`,
+// and never lets the child's output (it carries an email) reach any string
+// agetor returns or logs.
+describe.skipIf(AGETOR_WINDOWS_SKIP)("claude-code login probe", () => {
+  /** A claude stub: answers `--version`, and `auth status` per `authBody`. Records
+   *  every `auth status` invocation in `<dir>/calls`. */
+  function plantClaude(authBody: string): { bin: string; dir: string; account: string; calls: () => number } {
+    const dir = mkdtempSync(path.join(tmpdir(), "agetor-agent-status-claude-"));
+    sandbox = dir;
+    const account = path.join(dir, "account");
+    mkdirSync(account, { recursive: true });
+    const bin = path.join(dir, "claude");
+    writeFileSync(
+      bin,
+      `#!/bin/sh\n`
+        + `if [ "$1" = "--version" ]; then echo "2.1.326 (Claude Code)"; exit 0; fi\n`
+        + `if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo x >> "${dir}/calls"; ${authBody}; fi\n`
+        + `exit 1\n`,
+      { mode: 0o755 },
+    );
+    return {
+      bin, dir, account,
+      calls: () => { try { return readFileSync(path.join(dir, "calls"), "utf8").split("\n").filter(Boolean).length; } catch { return 0; } },
+    };
+  }
+  function account(id: string, home: string): Harness {
+    return { id, kind: "claude-code", label: id, isBuiltin: false, home, bin: null, env: {}, enabled: true };
+  }
+  function withClaudeJson(acct: string): void {
+    writeFileSync(path.join(acct, ".claude.json"), "{}");
+  }
+
+  beforeEach(() => { process.env.AGETOR_TMUX_BIN = "/bin/echo"; });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("logged-out JSON on exit 1 -> loggedIn:false with the login hint", async () => {
+    const c = plantClaude(`echo '{"loggedIn": false, "authMethod": "none"}'; exit 1`);
+    withClaudeJson(c.account);
+    process.env.AGETOR_CLAUDE_BIN = c.bin;
+    const status = await checkHarness(account("claude-a", c.account));
+    expect(status.available).toBe(true);
+    expect(status.loggedIn).toBe(false);
+    expect(status.authHelp).toContain("claude auth login");
+    expect(status.authHelp).toContain("Settings → Harnesses");
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("logged-in JSON on exit 0 -> loggedIn:true", async () => {
+    const c = plantClaude(`echo '{"loggedIn": true, "authMethod": "claude.ai"}'; exit 0`);
+    withClaudeJson(c.account);
+    process.env.AGETOR_CLAUDE_BIN = c.bin;
+    const status = await checkHarness(account("claude-a", c.account));
+    expect(status.loggedIn).toBe(true);
+    expect(status.authHelp).toBeNull();
+  });
+
+  if (!AGETOR_WINDOWS_SKIP) test.each([
+    ["non-JSON", `echo 'Not logged in.'; exit 1`],
+    ["empty output", `exit 0`],
+    ["a JSON array", `echo '[]'; exit 0`],
+    ["loggedIn missing", `echo '{"authMethod":"none"}'; exit 0`],
+    ["loggedIn not a boolean", `echo '{"loggedIn":"no"}'; exit 0`],
+  ])("%s -> fail-open (null)", async (_label, body) => {
+    const c = plantClaude(body);
+    withClaudeJson(c.account);
+    process.env.AGETOR_CLAUDE_BIN = c.bin;
+    const status = await checkHarness(account("claude-a", c.account));
+    expect(status.loggedIn).toBeNull();
+    expect(status.authHelp).toBeNull();
+    expect(status.available).toBe(true);
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a hung probe is cut off and fails open", async () => {
+    const c = plantClaude(`sleep 30`);
+    withClaudeJson(c.account);
+    process.env.AGETOR_CLAUDE_BIN = c.bin;
+    const t0 = Date.now();
+    const status = await checkHarness(account("claude-a", c.account));
+    expect(status.loggedIn).toBeNull();
+    expect(Date.now() - t0).toBeLessThan(9_000);
+  }, 15_000);
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("no .claude.json in the account -> the child is never spawned", async () => {
+    const c = plantClaude(`echo '{"loggedIn": true}'; exit 0`);
+    process.env.AGETOR_CLAUDE_BIN = c.bin;
+    // An API key in the account env is login evidence (true), which is not "logged out".
+    const keyed: Harness = { ...account("claude-a", c.account), env: { CLAUDE_CONFIG_DIR: c.account, ANTHROPIC_API_KEY: "sk-test" } };
+    const status = await checkHarness(keyed);
+    expect(c.calls()).toBe(0);
+    expect(status.loggedIn).toBeNull();
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("no .claude.json but loginEvidence says logged out -> loggedIn:false, still no spawn", async () => {
+    const c = plantClaude(`echo '{"loggedIn": true}'; exit 0`);
+    process.env.AGETOR_CLAUDE_BIN = c.bin;
+    // An account with a pinned config dir, no credentials, no settings: the
+    // stack code's own evidence reads that as logged out.
+    const pinned: Harness = { ...account("claude-b", c.account), env: { CLAUDE_CONFIG_DIR: c.account } };
+    const { loginEvidence } = await import("./harness-stacks.ts");
+    const evidence = loginEvidence(pinned);
+    const status = await checkHarness(pinned);
+    expect(c.calls()).toBe(0);
+    expect(status.loggedIn).toBe(evidence === false ? false : null);
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("the child's output (an email) never reaches the status", async () => {
+    const c = plantClaude(`echo '{"loggedIn": false, "email": "someone@example.test", "orgName": "Acme Org"}'; exit 1`);
+    withClaudeJson(c.account);
+    process.env.AGETOR_CLAUDE_BIN = c.bin;
+    const status = await checkHarness(account("claude-a", c.account));
+    const dump = JSON.stringify(status);
+    expect(dump).not.toContain("someone@example.test");
+    expect(dump).not.toContain("Acme Org");
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("memoized for the TTL, and freshAuth bypasses the cache", async () => {
+    const c = plantClaude(`echo '{"loggedIn": true}'; exit 0`);
+    withClaudeJson(c.account);
+    process.env.AGETOR_CLAUDE_BIN = c.bin;
+    const h = account("claude-a", c.account);
+    await checkHarness(h);
+    await checkHarness(h);
+    expect(c.calls()).toBe(1);
+    await checkHarness(h, { freshAuth: true });
+    expect(c.calls()).toBe(2);
+    await checkHarness(h);
+    expect(c.calls()).toBe(2); // the fresh result was written back
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a changed key or token in the account env re-probes; an unrelated env change keeps the cached answer", async () => {
+    const { peekClaudeLoggedIn } = await import("./agent-status.ts");
+    const c = plantClaude(`echo '{"loggedIn": false}'; exit 1`);
+    withClaudeJson(c.account);
+    process.env.AGETOR_CLAUDE_BIN = c.bin;
+    const h = account("claude-a", c.account);
+    expect((await checkHarness(h)).loggedIn).toBe(false);
+    expect(c.calls()).toBe(1);
+    await checkHarness({ ...h, env: { ...h.env, SOME_UNRELATED_SETTING: "1" } });
+    expect(c.calls()).toBe(1);
+    // The user adds an API key to the account: the cached "logged out" no longer applies.
+    const keyed: Harness = { ...h, env: { ...h.env, ANTHROPIC_API_KEY: "sk-test-new" } };
+    expect(peekClaudeLoggedIn(keyed)).toBeNull();
+    await checkHarness(keyed);
+    expect(c.calls()).toBe(2);
+    const tokened: Harness = { ...h, env: { ...h.env, CLAUDE_CODE_OAUTH_TOKEN: "tok-test" } };
+    await checkHarness(tokened);
+    expect(c.calls()).toBe(3);
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("peekClaudeLoggedIn reads the cache and never probes; refreshClaudeAuth warms it in parallel", async () => {
+    const { peekClaudeLoggedIn, refreshClaudeAuth } = await import("./agent-status.ts");
+    const c = plantClaude(`echo '{"loggedIn": false}'; exit 1`);
+    withClaudeJson(c.account);
+    process.env.AGETOR_CLAUDE_BIN = c.bin;
+    const h = account("claude-a", c.account);
+    expect(peekClaudeLoggedIn(h)).toBeNull();
+    expect(c.calls()).toBe(0);
+    await refreshClaudeAuth([h, { ...builtin("codex") }]);
+    expect(c.calls()).toBe(1);
+    expect(peekClaudeLoggedIn(h)).toBe(false);
+    expect(peekClaudeLoggedIn(builtin("codex"))).toBeNull();
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("refreshClaudeAuth returns within its budget even when the probe hangs", async () => {
+    const { refreshClaudeAuth } = await import("./agent-status.ts");
+    const c = plantClaude(`sleep 30`);
+    withClaudeJson(c.account);
+    process.env.AGETOR_CLAUDE_BIN = c.bin;
+    const t0 = Date.now();
+    await refreshClaudeAuth([account("claude-a", c.account)], 300);
+    expect(Date.now() - t0).toBeLessThan(2_000);
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a non-claude kind never gets a claude probe", async () => {
+    process.env.AGETOR_CODEX_BIN = "/bin/echo";
+    const status = await checkHarness(builtin("codex"));
+    expect(status.loggedIn).toBeNull();
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a /bin/echo claude stand-in stays unknown (echo's output is not JSON)", async () => {
+    process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
+    const status = await checkAgent("claude-code");
+    expect(status.available).toBe(true);
+    expect(status.loggedIn).toBeNull();
+  });
+});
+
+describe.skipIf(AGETOR_WINDOWS_SKIP)("Antigravity sign-in hint", () => {
+  const agy = (extra: Partial<Harness>): Harness => ({
+    id: "agy-hint", kind: "antigravity", label: "agy", isBuiltin: false, home: null, bin: "/bin/echo", env: {}, enabled: true, ...extra,
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a Google-account harness gets the sign-in hint; an API-key or Enterprise one does not", async () => {
+    const google = await checkHarness(agy({}));
+    expect(google.available).toBe(true);
+    expect(google.authHelp).toContain("agy acp --login");
+    const key = await checkHarness(agy({ home: tmpdir(), env: { GEMINI_API_KEY: "k" } }));
+    expect(key.available).toBe(true);
+    expect(key.authHelp).toBeNull();
+    const enterprise = await checkHarness(agy({ home: tmpdir(), env: { AGY_ADC_AUTH: "true" } }));
+    expect(enterprise.authHelp).toBeNull();
+  });
+});
+
+describe.skipIf(AGETOR_WINDOWS_SKIP)("checkHarness version and help probe caching", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("memoizes --version and fx --help within TTL and invalidates immediately when the binary changes on disk", async () => {
+    sandbox = mkdtempSync(path.join(tmpdir(), "agetor-agent-status-cache-"));
+    const log = path.join(sandbox, "calls.log");
+    const bin = path.join(sandbox, "fx");
+    const writeStub = (ver: string) => {
+      writeFileSync(
+        bin,
+        `#!/bin/sh\necho "$1" >> "${log}"\nif [ "$1" = "--version" ]; then echo "${ver}"; exit 0; fi\nif [ "$1" = "--help" ]; then echo "Fast coding agent"; exit 0; fi\nexit 1\n`,
+        { mode: 0o755 },
+      );
+    };
+    writeStub("0.0.15");
+    const h: Harness = {
+      id: "fx-cache-test", kind: "fx", label: "fx", isBuiltin: false, home: null, bin, env: {}, enabled: true,
+    };
+
+    const first = await checkHarness(h);
+    const second = await checkHarness(h);
+    expect(first.version).toBe("0.0.15");
+    expect(second.version).toBe("0.0.15");
+    const callsAfterTwo = readFileSync(log, "utf8").trim().split("\n");
+    expect(callsAfterTwo.filter((l) => l === "--version")).toHaveLength(1);
+    expect(callsAfterTwo.filter((l) => l === "--help")).toHaveLength(1);
+
+    // Replacing the binary on disk (size/mtime changes) immediately invalidates
+    // both caches without waiting out the 60s TTL.
+    writeStub("0.0.16-upgraded");
+    const third = await checkHarness(h);
+    expect(third.version).toBe("0.0.16-upgraded");
+    const callsAfterUpgrade = readFileSync(log, "utf8").trim().split("\n");
+    expect(callsAfterUpgrade.filter((l) => l === "--version")).toHaveLength(2);
+    expect(callsAfterUpgrade.filter((l) => l === "--help")).toHaveLength(2);
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("disabled harnesses keep cached --version for 5 minutes instead of 60s", async () => {
+    sandbox = mkdtempSync(path.join(tmpdir(), "agetor-agent-status-disabled-"));
+    const log = path.join(sandbox, "calls.log");
+    const bin = path.join(sandbox, "codex");
+    writeFileSync(bin, `#!/bin/sh\necho "$1" >> "${log}"\necho "codex 1.0.0"\n`, { mode: 0o755 });
+    const h: Harness = {
+      id: "codex-disabled-test", kind: "codex", label: "codex", isBuiltin: false, home: null, bin, env: {}, enabled: false,
+    };
+
+    await checkHarness(h);
+    setSystemTime(new Date(Date.now() + 90_000));
+    try {
+      await checkHarness(h);
+      expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(1);
+      setSystemTime(new Date(Date.now() + 5 * 60_000 + 1_000));
+      await checkHarness(h);
+      expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(2);
+    } finally {
+      setSystemTime();
     }
   });
 });

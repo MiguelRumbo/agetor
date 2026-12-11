@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterAll, afterEach } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -51,7 +56,7 @@ const liveParentIds: string[] = [];
 const liveTaskIds: string[] = [];
 let restoreHarnesses: (() => void) | null = null;
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   const { harnesses } = await import("./db.ts");
   const { snapshotHarnessState } = await import("./test-harness-state.ts");
   restoreHarnesses = snapshotHarnessState();
@@ -62,7 +67,7 @@ beforeAll(async () => {
   initPipelineRunner();
 });
 
-afterEach(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterEach(async () => {
   const { __resetLaunchFreezeForTest, deleteTask } = await import("./orchestrator.ts");
   __resetLaunchFreezeForTest();
   delete process.env.AGETOR_FAKE_CLAUDE_RESOLVE_DELAY_MS;
@@ -72,7 +77,7 @@ afterEach(async () => {
   for (const id of liveTaskIds.splice(0)) if (tasks.get(id)) await deleteTask(id).catch(() => {});
 });
 
-afterAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(async () => {
   const { __resetLaunchFreezeForTest } = await import("./orchestrator.ts");
   __resetLaunchFreezeForTest();
   const { pipelines, agentProfiles } = await import("./db.ts");
@@ -150,7 +155,7 @@ async function makePipelineTask(stepInstructions: string[]) {
   return { parentId: created.task.id, steps };
 }
 
-test("a step that settles during the freeze stays active; the next owner's reconcilePipelineRuns settles it and launches the next step", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a step that settles during the freeze stays active; the next owner's reconcilePipelineRuns settles it and launches the next step", async () => {
   const { startTask, freezeLaunches, __resetLaunchFreezeForTest } = await import("./orchestrator.ts");
   const { reconcilePipelineRuns } = await import("./pipeline-runner.ts");
   const { tasks, runs } = await import("./db.ts");
@@ -172,7 +177,7 @@ test("a step that settles during the freeze stays active; the next owner's recon
   });
   const runA = stepA.runId!;
 
-  freezeLaunches();
+  await freezeLaunches();
   await waitFor(() => runs.get(runA)?.status === "succeeded");
   // Every settle path the runner listens on (run-status, the review column)
   // has had time to run.
@@ -205,7 +210,7 @@ test("a step that settles during the freeze stays active; the next owner's recon
   expect(finished.column).toBe("review");
 });
 
-test("a frozen runner refuses restart, advance and retry of a blocked pipeline and leaves its run untouched", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a frozen runner refuses restart, advance and retry of a blocked pipeline and leaves its run untouched", async () => {
   const { startTask, freezeLaunches, __resetLaunchFreezeForTest, LAUNCHES_FROZEN_REASON } = await import(
     "./orchestrator.ts"
   );
@@ -227,7 +232,7 @@ test("a frozen runner refuses restart, advance and retry of a blocked pipeline a
   const stepRows = tasks.stepsForParent(parentId).length;
   expect(blocked.pipelineRun!.blocked.some((b) => b.kind === "handoff-missing")).toBe(true);
 
-  freezeLaunches();
+  await freezeLaunches();
   expect(await startPipelineRun(tasks.get(parentId)!)).toEqual({ error: LAUNCHES_FROZEN_REASON });
   expect(await startPipelineRun(tasks.get(parentId)!, { restart: true })).toEqual({ error: LAUNCHES_FROZEN_REASON });
   expect(await advancePipeline(parentId, { nextStepIds: null })).toEqual({ error: LAUNCHES_FROZEN_REASON, status: 409 });
@@ -247,7 +252,7 @@ test("a frozen runner refuses restart, advance and retry of a blocked pipeline a
   expect(done.pipelineRun!.history[0]!.outcome).toBe("advanced-manually");
 });
 
-test("an fx steer dropped after the freeze goes to the backlog instead of running as the next turn", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("an fx steer dropped after the freeze goes to the backlog instead of running as the next turn", async () => {
   const { createTask, startTask, sendInput, freezeLaunches } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
   const { FAKE_FX_STEER_PROMPT_MARKER } = await import("./agents.ts");
@@ -276,7 +281,7 @@ test("an fx steer dropped after the freeze goes to the backlog instead of runnin
 
   // The steer is still with fx (not queued yet), so the freeze itself has
   // nothing to stash; fx drops it when the turn ends.
-  freezeLaunches();
+  await freezeLaunches();
   expect(tasks.get(taskId)!.backlog).toEqual([]);
 
   await waitFor(() => runs.get(started.runId)?.status !== "running", 5000);
@@ -297,7 +302,7 @@ test("an fx steer dropped after the freeze goes to the backlog instead of runnin
 // claim taken after it is exactly what the exit would cut off. Each is
 // re-checked in the same synchronous section as the claim.
 
-test("a freeze that lands while a send waits on a teardown refuses it before any claim — no run is minted", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a freeze that lands while a send waits on a teardown refuses it before any claim — no run is minted", async () => {
   const { createTask, startTask, sendInput, freezeLaunches, __enqueueTeardownForTest, LAUNCHES_FROZEN_REASON } =
     await import("./orchestrator.ts");
   const { runs } = await import("./db.ts");
@@ -326,14 +331,14 @@ test("a freeze that lands while a send waits on a teardown refuses it before any
   void __enqueueTeardownForTest(taskId, `launch-freeze-${taskId}`, () => gate);
   const sending = sendInput(started.runId, "after the teardown wait");
   await tick(30);
-  freezeLaunches();
+  await freezeLaunches();
   release();
 
   expect(await sending).toEqual({ delivered: false, reason: LAUNCHES_FROZEN_REASON });
   expect(runs.listForTask(taskId)).toHaveLength(1);
 });
 
-test("a freeze that lands during resumeFxRecovery's version probe refuses it before the claim", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a freeze that lands during resumeFxRecovery's version probe refuses it before the claim", async () => {
   const { createTask, resumeFxRecovery, freezeLaunches, LAUNCHES_FROZEN_REASON } = await import("./orchestrator.ts");
 
   const created = await createTask({
@@ -350,6 +355,6 @@ test("a freeze that lands during resumeFxRecovery's version probe refuses it bef
   // Passes the entry check, then parks on the fx version probe; the freeze
   // lands there. Un-fixed, it carries on to "no paused fx response to resume".
   const resuming = resumeFxRecovery(created.task.id);
-  freezeLaunches();
+  await freezeLaunches();
   expect(await resuming).toEqual({ ok: false, status: 409, error: LAUNCHES_FROZEN_REASON });
 });

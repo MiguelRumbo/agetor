@@ -15,6 +15,8 @@ import {
   type Task,
 } from "../shared/types.ts";
 import { FX_FAILED_SUMMARY_SUFFIX, FX_PAUSED_SUMMARY_SUFFIX } from "../shared/fx-recovery.ts";
+import { AGY_INTERNAL_FLAGS } from "../shared/antigravity-gate.ts";
+import { delegationChannelFor } from "../shared/pipeline.ts";
 
 // agents.ts imports codex-tmux.ts/gemini-tmux.ts, both of which import
 // dataDir from db.ts — db.ts opens its sqlite connection at module-load
@@ -55,6 +57,7 @@ const {
   FAKE_OPENCODE_SUBAGENT_PROMPT_MARKER,
   FAKE_OPENCODE_ERROR_PROMPT_MARKER,
   FAKE_OPENCODE_RESUME_FAIL_PROMPT_MARKER,
+  FAKE_CLAUDE_MCP_DELEGATE_PROMPT_MARKER,
   fakeOpencodeChildSessionId,
   opencodeTransportOfTurn,
   OPENCODE_ASK_NEEDS_V2_STATUS,
@@ -70,7 +73,7 @@ const { dataDir, tasks, runs, subagents: subagentsDb } = await import("./db.ts")
 // missing binary by default).
 const ENV_KEYS_RESET_PER_TEST = [
   "AGETOR_CLAUDE_BIN", "AGETOR_CODEX_BIN", "AGETOR_CURSOR_BIN", "AGETOR_GEMINI_BIN",
-  "AGETOR_FX_BIN", "AGETOR_ANTIGRAVITY_BIN", "AGETOR_OPENCODE_BIN",
+  "AGETOR_FX_BIN", "AGETOR_OPENCODE_BIN",
   "AGETOR_CLAUDE_ARGS", "AGETOR_CODEX_ARGS", "AGETOR_CURSOR_ARGS", "AGETOR_GEMINI_ARGS",
   "AGETOR_FX_ARGS", "AGETOR_ANTIGRAVITY_ARGS", "AGETOR_OPENCODE_ARGS", "AGETOR_FX_DRIVER",
 ] as const;
@@ -93,7 +96,10 @@ beforeEach(() => {
   process.env.AGETOR_CURSOR_BIN = "cursor-agent";
   process.env.AGETOR_GEMINI_BIN = "gemini";
   process.env.AGETOR_FX_BIN = "fx";
-  process.env.AGETOR_ANTIGRAVITY_BIN = "agy";
+  // AGETOR_ANTIGRAVITY_BIN stays what src/test-preload.ts pinned (a path that
+  // cannot exist): the real `agy` is signed in to a personal Google account, so
+  // no test in this file, which also hosts the spawnAgent tests, may point it at
+  // a name `PATH` can resolve. The antigravity argv tests compare against `agy()`.
   process.env.AGETOR_OPENCODE_BIN = "opencode";
   delete process.env.AGETOR_CLAUDE_ARGS;
   delete process.env.AGETOR_CODEX_ARGS;
@@ -189,7 +195,7 @@ test("aliased codex with a home override emits CODEX_HOME only (HOME is preserve
     { ...codexDefaults },
   );
   expect(result.env?.HOME).toBeUndefined();
-  expect(result.env?.CODEX_HOME).toBe("/tmp/agetor-test/codex-2/.codex");
+  expect(result.env?.CODEX_HOME).toBe(path.join("/tmp/agetor-test/codex-2", ".codex"));
 });
 
 test("aliased harness bin override beats the AGETOR_*_BIN env fallback", () => {
@@ -232,8 +238,8 @@ test("the config-dir override helpers follow harnessEnv's precedence (env wins o
   expect(claudeConfigDirOverrideFor({ home: null, env: {} })).toBeNull();
 
   expect(codexHomeOverrideFor({ home: "/h", env: { CODEX_HOME: "/c" } })).toBe("/c");
-  expect(codexHomeOverrideFor({ home: "/h", env: {} })).toBe(path.join("/h", ".codex"));
-  expect(codexHomeOverrideFor({ home: "/h", env: { CODEX_HOME: "  " } })).toBe(path.join("/h", ".codex"));
+  expect(codexHomeOverrideFor({ home: "/h", env: {} })).toBe("/h/.codex");
+  expect(codexHomeOverrideFor({ home: "/h", env: { CODEX_HOME: "  " } })).toBe("/h/.codex");
   expect(codexHomeOverrideFor({ home: null, env: {} })).toBeNull();
 });
 
@@ -1387,103 +1393,216 @@ test("gemini-3.8-flash-cyber (Fairwind-gated) model id is emitted verbatim via -
   ]);
 });
 
-// Antigravity (`agy`): effort lives in the model id suffix, so the builder must
-// never emit `--effort` whatever `opts.effort` carries (owner decision D6/D7,
-// docs/plans/add-gemini-4-argon.md). The prompt rides as the shell wrapper's
-// `$(cat <promptfile>)` after a trailing `-p`.
-const antigravityDefaults = { mode: "auto", model: "gemini-4-argon-high", effort: "high" } as const;
-const ANTIGRAVITY_AUTO_ARGV = [
-  "agy",
-  "--output-format", "stream-json",
-  "--model", "gemini-4-argon-high",
-  "--dangerously-skip-permissions",
-  "-p",
-];
-
-test("antigravity auto mode emits exact argv and never --effort (effort high)", () => {
-  const { cmd } = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults });
-  expect(cmd).toEqual(ANTIGRAVITY_AUTO_ARGV);
-  expect(cmd).not.toContain("--effort");
+// Antigravity (`agy acp`): one ACP child per turn. The argv carries only the
+// subcommand, one `--add-dir` per extra repository and, for Full access, the
+// skip flag. Model, mode and resume are RPCs, never argv
+// (docs/architecture/harness-antigravity.md). Effort lives in the composed
+// model id, which rides `AgentCommand.antigravity`.
+/** The argv[0] `buildCommand` resolves: the preload's pinned, nonexistent path. */
+const agy = (): string => process.env.AGETOR_ANTIGRAVITY_BIN!;
+const antigravityDefaults = { mode: "ask", model: "gemini-4-neon", effort: "high" } as const;
+const antigravityKeyHarness = (env: Record<string, string> = { GEMINI_API_KEY: "k" }) => ({
+  ...builtin("antigravity"),
+  id: "antigravity-key",
+  isBuiltin: false,
+  home: "/tmp/agetor-agy-key-home",
+  env,
 });
 
-test("antigravity ignores effort max: same argv, no --effort", () => {
-  const { cmd } = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, effort: "max" });
-  expect(cmd).toEqual(ANTIGRAVITY_AUTO_ARGV);
-  expect(cmd).not.toContain("--effort");
+test("antigravity argv is `agy acp` and nothing else: no -p, --model, --mode, --conversation, --output-format, --effort", () => {
+  const built = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults });
+  expect(built.cmd).toEqual([agy(), "acp"]);
+  const argv = built.cmd.join(" ");
+  for (const banned of ["-p", "--model", "--mode", "--conversation", "--output-format", "--effort"]) {
+    expect(built.cmd).not.toContain(banned);
+  }
+  expect(argv).not.toContain("dangerously");
 });
 
-test("antigravity ignores null effort: same argv, no --effort", () => {
-  const { cmd } = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, effort: null });
-  expect(cmd).toEqual(ANTIGRAVITY_AUTO_ARGV);
-  expect(cmd).not.toContain("--effort");
+test("antigravity carries the composed model id, the agy mode id and the sign-in class for the ACP driver", () => {
+  const built = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults });
+  expect(built.antigravity).toEqual({
+    modelId: "gemini-4-neon-high",
+    baseModel: "gemini-4-neon",
+    effort: "high",
+    acpMode: "accept-edits",
+    mode: "ask",
+    signInClass: "google-account",
+  });
+  expect(buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, mode: "askAll" }).antigravity?.acpMode).toBe("default");
+  expect(buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, mode: "plan" }).antigravity?.acpMode).toBe("plan");
 });
 
-test("antigravity plan mode uses --mode plan instead of the skip-permissions flag", () => {
-  const { cmd } = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, mode: "plan" });
-  expect(cmd).not.toContain("--dangerously-skip-permissions");
-  expect(cmd).toEqual([
-    "agy",
-    "--output-format", "stream-json",
-    "--model", "gemini-4-argon-high",
-    "--mode", "plan",
-    "-p",
-  ]);
+test("antigravity ignores effort max / null: the same composed id, never --effort", () => {
+  const max = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, effort: "max" });
+  const none = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, effort: null });
+  expect(max.antigravity?.modelId).toBe("gemini-4-neon-high");
+  expect(none.antigravity?.modelId).toBe("gemini-4-neon-high");
+  expect(max.cmd).toEqual([agy(), "acp"]);
 });
 
-test("antigravity ask mode maps to --mode accept-edits", () => {
-  const { cmd } = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, mode: "ask" });
-  expect(cmd).not.toContain("--dangerously-skip-permissions");
-  expect(cmd).toEqual([
-    "agy",
-    "--output-format", "stream-json",
-    "--model", "gemini-4-argon-high",
-    "--mode", "accept-edits",
-    "-p",
-  ]);
+test("a null mode resolves through the class default: Auto on a Google account, Full access on a key", () => {
+  const google = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, mode: null });
+  expect(google.antigravity?.mode).toBe("auto");
+  expect(google.antigravity?.acpMode).toBe("auto");
+  expect(google.cmd).toEqual([agy(), "acp"]);
+  const key = buildCommand(antigravityKeyHarness(), "hi", { ...antigravityDefaults, mode: null });
+  expect(key.antigravity?.mode).toBe("yolo");
+  expect(key.cmd).toEqual([agy(), "acp", "--dangerously-skip-permissions"]);
+  expect(key.antigravity?.acpMode).toBeNull();
 });
 
-test("antigravity resumeSessionId adds --conversation before -p", () => {
+test("extra directories become one --add-dir each, in order", () => {
   const { cmd } = buildCommand(builtin("antigravity"), "hi", {
     ...antigravityDefaults,
-    resumeSessionId: "conv-1",
+    extraDirectories: ["/w/a", "/w/b"],
   });
-  expect(cmd).toEqual([
-    "agy",
-    "--output-format", "stream-json",
-    "--model", "gemini-4-argon-high",
-    "--dangerously-skip-permissions",
-    "--conversation", "conv-1",
-    "-p",
-  ]);
-  expect(cmd.indexOf("--conversation")).toBeLessThan(cmd.indexOf("-p"));
+  expect(cmd).toEqual([agy(), "acp", "--add-dir", "/w/a", "--add-dir", "/w/b"]);
 });
 
-test("AGETOR_ANTIGRAVITY_ARGS is spliced before the trailing -p", () => {
-  process.env.AGETOR_ANTIGRAVITY_ARGS = "--foo bar";
+test("resumeSessionId is not an argv flag: the driver sends session/resume", () => {
+  const { cmd } = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, resumeSessionId: "conv-1" });
+  expect(cmd).toEqual([agy(), "acp"]);
+  expect(cmd).not.toContain("conv-1");
+});
+
+test("AGETOR_ANTIGRAVITY_ARGS changes nothing (the passthrough is gone)", () => {
+  process.env.AGETOR_ANTIGRAVITY_ARGS = "--worker --foo bar";
   const { cmd } = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults });
-  expect(cmd).toEqual([
-    "agy",
-    "--output-format", "stream-json",
-    "--model", "gemini-4-argon-high",
-    "--dangerously-skip-permissions",
-    "--foo", "bar",
-    "-p",
-  ]);
+  expect(cmd).toEqual([agy(), "acp"]);
+});
+
+test("every class takes all five modes: the skip flag is Full access only, and no Google-internal flag", () => {
+  const classes = [
+    ["google-account", builtin("antigravity")],
+    ["api-key", antigravityKeyHarness()],
+    ["enterprise", antigravityKeyHarness({ AGY_ADC_AUTH: "true" })],
+  ] as const;
+  const modes = [
+    ["ask", "accept-edits"],
+    ["askAll", "default"],
+    ["plan", "plan"],
+    ["auto", "auto"],
+    ["yolo", null],
+  ] as const;
+  for (const [cls, harness] of classes) {
+    for (const [mode, acpMode] of modes) {
+      const built = buildCommand(harness, "hi", { ...antigravityDefaults, mode, extraDirectories: ["/w/x"] });
+      expect(built.antigravity).toMatchObject({ mode, acpMode, signInClass: cls });
+      expect(built.cmd).toEqual([
+        agy(), "acp", "--add-dir", "/w/x",
+        ...(mode === "yolo" ? ["--dangerously-skip-permissions"] : []),
+      ]);
+      for (const flag of AGY_INTERNAL_FLAGS) expect(built.cmd).not.toContain(flag);
+    }
+  }
+});
+
+test("a Google account takes a non-Gemini model", () => {
+  const built = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, model: "claude-opus-5-5" });
+  expect(built.antigravity?.baseModel).toBe("claude-opus-5-5");
+});
+
+test("an unknown antigravity mode is refused on every class, never run in agy's own default", () => {
+  for (const harness of [builtin("antigravity"), antigravityKeyHarness()]) {
+    expect(() => buildCommand(harness, "hi", { ...antigravityDefaults, mode: "bogus" })).toThrow(/unknown antigravity mode/);
+  }
+});
+
+test("the fake antigravity driver resolves a null mode through the harness's class default", async () => {
+  // The scripted permission turn raises a card in every mode but Full access,
+  // so it shows which mode the fake was given. The kind-wide default (Auto)
+  // would raise one on the key harness too.
+  const { listPendingForTask } = await import("./interactions.ts");
+  const prev = process.env.AGETOR_ANTIGRAVITY_DRIVER;
+  process.env.AGETOR_ANTIGRAVITY_DRIVER = "fake";
+  const run = async (harness: Harness, taskId: string) => {
+    const status: string[] = [];
+    const handle = await spawnAgent({
+      taskId,
+      runId: `run-${taskId}`,
+      harness,
+      prompt: FAKE_FX_PERMISSION_PROMPT_MARKER,
+      cwd: "/tmp",
+      onChunk: (stream, data) => { if (stream === "status") status.push(data); },
+      opts: { ...antigravityDefaults, mode: null },
+    });
+    return { handle, status };
+  };
+  try {
+    const key = await run(antigravityKeyHarness(), "task-agy-fake-key");
+    expect(listPendingForTask("task-agy-fake-key")).toHaveLength(0);
+    expect(await key.handle.done).toBe(0);
+    expect(key.status).toContain("fake fx permission auto-allowed (yolo)");
+
+    const google = await run(builtin("antigravity"), "task-agy-fake-google");
+    expect(listPendingForTask("task-agy-fake-google")).toHaveLength(1);
+    google.handle.kill();
+  } finally {
+    if (prev === undefined) delete process.env.AGETOR_ANTIGRAVITY_DRIVER;
+    else process.env.AGETOR_ANTIGRAVITY_DRIVER = prev;
+  }
+});
+
+test("antigravity env: HOME = the harness home, plus the harness env", () => {
+  const { env } = buildCommand(antigravityKeyHarness({ GEMINI_API_KEY: "k", FOO: "bar" }), "hi", { ...antigravityDefaults, mode: "yolo" });
+  expect(env?.HOME).toBe("/tmp/agetor-agy-key-home");
+  expect(env?.GEMINI_API_KEY).toBe("k");
+  expect(env?.FOO).toBe("bar");
 });
 
 test("antigravity without a model throws", () => {
   expect(() =>
-    buildCommand(builtin("antigravity"), "hi", { mode: "auto", model: null, effort: null }),
+    buildCommand(builtin("antigravity"), "hi", { mode: "ask", model: null, effort: null }),
   ).toThrow("model is required for antigravity");
 });
 
-test("antigravity gemini-3.8-flash-high model id is emitted verbatim via --model (control)", () => {
-  const { cmd } = buildCommand(builtin("antigravity"), "hi", {
-    ...antigravityDefaults,
-    model: "gemini-3.8-flash-high",
-  });
-  expect(cmd[cmd.indexOf("--model") + 1]).toBe("gemini-3.8-flash-high");
-  expect(cmd).not.toContain("--effort");
+test("antigravity composes grouped base model + effort into the model id without --effort", async () => {
+  const discovery = await import("./agent-discovery.ts");
+  discovery.__testing.resetForTests();
+  const api = antigravityKeyHarness();
+  try {
+    const low = buildCommand(api, "hi", { mode: "ask", model: "gemini-4-argon", effort: "low" });
+    expect(low.antigravity?.modelId).toBe("gemini-4-argon-low");
+    expect(low.antigravity?.effort).toBe("low");
+    expect(low.cmd).not.toContain("--effort");
+
+    // A flat suffixed id stays verbatim (no effort to recover).
+    const flat = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, model: "gemini-3.8-flash-high" });
+    expect(flat.antigravity?.modelId).toBe("gemini-3.8-flash-high");
+
+    // Effort-less models stay verbatim even when effort is set and discovery is empty.
+    const orchEmpty = buildCommand(builtin("antigravity"), "hi", {
+      mode: "ask",
+      model: "gemini-pro-orchestrator-neon",
+      effort: "high",
+    });
+    expect(orchEmpty.antigravity?.modelId).toBe("gemini-pro-orchestrator-neon");
+    expect(orchEmpty.antigravity?.effort).toBeNull();
+
+    // With discovery populated, a discovered base composes its effort suffix
+    // while an effort-less discovered model still stays verbatim.
+    discovery.seedDiscoveryCache({ scope: "kind", kind: "antigravity" }, [
+      {
+        id: "gemini-4-neon",
+        label: "Gemini 4 Neon",
+        efforts: ["xhigh", "high"],
+        antigravity: { effortIds: { xhigh: "gemini-4-neon-xhigh", high: "gemini-4-neon-high" } },
+      },
+      { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
+    ]);
+    const neon = buildCommand(builtin("antigravity"), "hi", { mode: "ask", model: "gemini-4-neon", effort: "xhigh" });
+    expect(neon.antigravity?.modelId).toBe("gemini-4-neon-xhigh");
+
+    const orchDiscovered = buildCommand(builtin("antigravity"), "hi", {
+      mode: "ask",
+      model: "gemini-pro-orchestrator-neon",
+      effort: "high",
+    });
+    expect(orchDiscovered.antigravity?.modelId).toBe("gemini-pro-orchestrator-neon");
+  } finally {
+    discovery.__testing.resetForTests();
+  }
 });
 
 test("gemini 'ask' mode uses --approval-mode plan instead of --yolo", () => {
@@ -2789,7 +2908,7 @@ test("a config-dir alias launches with CLAUDE_CONFIG_DIR inline and never HOME (
 
 test("a codex alias re-homes inline via CODEX_HOME only", () => {
   expect(buildHarnessTerminalCommand(alias("codex", { home: "/cfg" }))).toBe(
-    "CODEX_HOME='/cfg/.codex' codex",
+    `CODEX_HOME='${path.join("/cfg", ".codex")}' codex`,
   );
 });
 
@@ -3000,7 +3119,7 @@ test("opencode resolveBin: AGETOR_OPENCODE_BIN override, harness.bin wins over i
 test("harnessEnv drops a blank config-root key from the env map so the spawn reads the resolver's root (S17)", () => {
   expect(harnessEnv(alias("claude-code", { home: "/h/c", env: { CLAUDE_CONFIG_DIR: "", HOME: " ", FOO: "" } })))
     .toEqual({ CLAUDE_CONFIG_DIR: "/h/c", FOO: "" });
-  expect(harnessEnv(alias("codex", { home: "/h/x", env: { CODEX_HOME: "  " } }))).toEqual({ CODEX_HOME: "/h/x/.codex" });
+  expect(harnessEnv(alias("codex", { home: "/h/x", env: { CODEX_HOME: "  " } }))).toEqual({ CODEX_HOME: path.join("/h/x", ".codex") });
   // A non-blank value still wins, as before.
   expect(harnessEnv(alias("codex", { home: "/h/x", env: { CODEX_HOME: "/pinned" } }))).toEqual({ CODEX_HOME: "/pinned" });
 });
@@ -3039,9 +3158,9 @@ test("opencode harnessEnv: a home pins HOME plus all four XDG dirs under it; the
   expect(harnessEnv(builtin("opencode"))).toEqual({});
   expect(harnessEnv(alias("opencode", { home: "/h/oc-2", env: { XDG_CACHE_HOME: "/elsewhere" } }))).toEqual({
     HOME: "/h/oc-2",
-    XDG_CONFIG_HOME: "/h/oc-2/.config",
-    XDG_DATA_HOME: "/h/oc-2/.local/share",
-    XDG_STATE_HOME: "/h/oc-2/.local/state",
+    XDG_CONFIG_HOME: path.join("/h/oc-2", ".config"),
+    XDG_DATA_HOME: path.join("/h/oc-2", ".local", "share"),
+    XDG_STATE_HOME: path.join("/h/oc-2", ".local", "state"),
     XDG_CACHE_HOME: "/elsewhere",
   });
 });
@@ -3051,8 +3170,9 @@ test("gemini harnessEnv stays GEMINI_CLI_HOME after the fall-through became an e
 });
 
 test("opencode buildHarnessTerminalCommand re-homes inline through HOME + XDG", () => {
-  expect(buildHarnessTerminalCommand(alias("opencode", { home: "/h" }))).toBe(
-    "HOME='/h' XDG_CONFIG_HOME='/h/.config' XDG_DATA_HOME='/h/.local/share' XDG_STATE_HOME='/h/.local/state' XDG_CACHE_HOME='/h/.cache' opencode",
+  const h = "/h";
+  expect(buildHarnessTerminalCommand(alias("opencode", { home: h }))).toBe(
+    `HOME='${h}' XDG_CONFIG_HOME='${path.join(h, ".config")}' XDG_DATA_HOME='${path.join(h, ".local", "share")}' XDG_STATE_HOME='${path.join(h, ".local", "state")}' XDG_CACHE_HOME='${path.join(h, ".cache")}' opencode`,
   );
 });
 
@@ -3134,7 +3254,7 @@ test("opencode env: OPENCODE_DISABLE_AUTOUPDATE defaults to 1; a harness env val
   expect(buildCommand(builtin("opencode"), "p", { ...opencodeDefaults, cliVersion: V2 }).env).toEqual({ OPENCODE_DISABLE_AUTOUPDATE: "1" });
   const env = buildCommand(alias("opencode", { home: "/h", env: { OPENCODE_DISABLE_AUTOUPDATE: "0" } }), "p", { ...opencodeDefaults, cliVersion: V2 }).env;
   expect(env?.OPENCODE_DISABLE_AUTOUPDATE).toBe("0");
-  expect(env?.XDG_DATA_HOME).toBe("/h/.local/share");
+  expect(env?.XDG_DATA_HOME).toBe(path.join("/h", ".local", "share"));
   expect(env?.HOME).toBe("/h");
 });
 
@@ -3564,4 +3684,179 @@ test("Speed: claude adds the per-run fast setting only for a discovered fast mod
   withDiscovered({ scope: "harness", kind: "codex", harnessId: "codex" }, [{ id: "gpt-6.1-sol", fast: true, fastTier: 'x"; rm -rf' }], () => {
     expect(codex("gpt-6.1-sol", "fast").some((a) => a.includes("service_tier"))).toBe(false);
   });
+});
+
+// ── the `pipeline` MCP server of a pipeline step's launch ──
+
+const MCP_TOKEN = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+const MCP = { url: "http://127.0.0.1:4317/mcp/pipeline/step-1", token: MCP_TOKEN, stepTaskId: "step-1" };
+const mcpFor = (extra: Record<string, string>) => ({ ...MCP, ...extra });
+const launchText = (built: { cmd: string[]; env?: Record<string, string> }) => JSON.stringify([built.cmd, built.env ?? {}]);
+const claudeOpts = { model: "opus-4.8", effort: "high" };
+const codexOpts = { model: "gpt-5.5", effort: "high" };
+
+test("claude launch with a pipeline server: --mcp-config and the two tools allowed, before the prompt, no strict flag", () => {
+  const built = buildCommand(builtin("claude-code"), "do it", {
+    ...claudeOpts,
+    extraDirectories: ["/r/one"],
+    pipelineMcp: mcpFor({ claudeConfigPath: "/d/pipeline-mcp/step-1.claude.json" }),
+  });
+  const at = built.cmd.indexOf("--mcp-config");
+  expect(built.cmd.slice(at, at + 5)).toEqual([
+    "--mcp-config",
+    "/d/pipeline-mcp/step-1.claude.json",
+    "--allowedTools",
+    "mcp__pipeline__delegate",
+    "mcp__pipeline__helper_status",
+  ]);
+  expect(at).toBeGreaterThan(built.cmd.indexOf("--add-dir"));
+  // Both flags are variadic: the next argument has to be the terminator.
+  expect(built.cmd[at + 5]).toBe("--");
+  expect(built.cmd[built.cmd.length - 1]).toBe("do it");
+  expect(built.cmd).not.toContain("--strict-mcp-config");
+  expect(launchText(built)).not.toContain(MCP_TOKEN);
+});
+
+test("claude resume keeps the pipeline server flags", () => {
+  const built = buildCommand(builtin("claude-code"), "again", {
+    ...claudeOpts,
+    resumeSessionId: "sess-1",
+    pipelineMcp: mcpFor({ claudeConfigPath: "/d/c.json" }),
+  });
+  expect(built.cmd).toContain("--mcp-config");
+  expect(built.cmd).toContain("--resume");
+});
+
+test("codex launch with a pipeline server: the four -c overrides precede resume, and carry no token", () => {
+  const built = buildCommand(builtin("codex"), "do it", {
+    ...codexOpts,
+    resumeSessionId: "thread-1",
+    pipelineMcp: mcpFor({ envFile: "/d/pipeline-mcp/step-1.codex.env" }),
+  });
+  const overrides = [
+    'mcp_servers.pipeline.url="http://127.0.0.1:4317/mcp/pipeline/step-1"',
+    'mcp_servers.pipeline.bearer_token_env_var="PIPELINE_MCP_TOKEN"',
+    'mcp_servers.pipeline.default_tools_approval_mode="approve"',
+    // The step's own shell commands get the variable blanked.
+    'shell_environment_policy.set.PIPELINE_MCP_TOKEN=""',
+  ];
+  for (const value of overrides) {
+    const at = built.cmd.indexOf(value);
+    expect(built.cmd[at - 1]).toBe("-c");
+    expect(at).toBeLessThan(built.cmd.indexOf("resume"));
+  }
+  expect(launchText(built)).not.toContain(MCP_TOKEN);
+});
+
+test("without the file a kind reads the token from, claude and codex argv are unchanged", () => {
+  for (const [kind, opts] of [["claude-code", claudeOpts], ["codex", codexOpts]] as const) {
+    expect(buildCommand(builtin(kind), "p", { ...opts, pipelineMcp: MCP }).cmd)
+      .toEqual(buildCommand(builtin(kind), "p", opts).cmd);
+  }
+});
+
+test("a kind that delegates with the block ignores pipelineMcp in argv and env", () => {
+  for (const [kind, opts] of [
+    ["gemini", { model: "gemini-2.5-pro" }],
+    ["cursor", { model: "auto" }],
+  ] as const) {
+    const plain = buildCommand(builtin(kind), "p", opts);
+    const built = buildCommand(builtin(kind), "p", { ...opts, pipelineMcp: mcpFor({ claudeConfigPath: "/d/c.json", envFile: "/d/e" }) });
+    expect(built.cmd).toEqual(plain.cmd);
+    expect(launchText(built)).not.toContain(MCP_TOKEN);
+  }
+});
+
+// Every kind, from the table a new kind must join (not a list kept here): what
+// a launch handed a step's server puts in its argv, env and launch options.
+// The server reaches a kind exactly when its step prompt names the tool.
+test("every kind: only claude and codex argv gain the server's flags, only fx's launch options carry its entry, and no build holds the token", async () => {
+  const { claudeMcpArgs, codexMcpArgs } = await import("./pipeline-mcp-registration.ts");
+  const defaults: Record<AgentKind, Record<string, unknown>> = {
+    "claude-code": claudeDefaults,
+    codex: codexDefaults,
+    cursor: cursorDefaults,
+    gemini: geminiDefaults,
+    fx: fxDefaults,
+    antigravity: antigravityDefaults,
+    copilot: { mode: "auto", model: "gpt-5", runId: "run-1", sessionId: "sess-1" },
+    opencode: opencodeDefaults,
+  };
+  const full = { ...MCP, claudeConfigPath: "/d/pipeline-mcp.step-1.claude.json", envFile: "/d/pipeline-mcp.step-1.codex.env" };
+  const flags: Partial<Record<AgentKind, string[]>> = {
+    "claude-code": claudeMcpArgs(full.claudeConfigPath),
+    codex: codexMcpArgs(full.url),
+  };
+  /** `cmd` with the run `seq` taken out once. */
+  const without = (cmd: string[], seq: string[]) => {
+    const at = seq.length ? cmd.findIndex((_, i) => seq.every((arg, j) => cmd[i + j] === arg)) : -1;
+    return at < 0 ? cmd : [...cmd.slice(0, at), ...cmd.slice(at + seq.length)];
+  };
+  const kinds = Object.keys(AGENT_OPTIONS) as AgentKind[];
+  const rows: Array<{ kind: AgentKind; carried: boolean }> = [];
+  for (const kind of kinds) {
+    const plain = buildCommand(builtin(kind), "p", defaults[kind]);
+    const built = buildCommand(builtin(kind), "p", { ...defaults[kind], pipelineMcp: full });
+    // Everything the build returns: argv, env and any per-driver launch fields.
+    expect(JSON.stringify(built), kind).not.toContain(MCP_TOKEN);
+    // The flags are the only change to argv.
+    expect(without(built.cmd, flags[kind] ?? []), kind).toEqual(plain.cmd);
+    const inArgv = built.cmd.length > plain.cmd.length;
+    const inOptions = kind === "fx" && (fxLaunch(builtin(kind), { ...defaults[kind], pipelineMcp: full }).mcpServers?.length ?? 0) > 0;
+    rows.push({ kind, carried: inArgv || inOptions });
+  }
+  expect(rows).toEqual(kinds.map((kind) => ({ kind, carried: delegationChannelFor(kind) === "mcp" })));
+});
+
+test("fx launch options carry the one HTTP server entry, and none without pipelineMcp", () => {
+  expect(fxLaunch(builtin("fx"), { ...fxDefaults, pipelineMcp: MCP }).mcpServers).toEqual([
+    { type: "http", name: "pipeline", url: MCP.url, headers: [{ name: "Authorization", value: `Bearer ${MCP_TOKEN}` }] },
+  ]);
+  expect(fxLaunch(builtin("fx"), { ...fxDefaults }).mcpServers).toBeUndefined();
+});
+
+test("the fake MCP delegate turn calls the registered server with its token, and fails when none was registered", async () => {
+  const seen: Array<{ auth: string | null; body: any }> = [];
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      seen.push({ auth: req.headers.get("authorization"), body: await req.json() });
+      return Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "accepted" }], isError: false } });
+    },
+  });
+  const prevDriver = process.env.AGETOR_CLAUDE_DRIVER;
+  process.env.AGETOR_CLAUDE_DRIVER = "fake";
+  const run = async (pipelineMcp?: typeof MCP) => {
+    const chunks: Array<{ stream: string; data: string }> = [];
+    const handle = await spawnAgent({
+      taskId: "task-fake-mcp",
+      runId: `run-fake-mcp-${chunks.length}-${Math.random()}`,
+      harness: builtin("claude-code"),
+      prompt: `${FAKE_CLAUDE_MCP_DELEGATE_PROMPT_MARKER}[Reviewer:check [these] files]`,
+      cwd: "/tmp",
+      onChunk: (stream, data) => { chunks.push({ stream, data }); },
+      opts: { ...claudeOpts, ...(pipelineMcp ? { pipelineMcp } : {}) },
+    });
+    return { code: await handle.done, chunks };
+  };
+  try {
+    const ok = await run({ ...MCP, url: `http://127.0.0.1:${server.port}/mcp/pipeline/step-1` });
+    expect(ok.code).toBe(0);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.auth).toBe(`Bearer ${MCP_TOKEN}`);
+    expect(seen[0]!.body.params).toEqual({
+      name: "delegate",
+      arguments: { requests: [{ persona: "Reviewer", task: "check [these] files" }] },
+    });
+    expect(ok.chunks.map((c) => c.data).join("\n")).not.toContain(MCP_TOKEN);
+
+    const none = await run();
+    expect(none.code).toBe(1);
+    expect(seen).toHaveLength(1);
+  } finally {
+    await server.stop(true);
+    if (prevDriver === undefined) delete process.env.AGETOR_CLAUDE_DRIVER;
+    else process.env.AGETOR_CLAUDE_DRIVER = prevDriver;
+  }
 });

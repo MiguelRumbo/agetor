@@ -1,4 +1,6 @@
+import { afterAll } from "bun:test";
 import { tmpdir } from "node:os";
+import { createRunTmpdir, removeRunTmpdir } from "./test-run-tmpdir.ts";
 
 /**
  * Bun test preload (registered in bunfig.toml under `[test]`).
@@ -12,6 +14,19 @@ import { tmpdir } from "node:os";
  * setting `AGETOR_OPENCODE_BIN` (or a harness `bin`) itself.
  */
 process.env.AGETOR_OPENCODE_BIN ??= "/nonexistent/agetor-test-opencode";
+
+/**
+ * Antigravity: the same rule, with more at stake. `agy` on a developer's
+ * PATH is usually signed in (keyring) to a personal Google account, and a
+ * built-in row started by a test (the app-token start/input cases, a
+ * harness-status probe) would send real `session/prompt` and `agy models`
+ * traffic to it, and spend that account's quota. Tests never reach a real
+ * `agy` (docs/architecture/harness-antigravity.md). A test that needs the
+ * driver plants the stub (`src/bun/fixtures/antigravity/agy-acp-stub.ts`)
+ * behind a wrapper and sets `AGETOR_ANTIGRAVITY_BIN` itself, restoring it.
+ * Pinned by `src/bun/test-preload-pins.test.ts`.
+ */
+process.env.AGETOR_ANTIGRAVITY_BIN ??= "/nonexistent/agetor-test-agy";
 
 /**
  * Keep test scratch space off macOS's TCC-guarded `$TMPDIR`.
@@ -30,12 +45,59 @@ process.env.AGETOR_OPENCODE_BIN ??= "/nonexistent/agetor-test-opencode";
  * a spawn that passes a hand-built env without `TMPDIR` does not see this
  * override and falls back to whatever its own runtime picks, so a fixture
  * that must pin a child's temp dir sets `TMPDIR` in that env itself.
- * Every test already creates unique `mkdtemp` directories,
- * so sharing `/tmp` is safe; `AGETOR_TEST_KEEP_TMPDIR=1` opts out.
+ * `AGETOR_TEST_KEEP_TMPDIR=1` opts out of both this redirect and the run
+ * root below.
+ *
+ * One temp root per run (`src/test-run-tmpdir.ts`): `TMPDIR` points at
+ * `<base>/agt-run-<pid>-XXXXXX`, removed once the whole run is done, so the
+ * `mkdtemp` fixtures tests leave behind go with it instead of piling up
+ * (100k+ leaked `agetor-*` directories, tens of GB, before this). A root
+ * whose run died without exiting cleanly is swept by the next run.
+ * The name must not contain "agetor": `claude-session-scan.ts` hides any
+ * session whose cwd is under `os.tmpdir()` with "agetor" in its path, which
+ * would hide every fixture session under the root.
+ * `AGETOR_TEST_RETAIN_TMPDIR=1` keeps this run's root for inspection.
  */
-if (process.platform === "darwin" && process.env.AGETOR_TEST_KEEP_TMPDIR !== "1") {
-  const resolved = tmpdir();
-  if (resolved.startsWith("/var/folders/") || resolved.startsWith("/private/var/folders/")) {
-    process.env.TMPDIR = "/tmp";
+const CLOSE_TMUX_CONTROL_HOOK = Symbol.for("agetor.closeTmuxControlClient");
+
+async function closeActiveTmuxControlClient(): Promise<void> {
+  const close = (globalThis as Record<symbol, (() => Promise<void>) | undefined>)[CLOSE_TMUX_CONTROL_HOOK];
+  if (!close) return;
+  try {
+    await close();
+  } catch {
+    /* best-effort test teardown */
   }
+}
+
+if (process.env.AGETOR_TEST_KEEP_TMPDIR !== "1") {
+  let base = tmpdir();
+  if (
+    process.platform === "darwin"
+    && (base.startsWith("/var/folders/") || base.startsWith("/private/var/folders/"))
+  ) {
+    base = "/tmp";
+  }
+  const runRoot = createRunTmpdir(base, "agt-run-");
+  process.env.TMPDIR = runRoot;
+  if (process.platform === "win32") {
+    // Node/Bun's `os.tmpdir()` reads TEMP (then TMP) on Windows, not TMPDIR.
+    process.env.TEMP = runRoot;
+    process.env.TMP = runRoot;
+  }
+  if (process.env.AGETOR_TEST_RETAIN_TMPDIR !== "1") {
+    // `bun test` fires neither `exit` nor `beforeExit` (Bun 1.3.10); an
+    // `afterAll` registered in a preload runs once, after every file, even
+    // when tests fail. Close any live tmux control client first so `_agetor-ctl`
+    // doesn't leave an orphan tmux server behind when the run ends.
+    afterAll(async () => {
+      await closeActiveTmuxControlClient();
+      removeRunTmpdir(runRoot);
+    });
+    process.on("exit", () => removeRunTmpdir(runRoot));
+  } else {
+    afterAll(closeActiveTmuxControlClient);
+  }
+} else {
+  afterAll(closeActiveTmuxControlClient);
 }

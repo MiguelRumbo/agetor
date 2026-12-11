@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/tmux/ssh stubs and macOS paths).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterAll, afterEach } from "bun:test";
 import { appendFileSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -33,7 +38,7 @@ const ENV_OVERRIDES: Record<string, string> = {
 };
 const savedEnv: Record<string, string | undefined> = {};
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   for (const [k, v] of Object.entries(ENV_OVERRIDES)) {
     savedEnv[k] = process.env[k];
     process.env[k] = v;
@@ -43,7 +48,7 @@ beforeAll(async () => {
   await import("./orchestrator.ts");
 });
 
-afterAll(() => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
   for (const k of Object.keys(ENV_OVERRIDES)) {
     const prev = savedEnv[k];
     if (prev === undefined) delete process.env[k];
@@ -53,7 +58,7 @@ afterAll(() => {
 });
 
 const createdTaskIds: string[] = [];
-afterEach(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterEach(async () => {
   const { db } = await import("./db.ts");
   for (const id of createdTaskIds.splice(0)) {
     db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
@@ -115,6 +120,10 @@ async function heldTask(): Promise<HeldFixture> {
     codexSessionId: null, cursorSessionId: null, geminiSessionId: null, fxSessionId: null,
   });
   tasks.update(taskId, { column: "running", runId });
+  // The continuation factory adopts only for a task whose run registered in
+  // this process, as the run this seeded row stands for did when it spawned.
+  const { __noteRegisteredRunTaskForTest } = await import("./orchestrator.ts");
+  __noteRegisteredRunTaskForTest(taskId, { agent: "claude-code", mode: null });
 
   const subagentId = `agent-${randomUUID()}`;
   subagents.insertIfAbsent({
@@ -153,7 +162,7 @@ async function cleanup(f: HeldFixture): Promise<void> {
   __forTest.uninstallSession(f.taskId);
 }
 
-test("RC1: a task-notification line already on disk is adopted by the release drain — the card stays running and the pre-continuation run is not settled", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("RC1: a task-notification line already on disk is adopted by the release drain — the card stays running and the pre-continuation run is not settled", async () => {
   const f = await heldTask();
   const { runs, tasks, subagents } = await import("./db.ts");
   const { settleSubagentById } = await import("./claude-subagents.ts");
@@ -171,7 +180,7 @@ test("RC1: a task-notification line already on disk is adopted by the release dr
 
     // The subagent watcher wins the race: it settles the last running
     // subagent, which reaches `maybeReleaseHeldTask` via the settle hook.
-    expect(settleSubagentById(f.subagentId, "completed", "receipt")).toBe(true);
+    expect(await settleSubagentById(f.subagentId, "completed", "receipt")).toBe(true);
     expect(subagents.hasRunning(f.taskId)).toBe(false);
 
     // The drain dispatched the line first: the continuation is adopted and is
@@ -194,7 +203,7 @@ test("RC1: a task-notification line already on disk is adopted by the release dr
   }
 });
 
-test("RC1 negative: with no notification line on disk the release still goes to review, exactly as before", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("RC1 negative: with no notification line on disk the release still goes to review, exactly as before", async () => {
   const f = await heldTask();
   const { tasks, subagents } = await import("./db.ts");
   const { settleSubagentById } = await import("./claude-subagents.ts");
@@ -205,7 +214,7 @@ test("RC1 negative: with no notification line on disk the release still goes to 
     if ("taskId" in e && e.taskId === f.taskId) events.push(e);
   });
   try {
-    expect(settleSubagentById(f.subagentId, "completed", "receipt")).toBe(true);
+    expect(await settleSubagentById(f.subagentId, "completed", "receipt")).toBe(true);
     expect(subagents.hasRunning(f.taskId)).toBe(false);
 
     const task = tasks.get(f.taskId)!;

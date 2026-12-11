@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterAll, afterEach } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -49,7 +54,7 @@ const savedEnv: Record<string, string | undefined> = {};
 
 let realFactory: ((taskId: string, trigger?: ContinuationTrigger) => ContinuationHooks | null) | null = null;
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   for (const [k, v] of Object.entries(ENV_OVERRIDES)) {
     savedEnv[k] = process.env[k];
     process.env[k] = v;
@@ -68,7 +73,7 @@ beforeAll(async () => {
   }
 });
 
-afterAll(() => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
   for (const k of Object.keys(ENV_OVERRIDES)) {
     const prev = savedEnv[k];
     if (prev === undefined) delete process.env[k];
@@ -82,7 +87,7 @@ afterAll(() => {
 // task created here is tracked and hard-deleted in `afterEach` (cascades to
 // runs/subagents/run_events via FK).
 const createdTaskIds: string[] = [];
-afterEach(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterEach(async () => {
   const { db } = await import("./db.ts");
   for (const id of createdTaskIds.splice(0)) {
     db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
@@ -134,7 +139,24 @@ async function seedPriorRun(
     codexSessionId: opts.codexSessionId ?? null, cursorSessionId: null, geminiSessionId: null, fxSessionId: null,
   });
   tasks.update(taskId, { column: opts.column ?? "review", runId });
+  // The factory adopts a turn only for a task whose run registered in this
+  // process (the session it tails is that run's): record it, as the spawn the
+  // seeded row stands for would have.
+  const { __noteRegisteredRunTaskForTest } = await import("./orchestrator.ts");
+  __noteRegisteredRunTaskForTest(taskId, { agent: opts.agent ?? "claude-code", mode: null });
   return runId;
+}
+
+/** Call the factory and, when it adopted, wait until the continuation run's
+ *  row, column move and opening line are written (they ride the run's queue
+ *  now that the database is on another thread). */
+async function openFactory(taskId: string, trigger?: ContinuationTrigger): Promise<ContinuationHooks | null> {
+  const hooks = trigger === undefined ? realFactory!(taskId) : realFactory!(taskId, trigger);
+  if (hooks) {
+    const { __continuationOpenedForTest } = await import("./orchestrator.ts");
+    await __continuationOpenedForTest(taskId);
+  }
+  return hooks;
 }
 
 async function insertRunningSubagent(taskId: string): Promise<string> {
@@ -169,31 +191,45 @@ function neverDone(): Promise<number> {
 
 // ── 1. Guard rails ──────────────────────────────────────────────────────────
 
-test("factory returns null for an unknown taskId", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("factory returns null for an unknown taskId", () => {
   expect(realFactory!(randomUUID())).toBeNull();
 });
 
-test("factory returns null for the synthetic __rebuild__ taskId", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("factory returns null for the synthetic __rebuild__ taskId", () => {
   expect(realFactory!("__rebuild__")).toBeNull();
 });
 
-test("factory returns null for an archived task", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("an archived task gets no continuation run (checked when the run row is written)", async () => {
   const taskId = await createTaskWithAgent("continuation-archived", "claude-code");
-  await seedPriorRun(taskId, { claudeSessionId: `sess-${randomUUID()}` });
-  const { tasks } = await import("./db.ts");
+  const priorRunId = await seedPriorRun(taskId, { claudeSessionId: `sess-${randomUUID()}` });
+  const { tasks, runs } = await import("./db.ts");
   tasks.update(taskId, { archivedAt: Date.now() });
 
+  // The decision that needs the row is made where the row is written: the
+  // factory answers claude-tmux synchronously, then declines the write.
+  await openFactory(taskId);
+  expect(tasks.get(taskId)?.runId).toBe(priorRunId);
+  expect(tasks.get(taskId)?.column).toBe("review");
+  expect(runs.listForTask(taskId).some((r) => r.origin === "continuation")).toBe(false);
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("archiving a task through archiveTask stops the factory adopting for it at once", async () => {
+  const taskId = await createTaskWithAgent("continuation-archived-api", "claude-code");
+  await seedPriorRun(taskId, { claudeSessionId: `sess-${randomUUID()}`, column: "done" });
+  const { archiveTask } = await import("./orchestrator.ts");
+  const archived = await archiveTask(taskId);
+  expect("error" in archived).toBe(false);
   expect(realFactory!(taskId)).toBeNull();
 });
 
 // ── 2. Happy path ────────────────────────────────────────────────────────────
 
-test("happy path: new run row (origin continuation, inherited session, running) + column pulled back from review", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("happy path: new run row (origin continuation, inherited session, running) + column pulled back from review", async () => {
   const taskId = await createTaskWithAgent("continuation-happy", "claude-code");
   const priorSessionId = `sess-${randomUUID()}`;
   const priorRunId = await seedPriorRun(taskId, { claudeSessionId: priorSessionId, column: "review" });
 
-  const hooks = realFactory!(taskId);
+  const hooks = await openFactory(taskId);
   expect(hooks).not.toBeNull();
 
   const { tasks, runs } = await import("./db.ts");
@@ -215,7 +251,7 @@ test("happy path: new run row (origin continuation, inherited session, running) 
   ).toBe(true);
 });
 
-test("trigger wording: each trigger opens the run with a status line saying what actually happened", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("trigger wording: each trigger opens the run with a status line saying what actually happened", async () => {
   const cases: Array<[ContinuationTrigger, string]> = [
     ["notification", "auto-continued after background task"],
     ["user", "turn started from the terminal"],
@@ -227,7 +263,7 @@ test("trigger wording: each trigger opens the run with a status line saying what
     const taskId = await createTaskWithAgent(`continuation-trigger-${trigger}`, "claude-code");
     await seedPriorRun(taskId, { claudeSessionId: `sess-${randomUUID()}`, column: "review" });
 
-    expect(realFactory!(taskId, trigger)).not.toBeNull();
+    expect(await openFactory(taskId, trigger)).not.toBeNull();
 
     const task = tasks.get(taskId);
     expect(task?.column).toBe("running");
@@ -243,7 +279,7 @@ test("trigger wording: each trigger opens the run with a status line saying what
   }
 });
 
-test("happy path: pulls back from an arbitrary non-running column too (continuations always land in running)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("happy path: pulls back from an arbitrary non-running column too (continuations always land in running)", async () => {
   // The plan (section 4/T4a, section 3 decision 4) says continuation runs
   // always pull the card to `running` regardless of prior column — unlike
   // the parked-discovery pull-back, which is narrowly `review`-only. Exercise
@@ -251,7 +287,7 @@ test("happy path: pulls back from an arbitrary non-running column too (continuat
   const taskId = await createTaskWithAgent("continuation-happy-blocked", "claude-code");
   await seedPriorRun(taskId, { claudeSessionId: `sess-${randomUUID()}`, column: "blocked" });
 
-  const hooks = realFactory!(taskId);
+  const hooks = await openFactory(taskId);
   expect(hooks).not.toBeNull();
 
   const { tasks } = await import("./db.ts");
@@ -260,11 +296,11 @@ test("happy path: pulls back from an arbitrary non-running column too (continuat
 
 // ── 3. onAdopted: active-map registration + done resolution ────────────────
 
-test("onAdopted registers the continuation run as active (cancelRun succeeds against it)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("onAdopted registers the continuation run as active (cancelRun succeeds against it)", async () => {
   const taskId = await createTaskWithAgent("continuation-adopt-active", "claude-code");
   await seedPriorRun(taskId, { claudeSessionId: `sess-${randomUUID()}` });
 
-  const hooks = realFactory!(taskId)!;
+  const hooks = (await openFactory(taskId))!;
   const { tasks } = await import("./db.ts");
   const newRunId = tasks.get(taskId)!.runId!;
 
@@ -286,11 +322,11 @@ test("onAdopted registers the continuation run as active (cancelRun succeeds aga
   expect(killed).toBe(true);
 });
 
-test("attachDoneHandler resolves the run: exit 0 -> succeeded, column -> review (no running subagents)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("attachDoneHandler resolves the run: exit 0 -> succeeded, column -> review (no running subagents)", async () => {
   const taskId = await createTaskWithAgent("continuation-done-review", "claude-code");
   await seedPriorRun(taskId, { claudeSessionId: `sess-${randomUUID()}` });
 
-  const hooks = realFactory!(taskId)!;
+  const hooks = (await openFactory(taskId))!;
   const { tasks, runs } = await import("./db.ts");
   const newRunId = tasks.get(taskId)!.runId!;
 
@@ -305,12 +341,12 @@ test("attachDoneHandler resolves the run: exit 0 -> succeeded, column -> review 
   expect(tasks.get(taskId)?.column).toBe("review");
 });
 
-test("attachDoneHandler + a running subagent: the #92 hold applies to continuation runs too — task stays HELD in running", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("attachDoneHandler + a running subagent: the #92 hold applies to continuation runs too — task stays HELD in running", async () => {
   const taskId = await createTaskWithAgent("continuation-done-held", "claude-code");
   await seedPriorRun(taskId, { claudeSessionId: `sess-${randomUUID()}` });
   await insertRunningSubagent(taskId);
 
-  const hooks = realFactory!(taskId)!;
+  const hooks = (await openFactory(taskId))!;
   const { tasks, runs, subagents } = await import("./db.ts");
   const newRunId = tasks.get(taskId)!.runId!;
 
@@ -330,7 +366,7 @@ test("attachDoneHandler + a running subagent: the #92 hold applies to continuati
 
 // ── 4. Fold-while-busy for a continuation run ───────────────────────────────
 
-test("a follow-up sent while the continuation run is in flight folds into it (busy branch), not a new row", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a follow-up sent while the continuation run is in flight folds into it (busy branch), not a new row", async () => {
   // sendClaudeTurn's fold path requires BOTH `hasSessionState(taskId)` (a
   // real, in-memory claude-tmux SessionState — NOT something
   // startContinuationRun touches) AND `active.has(task.runId)` (populated by
@@ -342,7 +378,7 @@ test("a follow-up sent while the continuation run is in flight folds into it (bu
   const taskId = await createTaskWithAgent("continuation-fold", "claude-code");
   await seedPriorRun(taskId, { claudeSessionId: `sess-${randomUUID()}` });
 
-  const hooks = realFactory!(taskId)!;
+  const hooks = (await openFactory(taskId))!;
   const { tasks, runs } = await import("./db.ts");
   const newRunId = tasks.get(taskId)!.runId!;
 
@@ -378,7 +414,7 @@ test("a follow-up sent while the continuation run is in flight folds into it (bu
 
 // ── 5. Codex — is the factory actually agent-kind-guarded? ─────────────────
 
-test("codex task → factory returns null (agent-kind guard)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("codex task → no continuation run is adopted (agent-kind guard)", async () => {
   // In production this factory is only ever invoked from claude-tmux.ts's
   // `dispatchLine` — codex-tmux.ts never references
   // `continuationRunFactory`/`setContinuationRunFactory` at all (grepped;
@@ -400,8 +436,9 @@ test("codex task → factory returns null (agent-kind guard)", async () => {
     column: "review",
   });
 
-  const hooks = realFactory!(taskId);
-  expect(hooks).toBeNull();
+  // The kind needs the row, so the guard runs where the run row is written:
+  // the factory answers claude-tmux synchronously and the write declines.
+  await openFactory(taskId);
 
   const { tasks, runs } = await import("./db.ts");
   const task = tasks.get(taskId);
@@ -422,7 +459,7 @@ test("codex task → factory returns null (agent-kind guard)", async () => {
 // agetor-initiated turn being minted owns the content that arrives in that
 // window, so the factory declines instead of overwriting `task.runId`.
 
-test("D12: the factory declines while a startTask spawn holds the startingTaskIds claim, and adopts again once it is released", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("D12: the factory declines while a startTask spawn holds the startingTaskIds claim, and adopts again once it is released", async () => {
   const taskId = await createTaskWithAgent("continuation-d12", "claude-code");
   const { startTask, cancelRun, isTaskRunLive } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
@@ -434,8 +471,8 @@ test("D12: the factory declines while a startTask spawn holds the startingTaskId
     // The claim is taken synchronously-ish inside startTask; the fake spawn
     // then sits on its 400 ms delay with the claim held.
     const deadline = Date.now() + 2000;
-    while (!isTaskRunLive(taskId) && Date.now() < deadline) await wait(10);
-    expect(isTaskRunLive(taskId)).toBe(true);
+    while (!await isTaskRunLive(taskId) && Date.now() < deadline) await wait(10);
+    expect(await isTaskRunLive(taskId)).toBe(true);
 
     // Mid-spawn: a continuation must not be adopted over the run being started.
     const before = tasks.get(taskId)!.runId;
@@ -451,7 +488,7 @@ test("D12: the factory declines while a startTask spawn holds the startingTaskId
 
     // Control: with the claim released the same call adopts, so the decline
     // above was the claim and nothing else (task is not archived, is claude).
-    const hooks = realFactory!(taskId, "notification");
+    const hooks = await openFactory(taskId, "notification");
     expect(hooks).not.toBeNull();
     expect(runs.get(tasks.get(taskId)!.runId!)?.origin).toBe("continuation");
   } finally {
@@ -474,7 +511,7 @@ async function openContinuation(taskId: string): Promise<{
   finish: (code: number) => void;
   fail: (err: Error) => void;
 }> {
-  const hooks = realFactory!(taskId)!;
+  const hooks = (await openFactory(taskId))!;
   expect(hooks).not.toBeNull();
   const { tasks } = await import("./db.ts");
   const runId = tasks.get(taskId)!.runId!;
@@ -496,7 +533,7 @@ async function makeStepTask(taskId: string): Promise<void> {
   ]);
 }
 
-test("a displaced STEP run's settle is reported to the runner hook (succeeded and failed), with no run-status on the global bus", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a displaced STEP run's settle is reported to the runner hook (succeeded and failed), with no run-status on the global bus", async () => {
   const { setDisplacedStepRunSettledHandler, subscribeGlobal } = await import("./orchestrator.ts");
   const { runs, tasks } = await import("./db.ts");
   const taskId = await createTaskWithAgent("displaced-step", "claude-code");
@@ -538,7 +575,7 @@ test("a displaced STEP run's settle is reported to the runner hook (succeeded an
   }
 });
 
-test("a displaced step run that REJECTS is reported as failed (the .catch branch), and a throwing handler never breaks settlement", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a displaced step run that REJECTS is reported as failed (the .catch branch), and a throwing handler never breaks settlement", async () => {
   const { setDisplacedStepRunSettledHandler } = await import("./orchestrator.ts");
   const { runs, tasks } = await import("./db.ts");
   const taskId = await createTaskWithAgent("displaced-step-catch", "claude-code");
@@ -569,7 +606,7 @@ test("a displaced step run that REJECTS is reported as failed (the .catch branch
   }
 });
 
-test("a displaced run of an ORDINARY (non-step) task fires nothing — the hook is step-only", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a displaced run of an ORDINARY (non-step) task fires nothing — the hook is step-only", async () => {
   const { setDisplacedStepRunSettledHandler } = await import("./orchestrator.ts");
   const { runs } = await import("./db.ts");
   const taskId = await createTaskWithAgent("displaced-plain", "claude-code");
@@ -589,7 +626,7 @@ test("a displaced run of an ORDINARY (non-step) task fires nothing — the hook 
   }
 });
 
-test("setDisplacedStepRunSettledHandler returns the previous handler so callers can restore it", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("setDisplacedStepRunSettledHandler returns the previous handler so callers can restore it", async () => {
   const { setDisplacedStepRunSettledHandler } = await import("./orchestrator.ts");
   const a = () => {};
   const base = setDisplacedStepRunSettledHandler(a);

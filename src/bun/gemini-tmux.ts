@@ -11,9 +11,15 @@ import {
 } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import path from "node:path";
-import { dataDir } from "./db.ts";
+import { dataDir } from "./db-path.ts";
+import { buildCaptureTail } from "./capture-command.ts";
 import { resolveTmuxBin, tmuxSocketArgs, spawnTmuxNewSession } from "./tmux-resolution.ts";
-import { createDeathProbe } from "./session-liveness.ts";
+import {
+  createAdaptiveDeathWatch,
+  createDeathProbe,
+  type AdaptiveDeathWatchHandle,
+} from "./session-liveness.ts";
+import { isControlSessionAlive, subscribeSessionGone } from "./tmux-control.ts";
 import { SESSION_DIED_STATUS_PREFIX } from "../shared/types.ts";
 import {
   DEATH_JSONL_QUIET_MS,
@@ -218,7 +224,7 @@ interface GeminiSessionState {
   partial: string;
   watcher: FSWatcher | null;
   pollTimer: ReturnType<typeof setInterval> | null;
-  deathTimer: ReturnType<typeof setInterval> | null;
+  deathTimer: AdaptiveDeathWatchHandle | null;
   seenLineUuids: Set<string>;
   seq: { n: number };
   onChunk: ChunkHandler;
@@ -242,7 +248,7 @@ const DEATH_GRACE_MS = 250;
 function disposeGeminiState(state: GeminiSessionState): void {
   if (state.watcher) { try { state.watcher.close(); } catch { /* noop */ } state.watcher = null; }
   if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
-  if (state.deathTimer) { clearInterval(state.deathTimer); state.deathTimer = null; }
+  if (state.deathTimer) { state.deathTimer.stop(); state.deathTimer = null; }
 }
 
 /** Read any bytes appended since `state.offset`, split into complete lines,
@@ -358,56 +364,48 @@ function startGeminiTailer(state: GeminiSessionState): Promise<number> {
     sessionName: state.sessionName,
     authoritative: sessionLiveness,
     resolvePid: panePidFor,
+    controlKnownAlive: isControlSessionAlive,
   });
   let misses = 0;
-  // Guards a tick against overlapping the previous one now that the
-  // authoritative probe is awaited (no timeout — an owner decision, see
-  // docs/plans/fix-task-details-load-delay.md §8): without it, a stalled
-  // tmux round-trip could let a second 400ms tick start concurrently and
-  // double-count a `wait` outcome. The decision logic itself is unchanged.
-  let tickInFlight = false;
-  state.deathTimer = setInterval(() => {
-    if (tickInFlight) return;
-    tickInFlight = true;
-    void (async () => {
-      try {
-        tryWatch();
-        const liveness = await probe.probe();
-        const outcome = deathTickOutcome({
-          liveness,
-          logFresh: liveness === "gone" && fileWrittenWithin(state.logPath, DEATH_JSONL_QUIET_MS),
-          misses,
-          threshold: DEATH_MISS_THRESHOLD,
-        });
-        if (outcome === "reset") { misses = 0; return; }
-        if (outcome === "wait") { misses++; return; }
-        // Session gone. Give the FS a beat to surface the final bytes, flush, then
-        // resolve with whatever terminal code we saw (default: failed — a gemini
-        // process that vanished without a `result` event did not succeed).
-        setTimeout(() => {
-          flushGeminiLog(state);
-          // If the final flush surfaced a terminal `result` event,
-          // resolveGeminiDone already fired — this was an orderly finish, not a
-          // death, so don't emit the "session ended" sentinel.
-          if (!state.resolved) {
-            // Emit the shared sentinel so the orchestrator flips the card to
-            // `blocked` (via makeChunkHandler) and the user sees WHY the run
-            // stopped in the stream, instead of a silent drop to `ready`.
-            state.onChunk(
-              "status",
-              `${SESSION_DIED_STATUS_PREFIX}tmux session ${state.sessionName} ended unexpectedly — task blocked`,
-            );
-          }
-          resolveGeminiDone(state, state.lastCode ?? 1);
-        }, DEATH_GRACE_MS);
-        if (state.deathTimer) { clearInterval(state.deathTimer); state.deathTimer = null; }
-      } catch {
-        /* never crash the watch */
-      } finally {
-        tickInFlight = false;
-      }
-    })();
-  }, DEATH_POLL_MS);
+  state.deathTimer = createAdaptiveDeathWatch({
+    sessionName: state.sessionName,
+    pollMs: DEATH_POLL_MS,
+    controlKnownAlive: isControlSessionAlive,
+    subscribeSessionGone,
+    onTick: async () => {
+      tryWatch();
+      const liveness = await probe.probe();
+      const outcome = deathTickOutcome({
+        liveness,
+        logFresh: liveness === "gone" && fileWrittenWithin(state.logPath, DEATH_JSONL_QUIET_MS),
+        misses,
+        threshold: DEATH_MISS_THRESHOLD,
+      });
+      if (outcome === "reset") { misses = 0; return state.watcher ? "ok" : "fast"; }
+      if (outcome === "wait") { misses++; return "fast"; }
+      // Session gone. Give the FS a beat to surface the final bytes, flush, then
+      // resolve with whatever terminal code we saw (default: failed — a gemini
+      // process that vanished without a `result` event did not succeed).
+      state.deathTimer = null;
+      setTimeout(() => {
+        flushGeminiLog(state);
+        // If the final flush surfaced a terminal `result` event,
+        // resolveGeminiDone already fired — this was an orderly finish, not a
+        // death, so don't emit the "session ended" sentinel.
+        if (!state.resolved) {
+          // Emit the shared sentinel so the orchestrator flips the card to
+          // `blocked` (via makeChunkHandler) and the user sees WHY the run
+          // stopped in the stream, instead of a silent drop to `ready`.
+          state.onChunk(
+            "status",
+            `${SESSION_DIED_STATUS_PREFIX}tmux session ${state.sessionName} ended unexpectedly — task blocked`,
+          );
+        }
+        resolveGeminiDone(state, state.lastCode ?? 1);
+      }, DEATH_GRACE_MS);
+      return "stop";
+    },
+  });
 
   return done;
 }
@@ -453,6 +451,10 @@ export async function spawnGeminiViaTmux(opts: GeminiLaunchOptions): Promise<Spa
   // No stdin redirect — unlike codex, gemini's prompt is already an argv
   // token (`-p <prompt>`) baked into `opts.argv` by buildCommand.
   const inner = `exec ${opts.argv.map(sq).join(" ")} > ${sq(logPath)} 2>&1`;
+  const captureTail = buildCaptureTail(
+    { argv: opts.argv, stdoutPath: logPath, stderrPath: logPath },
+    inner,
+  );
   const envArgs: string[] = [];
   // Forward PATH so gemini's own shell-tool invocations resolve dev binaries,
   // plus the harness env (GEMINI_CLI_HOME) that controls gemini's login/history.
@@ -465,7 +467,7 @@ export async function spawnGeminiViaTmux(opts: GeminiLaunchOptions): Promise<Spa
     "-x", "200", "-y", "50",
     "-c", opts.cwd,
     ...envArgs,
-    "--", "sh", "-c", inner,
+    "--", ...captureTail,
   ];
   const res = await spawnTmuxNewSession(tmux, args);
 

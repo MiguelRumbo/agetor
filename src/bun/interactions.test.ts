@@ -1277,7 +1277,8 @@ test("opencodeAskAnswerFromBody maps ids, labels and typed text, and refuses eve
   expect(bad([{ custom: "   " }, { selected: ["X"] }])).toContain('answer required for "color"');
   expect(bad([{ selected: ["Red"] }, { custom: "free" }])).toContain("does not accept a typed answer");
   expect(bad([{ selected: ["Red", "Blue"] }, { selected: ["X"] }])).toContain("takes one option");
-  expect(bad([{ selected: ["Red"], custom: "also" }, { selected: ["X"] }])).toContain("not both");
+  // Text on a field that takes none is refused even beside a pick.
+  expect(bad([{ selected: ["Red"] }, { selected: ["X"], custom: "z" }])).toContain("does not accept a typed answer");
   expect(bad([{ custom: "x".repeat(4097) }, { selected: ["X"] }])).toContain("too long");
   expect(bad([{ custom: 5 }, { selected: ["X"] }])).toContain("must be a string");
   expect(bad([{ selected: "Red" }, { selected: ["X"] }])).toContain("invalid answer");
@@ -1291,4 +1292,407 @@ test("opencodeAskAnswerFromBody maps ids, labels and typed text, and refuses eve
   const proto = [{ key: "__proto__", question: "?", multiple: false, custom: true, options: [] }];
   const r = opencodeAskAnswerFromBody(proto, [{ custom: "v" }]);
   expect(r.ok && Object.keys(r.answer)).toEqual(["__proto__"]);
+});
+
+test("OpenCode: a single choice with a pick and a note is one joined typed answer, with no option value", async () => {
+  const { opencodeAskAnswerFromBody } = await import("./interactions.ts");
+  const fields = [
+    { key: "q", question: "Color?", multiple: false, custom: true,
+      options: [{ value: "r", label: "Red" }, { value: "b", label: "Blue" }] },
+    { key: "use", question: "Use Redis?", multiple: false, custom: true, options: [{ value: "y", label: "Use Redis?" }] },
+    { key: "tags", question: "Tags?", multiple: true, custom: true, options: [{ value: "x", label: "X" }, { value: "y", label: "Y" }] },
+  ];
+  // By label, by id (ids win), and a label that already ends in `?`.
+  expect(opencodeAskAnswerFromBody(fields.slice(0, 1), [{ selected: ["Red"], custom: "x" }]))
+    .toEqual({ ok: true, answer: { q: "Red. Notes: x" } });
+  expect(opencodeAskAnswerFromBody(fields.slice(0, 1), [{ selected: ["Red"], selectedOptionIds: ["b"], custom: "  darker  " }]))
+    .toEqual({ ok: true, answer: { q: "Blue. Notes: darker" } });
+  expect(opencodeAskAnswerFromBody(fields.slice(1, 2), [{ selected: ["Use Redis?"], custom: "x" }]))
+    .toEqual({ ok: true, answer: { use: "Use Redis? Notes: x" } });
+  // A multi-line note keeps its lines.
+  expect(opencodeAskAnswerFromBody(fields.slice(0, 1), [{ selected: ["Red"], custom: "a\nb" }]))
+    .toEqual({ ok: true, answer: { q: "Red. Notes: a\nb" } });
+  // Pick alone and text alone are unchanged.
+  expect(opencodeAskAnswerFromBody(fields.slice(0, 1), [{ selected: ["Red"] }])).toEqual({ ok: true, answer: { q: "r" } });
+  expect(opencodeAskAnswerFromBody(fields.slice(0, 1), [{ custom: "teal" }])).toEqual({ ok: true, answer: { q: "teal" } });
+  // Multiple choice is unchanged: the values, then the text as one more item, no `Notes:`.
+  expect(opencodeAskAnswerFromBody(fields.slice(2), [{ selected: ["X", "Y"], custom: "more" }]))
+    .toEqual({ ok: true, answer: { tags: ["x", "y", "more"] } });
+});
+
+test("a step's FIRST card carries pipelineParentId synchronously once its parent is noted", async () => {
+  const { notePipelineParent, forgetPipelineParent, clearPipelineParentCacheForTests, cancelPendingForTask } = await import("./interactions.ts");
+  clearPipelineParentCacheForTests();
+  notePipelineParent("step-noted", "parent-noted");
+  const { req } = await makePrompt("step-noted", "r1", "fp-noted");
+  expect(req.pipelineParentId).toBe("parent-noted");
+  cancelPendingForTask("step-noted", "done");
+  forgetPipelineParent("step-noted");
+  const plain = await makePrompt("step-noted", "r2", "fp-noted-2");
+  expect("pipelineParentId" in plain.req).toBe(false);
+  cancelPendingForTask("step-noted", "done");
+});
+
+test("the boot preload loads stored step parents, so the first card carries its parent synchronously", async () => {
+  const { preloadPipelineParents, clearPipelineParentCacheForTests, cancelPendingForTask } = await import("./interactions.ts");
+  const { db } = await import("./db.ts");
+  await makeTaskWithCwd("pre-parent");
+  await makeTaskWithCwd("pre-step");
+  await makeTaskWithCwd("pre-archived");
+  db.run(`UPDATE tasks SET pipeline_parent_id = 'pre-parent' WHERE id IN ('pre-step', 'pre-archived')`);
+  db.run(`UPDATE tasks SET archived_at = 1 WHERE id = 'pre-archived'`);
+  try {
+    clearPipelineParentCacheForTests();
+    expect(await preloadPipelineParents()).toBeGreaterThanOrEqual(1);
+    const step = await makePrompt("pre-step", "r1", "fp-pre-step");
+    expect(step.req.pipelineParentId).toBe("pre-parent");
+    const archived = await makePrompt("pre-archived", "r1", "fp-pre-archived");
+    expect(archived.req.pipelineParentId).toBeUndefined();
+  } finally {
+    cancelPendingForTask("pre-step", "done");
+    cancelPendingForTask("pre-archived", "done");
+    // bun test shares one db.ts singleton across files: an archived_at = 1 row
+    // left behind is an old archived task to every later retention test.
+    db.run(`DELETE FROM tasks WHERE id IN ('pre-parent', 'pre-step', 'pre-archived')`);
+  }
+});
+
+test("the fallback parent lookup nudges the PARENT's decoration so its folded badge updates", async () => {
+  const { clearPipelineParentCacheForTests, cancelPendingForTask } = await import("./interactions.ts");
+  const { db } = await import("./db.ts");
+  const { currentDecorationRev, decorationChangedSince } = await import("./task-decoration-rev.ts");
+  await makeTaskWithCwd("fb-parent");
+  await makeTaskWithCwd("fb-step");
+  db.run(`UPDATE tasks SET pipeline_parent_id = 'fb-parent' WHERE id = 'fb-step'`);
+  try {
+    clearPipelineParentCacheForTests(); // the cache does not know the step
+    const before = currentDecorationRev();
+    await makePrompt("fb-step", "r1", "fp-fb-step");
+    // The registration itself marks only the step; the lookup settles later.
+    for (let i = 0; i < 50 && !(decorationChangedSince(before) ?? []).includes("fb-parent"); i++) await Bun.sleep(10);
+    expect(decorationChangedSince(before)).toContain("fb-parent");
+  } finally {
+    cancelPendingForTask("fb-step", "done");
+    clearPipelineParentCacheForTests();
+    db.run(`DELETE FROM tasks WHERE id IN ('fb-parent', 'fb-step')`);
+  }
+});
+
+/* ── answerKind / held / pane-text redaction (docs/plans/claude-enter-to-confirm-prompts.md T2) ── */
+
+test("registerTmuxPrompt masks a typed OAuth code in the stored, broadcast and listed pane text", async () => {
+  const { registerTmuxPrompt, listPendingForTask, setBroadcaster } = await import("./interactions.ts");
+  const broadcasted: unknown[] = [];
+  setBroadcaster((req) => broadcasted.push(req));
+  const { req } = registerTmuxPrompt({
+    taskId: "tRedact", runId: "rR",
+    paneText: "Browser didn't open?\n Paste code here if prompted > abc123-synthetic#xyz",
+    choices: [], fingerprint: "fp-redact", answerKind: "code",
+  });
+  expect(req.paneText).toContain("Paste code here if prompted > ••••");
+  expect(JSON.stringify(req)).not.toContain("abc123");
+  expect(JSON.stringify(broadcasted)).not.toContain("abc123");
+  expect(JSON.stringify(listPendingForTask("tRedact"))).not.toContain("abc123");
+  setBroadcaster(() => {});
+});
+
+test("registerTmuxPrompt leaves a pane text without a code prompt byte-identical", async () => {
+  const { registerTmuxPrompt } = await import("./interactions.ts");
+  const text = "Do you want to proceed?\n ❯ 1. Yes\n   2. No";
+  const { req } = registerTmuxPrompt({
+    taskId: "tRedactNone", runId: "rR", paneText: text,
+    choices: [{ key: "1", label: "Yes" }, { key: "2", label: "No" }], fingerprint: "fp-redact-none",
+  });
+  expect(req.paneText).toBe(text);
+});
+
+test("registerTmuxPrompt carries answerKind enter/code and held, and omits them for a plain choice card", async () => {
+  const { registerTmuxPrompt } = await import("./interactions.ts");
+  const enter = registerTmuxPrompt({
+    taskId: "tKind", runId: "rK", paneText: "Login successful. Press Enter to continue…",
+    choices: [], fingerprint: "fp-kind-enter", answerKind: "enter",
+  }).req;
+  expect(enter.answerKind).toBe("enter");
+  expect(enter.held).toBeUndefined();
+  const code = registerTmuxPrompt({
+    taskId: "tKind", runId: "rK", paneText: "Paste code here if prompted >",
+    choices: [], fingerprint: "fp-kind-code", answerKind: "code",
+  }).req;
+  expect(code.answerKind).toBe("code");
+  const held = registerTmuxPrompt({
+    taskId: "tKind", runId: "rK", paneText: "x",
+    choices: [{ key: "1", label: "No, exit" }, { key: "2", label: "Yes, add it" }],
+    fingerprint: "fp-kind-held", held: true,
+  }).req;
+  expect(held.held).toBe(true);
+  expect(held.answerKind).toBeUndefined();
+  const plain = registerTmuxPrompt({
+    taskId: "tKind", runId: "rK", paneText: "x", choices: [{ key: "1", label: "Y" }], fingerprint: "fp-kind-plain",
+    answerKind: "choice",
+  }).req;
+  expect(plain.answerKind).toBeUndefined();
+  expect(JSON.parse(JSON.stringify(enter)).answerKind).toBe("enter");
+});
+
+test("registerTmuxPrompt refuses answerKind enter/code with choices or unparsable", async () => {
+  const { registerTmuxPrompt } = await import("./interactions.ts");
+  for (const answerKind of ["enter", "code"] as const) {
+    expect(() => registerTmuxPrompt({
+      taskId: "tKindBad", runId: "r", paneText: "x", choices: [{ key: "1", label: "Y" }],
+      fingerprint: `fp-bad-${answerKind}-1`, answerKind,
+    })).toThrow(/takes no choices/);
+    expect(() => registerTmuxPrompt({
+      taskId: "tKindBad", runId: "r", paneText: "x", choices: [], unparsable: true,
+      fingerprint: `fp-bad-${answerKind}-2`, answerKind,
+    })).toThrow(/never unparsable/);
+  }
+});
+
+test("the answer sentinels are reserved: a choice key may not start with __", async () => {
+  const { registerTmuxPrompt, TMUX_ENTER_ANSWER, TMUX_CODE_ANSWER } = await import("./interactions.ts");
+  expect(TMUX_ENTER_ANSWER).toBe("__enter__");
+  expect(TMUX_CODE_ANSWER).toBe("__code__");
+  expect(() => registerTmuxPrompt({
+    taskId: "tSent", runId: "r", paneText: "x", choices: [{ key: TMUX_ENTER_ANSWER, label: "x" }, { key: "2", label: "y" }],
+    fingerprint: "fp-sent",
+  })).toThrow(/reserved/);
+});
+
+/* ── Antigravity permission cards share the fx registry ───────────────── */
+
+test("an Antigravity card carries harness 'antigravity', answers by option id, and is cancelled with the task", async () => {
+  const { registerFxPermission, answerFxPermission, cancelPendingForTask, listPendingForTask, __testing } =
+    await import("./interactions.ts");
+  const options = [
+    { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+    { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+  ];
+  const seen: Array<{ harness?: string; mode: string }> = [];
+  const { setBroadcaster } = await import("./interactions.ts");
+  const prev = setBroadcaster((r) => {
+    if (r.kind === "fx_permission") seen.push({ harness: r.harness, mode: r.mode });
+  });
+  try {
+    const a = registerFxPermission({
+      taskId: "tAgy1", runId: "r1", toolCall: { toolCallId: "t1", title: "Run ls", kind: "execute" },
+      options, mode: "askAll", harness: "antigravity",
+    });
+    expect(a.req.harness).toBe("antigravity");
+    expect(a.req.mode).toBe("askAll");
+    expect(seen).toEqual([{ harness: "antigravity", mode: "askAll" }]);
+    // The OpenCode-only decision guard doesn't apply: any offered option id resolves it.
+    expect(answerFxPermission(a.id, { optionId: "allow_once" })).toBe(true);
+    await expect(a.answer).resolves.toEqual({ optionId: "allow_once" });
+
+    const b = registerFxPermission({
+      taskId: "tAgy2", runId: "r2", toolCall: { toolCallId: "t2", title: "Edit", kind: "edit" },
+      options, mode: "ask", harness: "antigravity",
+    });
+    expect(listPendingForTask("tAgy2").map((r) => r.id)).toEqual([b.id]);
+    cancelPendingForTask("tAgy2", "stop");
+    await expect(b.answer).resolves.toEqual({ cancelled: true });
+    expect(__testing.fxPermissionsSize()).toBe(0);
+  } finally {
+    setBroadcaster(prev);
+  }
+});
+
+test("an fx card registered without a harness keeps harness absent", async () => {
+  const { id, req } = await makeFxPermission("tFxNoHarness", "r");
+  expect(req.harness).toBeUndefined();
+  const { answerFxPermission } = await import("./interactions.ts");
+  answerFxPermission(id, { cancelled: true });
+});
+
+/* ── Antigravity ACP elicitation forms ────────────────────────────────── */
+
+/** One single-choice question with agy's `_other` field, a multi-select, a
+ *  boolean, a number and a plain string. */
+function antigravityElicitation(requestId = "1"): import("./antigravity-acp.ts").AntigravityElicitation {
+  return {
+    requestId,
+    message: "The agent has 5 questions.",
+    fields: [
+      {
+        key: "q1", question: "Which color should I use?", multiple: false, custom: true, otherKey: "q1_other", type: "string",
+        options: [{ value: "1", label: "Red" }, { value: "2", label: "Blue", description: "the sky one" }],
+      },
+      {
+        key: "q2", question: "Which sizes?", multiple: true, custom: true, otherKey: "q2_other", type: "array",
+        options: [{ value: "s", label: "Small" }, { value: "l", label: "Large" }],
+      },
+      {
+        key: "q3", question: "Continue?", multiple: false, custom: false, type: "boolean",
+        options: [{ value: "true", label: "Yes" }, { value: "false", label: "No" }],
+      },
+      { key: "q4", question: "How many?", multiple: false, custom: true, type: "integer", options: [] },
+      { key: "q5", question: "Name?", multiple: false, custom: true, type: "string", options: [] },
+    ],
+  };
+}
+
+const ANTIGRAVITY_ANSWERS = [
+  { selected: ["Red"], selectedOptionIds: ["2"] },
+  { selected: ["Small", "Large"], custom: " medium too " },
+  { selected: ["No"] },
+  { selected: [], custom: "7" },
+  { selected: [], custom: "ada" },
+];
+
+async function registerAntigravityCard(taskId: string, runId = "r1", requestId = "1") {
+  const { registerAntigravityAskQuestions } = await import("./interactions.ts");
+  return registerAntigravityAskQuestions({ taskId, runId, elicitation: antigravityElicitation(requestId) });
+}
+
+test("an Antigravity card is the form shape with source 'antigravity', one question per field", async () => {
+  const { listPendingForTask } = await import("./interactions.ts");
+  const card = await registerAntigravityCard("tAskShape");
+  expect(listPendingForTask("tAskShape")).toEqual([card.req]);
+  expect(card.req).toMatchObject({
+    kind: "ask_questions", taskId: "tAskShape", runId: "r1", source: "antigravity", delivery: "live",
+    allowCustom: true, allowReason: false, title: "The agent has 5 questions.",
+  });
+  expect(card.req.questions.map((q) => [q.id, q.multiSelect, q.allowCustom])).toEqual([
+    ["q1", false, true], ["q2", true, true], ["q3", false, false], ["q4", false, true], ["q5", false, true],
+  ]);
+  expect(card.req.questions[0]!.options).toEqual([
+    { id: "1", label: "Red" }, { id: "2", label: "Blue", description: "the sky one" },
+  ]);
+});
+
+test("a second registration of the same request returns the same card; the same id on another run does not", async () => {
+  const { listPendingForTask } = await import("./interactions.ts");
+  const first = await registerAntigravityCard("tAskIdem");
+  const again = await registerAntigravityCard("tAskIdem");
+  expect(again.id).toBe(first.id);
+  expect(again.answer).toBe(first.answer);
+  expect(listPendingForTask("tAskIdem")).toHaveLength(1);
+  // Each turn is its own child, so its JSON-RPC ids start again.
+  const nextRun = await registerAntigravityCard("tAskIdem", "r2");
+  expect(nextRun.id).not.toBe(first.id);
+  expect(listPendingForTask("tAskIdem")).toHaveLength(2);
+});
+
+test("answering an Antigravity card accepts with typed values and puts free text under agy's `_other` key", async () => {
+  const { answerAntigravityAsk, listPendingForTask, __testing } = await import("./interactions.ts");
+  const card = await registerAntigravityCard("tAskAccept");
+  expect(answerAntigravityAsk(card.id, { answers: ANTIGRAVITY_ANSWERS })).toEqual({ ok: true });
+  await expect(card.answer).resolves.toEqual({
+    action: "accept",
+    content: { q1: "2", q2: ["s", "l"], q2_other: "medium too", q3: false, q4: 7, q5: "ada" },
+  });
+  expect(listPendingForTask("tAskAccept")).toHaveLength(0);
+  expect(__testing.antigravityIndexSize()).toBe(0);
+  // Settled: a second answer finds nothing.
+  expect(answerAntigravityAsk(card.id, { skip: true })).toMatchObject({ ok: false, status: 404 });
+
+  // Typed text instead of an option on a single choice leaves the choice out.
+  const typed = await registerAntigravityCard("tAskAccept", "r2");
+  const answers = [{ selected: [], custom: "green" }, ...ANTIGRAVITY_ANSWERS.slice(1)];
+  expect(answerAntigravityAsk(typed.id, { answers })).toEqual({ ok: true });
+  const reply = await typed.answer;
+  expect(reply.action).toBe("accept");
+  if (reply.action !== "accept") throw new Error("expected accept");
+  expect(reply.content.q1_other).toBe("green");
+  expect("q1" in reply.content).toBe(false);
+});
+
+test("the length cap of a form answer covers the option, `. Notes: ` and the note together", async () => {
+  const { opencodeAskAnswerFromBody, OPENCODE_REPLY_TEXT_MAX: max } = await import("./interactions.ts");
+  const fields = [{ key: "q", question: "Color?", multiple: false, custom: true, options: [{ value: "r", label: "Red" }] }];
+  const room = max - "Red. Notes: ".length;
+  const fits = "x".repeat(room);
+  expect(opencodeAskAnswerFromBody(fields, [{ selected: ["Red"], custom: fits }]))
+    .toEqual({ ok: true, answer: { q: `Red. Notes: ${fits}` } });
+  // One more character is refused, never cut, although the note alone is under the cap...
+  const over = opencodeAskAnswerFromBody(fields, [{ selected: ["Red"], custom: `${fits}x` }]);
+  expect(over).toEqual({ ok: false, error: `custom answer is too long (max ${max} chars with the option)` });
+  // ...and the same text with no pick is a custom answer that fits.
+  expect(opencodeAskAnswerFromBody(fields, [{ custom: `${fits}x` }])).toEqual({ ok: true, answer: { q: `${fits}x` } });
+});
+
+test("Antigravity: a single choice with a pick and a note is `<q>_other: \"Red. Notes: x\"` with no `<q>`; multiple choice is unchanged", async () => {
+  const { answerAntigravityAsk } = await import("./interactions.ts");
+  const card = await registerAntigravityCard("tAskNote");
+  const answers = [
+    { selected: ["Red"], custom: "x" },
+    { selected: ["Small", "Large"], custom: " medium too " },
+    ...ANTIGRAVITY_ANSWERS.slice(2),
+  ];
+  expect(answerAntigravityAsk(card.id, { answers })).toEqual({ ok: true });
+  const reply = await card.answer;
+  if (reply.action !== "accept") throw new Error("expected accept");
+  expect(reply.content).toEqual({
+    q1_other: "Red. Notes: x", q2: ["s", "l"], q2_other: "medium too", q3: false, q4: 7, q5: "ada",
+  });
+  expect("q1" in reply.content).toBe(false);
+
+  // A pick alone still answers `<q>`, and no `_other`.
+  const plain = await registerAntigravityCard("tAskNote", "r2");
+  expect(answerAntigravityAsk(plain.id, { answers: ANTIGRAVITY_ANSWERS })).toEqual({ ok: true });
+  const plainReply = await plain.answer;
+  if (plainReply.action !== "accept") throw new Error("expected accept");
+  expect(plainReply.content.q1).toBe("2");
+  expect("q1_other" in plainReply.content).toBe(false);
+
+  // Text beside a pick on a field that takes none is still a 400, and the card stays.
+  const refused = await registerAntigravityCard("tAskNote", "r3");
+  const noText = ANTIGRAVITY_ANSWERS.map((a, i) => (i === 2 ? { selected: ["No"], custom: "why" } : a));
+  expect(answerAntigravityAsk(refused.id, { answers: noText })).toMatchObject({ ok: false, status: 400 });
+});
+
+test("an answer that doesn't fit the form is a 400 and leaves the card open", async () => {
+  const { answerAntigravityAsk, listPendingForTask } = await import("./interactions.ts");
+  const card = await registerAntigravityCard("tAskBad");
+  const withAnswer = (index: number, answer: unknown) => ({
+    answers: ANTIGRAVITY_ANSWERS.map((a, i) => (i === index ? answer : a)),
+  });
+  const bad: Array<{ answers?: unknown; skip?: unknown }> = [
+    {},
+    { skip: "yes" },
+    { answers: ANTIGRAVITY_ANSWERS.slice(1) },
+    withAnswer(0, { selected: ["Green"] }),
+    withAnswer(0, { selected: ["Red", "Blue"] }),
+    withAnswer(2, { selected: [], custom: "maybe" }),
+    withAnswer(3, { selected: [], custom: "seven" }),
+    withAnswer(3, { selected: [], custom: "7.5" }),
+    withAnswer(4, { selected: [] }),
+  ];
+  for (const body of bad) expect(answerAntigravityAsk(card.id, body)).toMatchObject({ ok: false, status: 400 });
+  expect(listPendingForTask("tAskBad")).toHaveLength(1);
+});
+
+test("Skip and cancelPendingForTask both reply `cancel`; an unknown or foreign card is a 404", async () => {
+  const { answerAntigravityAsk, cancelPendingForTask, listPendingForTask, registerOpencodeAskQuestions, __testing } =
+    await import("./interactions.ts");
+  const skipped = await registerAntigravityCard("tAskSkip");
+  expect(answerAntigravityAsk(skipped.id, { skip: true })).toEqual({ ok: true });
+  await expect(skipped.answer).resolves.toEqual({ action: "cancel" });
+
+  const stopped = await registerAntigravityCard("tAskStop");
+  const resolved: string[] = [];
+  const { setResolvedBroadcaster } = await import("./interactions.ts");
+  setResolvedBroadcaster((r) => resolved.push(r.id));
+  cancelPendingForTask("tAskStop", "stop");
+  await expect(stopped.answer).resolves.toEqual({ action: "cancel" });
+  expect(resolved).toEqual([stopped.id]);
+  expect(listPendingForTask("tAskStop")).toHaveLength(0);
+  expect(__testing.antigravityIndexSize()).toBe(0);
+
+  expect(answerAntigravityAsk("nope", { skip: true })).toMatchObject({ ok: false, status: 404 });
+  const other = registerOpencodeAskQuestions({
+    taskId: "tAskForeign", runId: "r", sessionId: "s", formId: "f", fields: [],
+  });
+  expect(answerAntigravityAsk(other.id, { skip: true })).toMatchObject({ ok: false, status: 404 });
+  expect(listPendingForTask("tAskForeign")).toHaveLength(1);
+});
+
+test("registering an Antigravity card rolls back when the broadcaster throws", async () => {
+  const { setBroadcaster, listPendingForTask, __testing } = await import("./interactions.ts");
+  setBroadcaster(() => {
+    throw new Error("boom");
+  });
+  await expect(registerAntigravityCard("tAskThrow")).rejects.toThrow("boom");
+  expect(listPendingForTask("tAskThrow")).toHaveLength(0);
+  expect(__testing.antigravityIndexSize()).toBe(0);
 });

@@ -278,6 +278,30 @@ test.describe("OpenCode v2 server driver (fake opencode serve)", () => {
       expect((await getRuns(backend, task.id))[0]!.status).toBe("succeeded");
     });
 
+    test("(d) question card: an option with a note is answered as one text, `Blue. Notes: …`", async ({
+      page,
+      freshBackend: backend,
+    }) => {
+      test.setTimeout(120_000);
+      await enableOpencode(backend);
+      const title = `oc-server-question-note ${suffix}`;
+      const task = await createTask(backend, title, `${MARK.question} ask me something`);
+      await startTask(backend, task.id);
+
+      const panel = await openTask(page, backend, title);
+      const card = panel.getByTestId("ask-questions-card");
+      await expect(card).toHaveCount(1, { timeout: CONVERGE_TIMEOUT });
+      await card.getByText("Blue", { exact: true }).click();
+      await expect(card.getByTestId("ask-questions-custom-0")).toHaveAttribute("placeholder", "Add a note (optional)");
+      await card.getByTestId("ask-questions-custom-0").fill("the darker one");
+      await card.getByRole("button", { name: "Review answers →" }).click();
+      await card.getByRole("button", { name: "Submit answers" }).click();
+
+      await expect(panel.getByText("You picked Blue. Notes: the darker one.", { exact: true })).toBeVisible({ timeout: CONVERGE_TIMEOUT });
+      await expect(panel.getByTestId("ask-questions-card")).toHaveCount(0);
+      await waitForColumn(backend, task.id, "review");
+    });
+
     test("(d) question card: Skip with a typed reason lets the turn continue", async ({
       page,
       freshBackend: backend,
@@ -374,8 +398,10 @@ test.describe("OpenCode v2 server driver (fake opencode serve)", () => {
       const steer = `also mention pineapple ${suffix}`;
       await sendFollowUp(panel, steer);
 
-      // The steer is a user bubble in the running transcript...
-      await expect(panel.getByText(steer, { exact: true })).toBeVisible({ timeout: CONVERGE_TIMEOUT });
+      // The steer is a user bubble in the running transcript... (scoped to the
+      // transcript: until the input POST answers, the send box and its
+      // highlight mirror still hold the same text)
+      await expect(panel.getByTestId("transcript-log").getByText(steer, { exact: true })).toBeVisible({ timeout: CONVERGE_TIMEOUT });
       // ...and the model's final reply carries it (the fake appends delivered
       // steers as `[steer: <text>]`).
       await expect(panel.getByText(new RegExp(`^Done\\. \\[steer: .*${steer}.*\\]$`))).toBeVisible({

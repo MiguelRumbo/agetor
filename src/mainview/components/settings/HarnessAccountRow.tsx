@@ -12,6 +12,9 @@ import { quotaSummary } from "../../../shared/harness-stack.ts";
 import { claudeIdFromCliModel } from "../../../shared/claude-model-id.ts";
 import { modelDisplayName } from "../../../shared/model-display.ts";
 import type { AgentKind, Harness, HarnessQuota } from "../../../shared/types.ts";
+import type { AntigravitySignInClass } from "../../../shared/antigravity-gate.ts";
+import { antigravityClassOf } from "@/lib/antigravity-ui";
+import { AntigravityTermsLink } from "@/components/settings/AntigravitySignInField";
 
 /** Kinds still marked "experimental" in the UI — surfaced with the warning
  *  badge everywhere a harness/template kind is shown. Extend this list (not
@@ -21,6 +24,22 @@ export function isExperimentalKind(kind: AgentKind): boolean {
 }
 
 type HarnessStatusRow = HarnessesPayload["statuses"][number];
+
+const SIGN_IN_LABEL: Record<AntigravitySignInClass, string> = {
+  "google-account": "Google account",
+  "api-key": "Gemini API key",
+  enterprise: "Gemini Enterprise",
+};
+
+/** The Antigravity row's sign-in class and the link to Google's terms. */
+export function AntigravitySignInLine({ harness }: { harness: Harness }) {
+  const cls = antigravityClassOf(harness) ?? "google-account";
+  return (
+    <div data-testid="antigravity-sign-in-line" className="text-2xs leading-snug text-muted-foreground">
+      <span className="font-medium">Sign-in: {SIGN_IN_LABEL[cls]}.</span> <AntigravityTermsLink />
+    </div>
+  );
+}
 
 // Literal class strings: Tailwind cannot see a `bg-${token}` built at runtime.
 const FILL_CLASS: Record<"success" | "warning" | "danger", string> = {
@@ -190,6 +209,7 @@ export function AccountRow(props: AccountRowProps) {
               {status.authHelp}
             </div>
           )}
+          {h.kind === "antigravity" && <AntigravitySignInLine harness={h} />}
           {/* Neutral, non-blocking lines (D-16): a missing login or
               an available upgrade never stops a run. */}
           {status?.notices?.map((notice) => (

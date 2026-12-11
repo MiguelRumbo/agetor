@@ -8,6 +8,9 @@ import { getLocale } from "@/lib/i18n";
 
 // Atributo lang de <html> según el idioma elegido (lectores de pantalla, hyphenation).
 document.documentElement.lang = getLocale();
+import { installBackspaceNavigationGuard } from "@/lib/backspace-navigation";
+
+installBackspaceNavigationGuard();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

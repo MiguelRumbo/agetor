@@ -1,6 +1,6 @@
 # Native token telemetry
 
-Agetor collects provider usage after a run settles, is orphaned during boot, or reports a blocked or paused state. Collection runs asynchronously so the agent can settle and the pipeline can continue while the logs are scanned. Each scan replaces that run's rows in one SQLite transaction. An absent or unreadable log produces a row with null counters. A reported zero stays zero. Runs that finished before migration 093 have null usage unless a later lifecycle event triggers collection.
+Agetor collects provider usage after a run settles, is orphaned during boot, or reports a blocked or paused state. Collection runs asynchronously so the agent can settle and the pipeline can continue while the logs are scanned. Each scan replaces that run's rows in one SQLite transaction. An absent or unreadable log produces a row with null counters. A reported zero stays zero. Runs that finished before migration 100 (formerly 093) have null usage unless a later lifecycle event triggers collection.
 
 ## Provider sources
 
@@ -25,8 +25,8 @@ Run attribution uses the harness and the launch-time model, effort and profile s
 
 ## Database
 
-Migration 093 creates `run_usage` and adds launch-attribution columns to `runs`. Databases that already applied the fork’s original `087_run_usage` migration register 093 as an alias without recreating its tables or counters.
+Migration 100 (`100_run_usage`) creates `run_usage` and adds launch-attribution columns to `runs`. It was numbered 093 (and before that 087) until the December 2026 upstream sync, whose own migrations took 093–099. Databases that already applied `087_run_usage` or `093_run_usage` register 100 as an alias without recreating its tables or counters.
 
-Migration 094 preserves collected telemetry after task or run deletion. It snapshots the harness kind, pipeline, and profile attribution, including the subagent persona's profile when available. `agetor usage` includes retained rows in its totals and filters, and a surviving pipeline parent includes the usage of its deleted steps. Removing a card still removes its runs and transcript. Telemetry already removed by the former cascade can only be recovered from a backup that contains it.
+Migration 101 (`101_retain_run_usage`, formerly 094, kept as an alias) preserves collected telemetry after task or run deletion. It snapshots the harness kind, pipeline, and profile attribution, including the subagent persona's profile when available. `agetor usage` includes retained rows in its totals and filters, and a surviving pipeline parent includes the usage of its deleted steps. Removing a card still removes its runs and transcript. Telemetry already removed by the former cascade can only be recovered from a backup that contains it.
 
-To roll back, stop the core and apply `src/bun/migrations/down/094_retain_run_usage.sql`. It restores the original foreign keys and drops historical telemetry whose task or run has already been deleted. To remove telemetry entirely, apply `src/bun/migrations/down/093_run_usage.sql` next. A build containing the migrations reapplies them on startup.
+To roll back, stop the core and apply `src/bun/migrations/down/101_retain_run_usage.sql`. It restores the original foreign keys and drops historical telemetry whose task or run has already been deleted. To remove telemetry entirely, apply `src/bun/migrations/down/100_run_usage.sql` next. A build containing the migrations reapplies them on startup.

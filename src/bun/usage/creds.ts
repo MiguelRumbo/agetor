@@ -37,11 +37,15 @@ function claudeConfigRoot(harness: Harness, platform: NodeJS.Platform): string |
   // here for the main account (the macOS "use the Keychain" signal) left
   // Linux with no token, so the usage tracker never reached the live API and
   // kept showing the stale `.claude.json` cache (docs/linux-port.md).
+  // Upstream reaches the same file on Windows (no Keychain there either).
   if (platform !== "darwin") {
     const envHome = harness.env?.HOME;
     const home = typeof envHome === "string" && envHome.trim() !== "" ? envHome : os.homedir();
     return path.join(home, ".claude");
   }
+  // Upstream's Windows branch (`%USERPROFILE%\.claude\.credentials.json`) is
+  // covered by the fork's off-macOS branch above, which also honours an env
+  // `HOME` (docs/sync-upstream-pendientes.md).
   return null;
 }
 
@@ -110,6 +114,9 @@ const CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials";
 const KEYCHAIN_SPAWN_TIMEOUT_MS = 3000;
 
 export async function readKeychainClaudeToken(): Promise<string | null> {
+  // The item only exists in the macOS Keychain. On Windows/Linux the main
+  // account's token is the on-disk `.credentials.json` read above.
+  if (process.platform !== "darwin") return null;
   const now = Date.now();
   if (keychainCooldownUntilMs !== null && now < keychainCooldownUntilMs) {
     return null;

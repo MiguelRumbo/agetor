@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -60,7 +65,7 @@ let ocsMod: typeof import("./orchestrator-opencode-server.ts");
 let fakeMarkers: typeof import("./fixtures/opencode/fake-serve.ts").FAKE_OC_MARKERS;
 let restoreHarnesses: (() => void) | undefined;
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   // Other files in this process leave their own values behind (the fake driver, a fake tmux, a stub bin).
   setEnv("AGETOR_OPENCODE_DRIVER", undefined);
   setEnv("AGETOR_OPENCODE_TRANSPORT", undefined);
@@ -85,6 +90,8 @@ beforeAll(async () => {
   driverMod = await import("./opencode-driver.ts");
   ocsMod = await import("./orchestrator-opencode-server.ts");
   fakeMarkers = (await import("./fixtures/opencode/fake-serve.ts")).FAKE_OC_MARKERS;
+  // Earlier files in this process leave cards pending; a card for a task this file never made would hold a server busy.
+  interactions.__testing.reset();
   db.harnesses.setEnabled("opencode", true);
   // Boot order: servers adopted, orphans reconciled, THEN the wake handler.
   await serverMod.adoptOpencodeServers();
@@ -92,7 +99,7 @@ beforeAll(async () => {
   orch.startOpencodeServerDriver();
 });
 
-afterAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(async () => {
   orch.stopOpencodeServerDriver();
   hubMod.closeOpencodeHub();
   hubMod.__forTest.resetBackoff();
@@ -222,7 +229,7 @@ function addHarness(id: string, bin = STUB_BIN): void {
 const hostPidOf = (harnessId: string) =>
   (JSON.parse(readFileSync(serverMod.__forTest.statePath(harnessId), "utf8")) as { hostPid: number }).hostPid;
 
-test("start: the turn runs on the agetor-owned server, breadcrumb server=agetor, review", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("start: the turn runs on the agetor-owned server, breadcrumb server=agetor, review", async () => {
   const task = await newTask({ prompt: "hello   there" });
   const runId = await start(task);
   await settled(task.id);
@@ -231,14 +238,14 @@ test("start: the turn runs on the agetor-owned server, breadcrumb server=agetor,
   expect(db.tasks.get(task.id)!.column).toBe("review");
   expect(run.opencodeSessionId).toMatch(/^ses_/);
   expect(statusOf(runId)[0]).toMatch(/^opencode 2\.x · server=agetor · /);
-  expect(subagentsMod.opencodeTurnOfRun(runId)).toEqual({ major: 2, server: "agetor" });
+  expect(await subagentsMod.opencodeTurnOfRun(runId)).toEqual({ major: 2, server: "agetor" });
   expect(assistantOf(runId)).toContain("ACK: hello there");
   expect(serverMod.getOpencodeServer("opencode")).not.toBeNull();
   // The session is watched for a server wake once it has a session.
   await waitFor(() => orch.__opencodeServerForTest.watchedTask("opencode", run.opencodeSessionId!) === task.id, 10_000, "the wake watch");
 });
 
-test("steer: a message sent mid-turn folds into the same run (no new run row)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("steer: a message sent mid-turn folds into the same run (no new run row)", async () => {
   const task = await newTask({ prompt: `go ${fakeMarkers.steer}` });
   const runId = await start(task);
   await waitFor(() => eventsOf(runId, "tool_use").length > 0, 30_000, "the tool step");
@@ -252,7 +259,7 @@ test("steer: a message sent mid-turn folds into the same run (no new run row)", 
   expect(statusOf(runId).some((s) => s.includes("couldn't deliver"))).toBe(false);
 });
 
-test("a message steered into a turn that is stopped before OpenCode delivered it becomes the next turn; nothing is left parked in the inbox", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a message steered into a turn that is stopped before OpenCode delivered it becomes the next turn; nothing is left parked in the inbox", async () => {
   // A harness whose server is not running yet: starting it takes far longer than the send.
   addHarness("opencode-cold");
   const task = await newTask({ prompt: `first ${fakeMarkers.slow}`, agent: "opencode-cold" });
@@ -280,7 +287,7 @@ test("a message steered into a turn that is stopped before OpenCode delivered it
   expect(wakesOf(sid)).not.toContain("minted");
 });
 
-test("a message sent while a Stop is in progress is queued as the next turn", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a message sent while a Stop is in progress is queued as the next turn", async () => {
   const task = await newTask({ prompt: `run ${fakeMarkers.slow}` });
   const runId = await start(task);
   await waitFor(() => eventsOf(runId, "tool_use").length > 0, 30_000, "the tool step");
@@ -297,7 +304,7 @@ test("a message sent while a Stop is in progress is queued as the next turn", as
   expect(assistantOf(second!.id)).toContain("ACK: after the stop");
 });
 
-test("Stop interrupts the session: run cancelled, task back to ready", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("Stop interrupts the session: run cancelled, task back to ready", async () => {
   const task = await newTask({ prompt: `run ${fakeMarkers.slow}` });
   const runId = await start(task);
   await waitFor(() => eventsOf(runId, "tool_use").length > 0, 30_000, "the tool step");
@@ -310,7 +317,7 @@ test("Stop interrupts the session: run cancelled, task back to ready", async () 
   await expectInterrupted(sid);
 });
 
-test("a provider 402 fails the run with the error line and the quota hint", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a provider 402 fails the run with the error line and the quota hint", async () => {
   // A Zen model: the hint names the Go models only for OpenCode's own provider.
   const task = await newTask({ prompt: `fail ${fakeMarkers.error}`, model: "opencode/deepseek-v4.1-flash" });
   const runId = await start(task);
@@ -322,7 +329,7 @@ test("a provider 402 fails the run with the error line and the quota hint", asyn
   expect(line).toContain("Go subscription");
 });
 
-test("Ask mode: the permission card is answered through the registry, the turn continues", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("Ask mode: the permission card is answered through the registry, the turn continues", async () => {
   const task = await newTask({ prompt: `do it ${fakeMarkers.permission}`, mode: "ask" });
   const runId = await start(task);
   await waitFor(() => pending(task.id).length === 1, 30_000, "the permission card");
@@ -334,7 +341,7 @@ test("Ask mode: the permission card is answered through the registry, the turn c
   expect(pending(task.id)).toHaveLength(0);
 });
 
-test("restart: a running server turn reattaches over HTTP and its run completes once", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("restart: a running server turn reattaches over HTTP and its run completes once", async () => {
   const task = await newTask({ prompt: `do it ${fakeMarkers.permission}`, mode: "ask" });
   const runId = await start(task);
   await waitFor(() => pending(task.id).length === 1, 30_000, "the permission card");
@@ -363,7 +370,7 @@ test("restart: a running server turn reattaches over HTTP and its run completes 
   expect(db.tasks.get(task.id)!.column).toBe("review");
 });
 
-test("restart with no server for a server run: the run is orphaned and the task goes to ready", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("restart with no server for a server run: the run is orphaned and the task goes to ready", async () => {
   const task = await newTask({ prompt: `run ${fakeMarkers.slow}` });
   const runId = await start(task);
   await waitFor(() => eventsOf(runId, "tool_use").length > 0, 30_000, "the tool step");
@@ -375,7 +382,7 @@ test("restart with no server for a server run: the run is orphaned and the task 
   orch.startOpencodeServerDriver();
 });
 
-test("server wake: a background child finishing mints a run with origin agent, card running then review", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("server wake: a background child finishing mints a run with origin agent, card running then review", async () => {
   const task = await newTask({ prompt: `launch ${fakeMarkers.wake}` });
   const first = await start(task);
   await waitFor(() => runsOf(task.id).length === 2 && allSettled(task.id), 45_000, "the wake run");
@@ -392,13 +399,13 @@ test("server wake: a background child finishing mints a run with origin agent, c
   await waitFor(() => db.tasks.get(task.id)!.column === "review", 15_000, "the card to reach review");
 });
 
-test("wake while the task's own turn is live is deferred, then minted after that run settles (no lost reply)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("wake while the task's own turn is live is deferred, then minted after that run settles (no lost reply)", async () => {
   const task = await newTask({ prompt: `do it ${fakeMarkers.permission}`, mode: "ask" });
   const runId = await start(task);
   await waitFor(() => pending(task.id).length === 1, 30_000, "the permission card");
   const sid = sessionOf(task.id)!;
   await waitFor(() => orch.__opencodeServerForTest.watchedTask("opencode", sid) === task.id, 10_000, "the wake watch");
-  orch.__opencodeServerForTest.wake("opencode", sid, { type: "session.execution.started", id: "evt_test_wake_1", created: Date.now() });
+  await orch.__opencodeServerForTest.wake("opencode", sid, { type: "session.execution.started", id: "evt_test_wake_1", created: Date.now() });
   // The handler decides synchronously: deferred while the task's own turn is live.
   expect(orch.__opencodeServerForTest.deferredWakes()).toBe(1);
   expect(runsOf(task.id)).toHaveLength(1);
@@ -411,13 +418,13 @@ test("wake while the task's own turn is live is deferred, then minted after that
   expect(orch.__opencodeServerForTest.deferredWakes()).toBe(0);
 });
 
-test("a wake that arrived during a turn the user then stops is interrupted by the Stop, not minted", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a wake that arrived during a turn the user then stops is interrupted by the Stop, not minted", async () => {
   const task = await newTask({ prompt: `run ${fakeMarkers.slow}` });
   const runId = await start(task);
   await waitFor(() => eventsOf(runId, "tool_use").length > 0, 30_000, "the tool step");
   const sid = sessionOf(task.id)!;
   await waitFor(() => orch.__opencodeServerForTest.watchedTask("opencode", sid) === task.id, 10_000, "the wake watch");
-  orch.__opencodeServerForTest.wake("opencode", sid, { type: "session.execution.started", id: "evt_test_wake_2", created: Date.now() });
+  await orch.__opencodeServerForTest.wake("opencode", sid, { type: "session.execution.started", id: "evt_test_wake_2", created: Date.now() });
   expect(orch.__opencodeServerForTest.deferredWakes()).toBe(1);
   expect(await orch.cancelRun(runId)).toBe(true);
   // The Stop takes the deferred wake at once and interrupts its execution (nobody listens to a deferred one).
@@ -428,7 +435,7 @@ test("a wake that arrived during a turn the user then stops is interrupted by th
   expect(runsOf(task.id)).toHaveLength(1);
 });
 
-test("an archived task's session stays watched after the next refresh, and an execution OpenCode starts on it is interrupted", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("an archived task's session stays watched after the next refresh, and an execution OpenCode starts on it is interrupted", async () => {
   const task = await newTask({ prompt: "quick" });
   await start(task);
   await settled(task.id);
@@ -446,7 +453,7 @@ test("an archived task's session stays watched after the next refresh, and an ex
   expect(runsOf(task.id)).toHaveLength(1);
 });
 
-test("a deleted task's session stays watched (tombstone), and an execution OpenCode starts on it later is interrupted", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a deleted task's session stays watched (tombstone), and an execution OpenCode starts on it later is interrupted", async () => {
   const task = await newTask({ prompt: "quick" });
   await start(task);
   await settled(task.id);
@@ -463,14 +470,14 @@ test("a deleted task's session stays watched (tombstone), and an execution OpenC
   expect(db.runs.listForTask(task.id)).toHaveLength(0);
 });
 
-test("delete with no local handle interrupts the session's background subagent over HTTP, and the parent's cancelled notice is interrupted too", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("delete with no local handle interrupts the session's background subagent over HTTP, and the parent's cancelled notice is interrupted too", async () => {
   addSlowHarness("opencode-gone");
   const task = await newTask({ prompt: `launch ${fakeMarkers.wake}`, agent: "opencode-gone" });
   const first = await start(task);
   await waitFor(() => db.runs.get(first)!.status === "succeeded", 60_000, "the first turn");
   await waitFor(() => db.subagents.listForTask(task.id).some((x) => x.status === "running"), 30_000, "the background child");
   const sid = sessionOf(task.id)!;
-  const [child] = subagentsMod.listOpenOpencodeChildSessions(task.id);
+  const [child] = await subagentsMod.listOpenOpencodeChildSessions(task.id);
   expect(child).toBeDefined();
   // The core hands over and comes back without a boot linger: no handle of this
   // core follows the child any more (a linger that ended, a boot that did not listen).
@@ -480,7 +487,7 @@ test("delete with no local handle interrupts the session's background subagent o
   expect(child! in (await serverClient("opencode-gone").activeSessions())).toBe(true);
   await orch.deleteTask(task.id);
   await expectInterrupted(child!, "opencode-gone");
-  expect(subagentsMod.wasOpencodeChildStoppedByAgetor(child!)).toBe(true);
+  expect(await subagentsMod.wasOpencodeChildStoppedByAgetor(child!)).toBe(true);
   // The child's "cancelled" notice wakes the parent: interrupted, not run.
   const notices = await cancelledNotices(sid, "opencode-gone");
   expect(notices.delivered.length + notices.parked).toBe(1);
@@ -489,7 +496,7 @@ test("delete with no local handle interrupts the session's background subagent o
   expect(wakesOf(sid)).not.toContain("minted");
 });
 
-test("a wake for a task that moved to another harness interrupts the execution on the old server", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a wake for a task that moved to another harness interrupts the execution on the old server", async () => {
   addHarness("opencode-cold2");
   const task = await newTask({ prompt: "quick" });
   await start(task);
@@ -506,7 +513,7 @@ test("a wake for a task that moved to another harness interrupts the execution o
   expect(runsOf(task.id)).toHaveLength(1);
 });
 
-test("a wake after the user's Stop becomes an agent run and pulls a parked card (Done, Backlog, Blocked) back to Running", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a wake after the user's Stop becomes an agent run and pulls a parked card (Done, Backlog, Blocked) back to Running", async () => {
   const task = await newTask({ prompt: `run ${fakeMarkers.slow}` });
   const runId = await start(task);
   await waitFor(() => eventsOf(runId, "tool_use").length > 0, 30_000, "the tool step");
@@ -535,7 +542,7 @@ test("a wake after the user's Stop becomes an agent run and pulls a parked card 
   }
 });
 
-test("Stop on a live turn with a background subagent: both are interrupted, and the child's cancelled notice is the Stop's tail, never a run (R4, real hub order)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("Stop on a live turn with a background subagent: both are interrupted, and the child's cancelled notice is the Stop's tail, never a run (R4, real hub order)", async () => {
   addSlowHarness("opencode-r4");
   try {
     const task = await newTask({ prompt: `launch ${fakeMarkers.bgslow}`, agent: "opencode-r4" });
@@ -544,7 +551,7 @@ test("Stop on a live turn with a background subagent: both are interrupted, and 
     await waitFor(() => eventsOf(first, "tool_use").length >= 2, 60_000, "the parent's own shell step");
     await waitFor(() => db.subagents.listForTask(task.id).some((x) => x.status === "running"), 30_000, "the background child");
     const sid = sessionOf(task.id)!;
-    const [child] = subagentsMod.listOpenOpencodeChildSessions(task.id);
+    const [child] = await subagentsMod.listOpenOpencodeChildSessions(task.id);
     expect(db.runs.get(first)!.status).toBe("running");
     expect(await orch.cancelRun(first)).toBe(true);
     await waitFor(() => doneHandled(first), 20_000, "the done handler");
@@ -566,7 +573,7 @@ test("Stop on a live turn with a background subagent: both are interrupted, and 
   }
 });
 
-test("Stop on a held task lingering for two background subagents: both are interrupted, their notices are the Stop's tail; a later execution is a wake like any other (R3, R4)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("Stop on a held task lingering for two background subagents: both are interrupted, their notices are the Stop's tail; a later execution is a wake like any other (R3, R4)", async () => {
   addSlowHarness("opencode-r4b");
   try {
     const task = await newTask({ prompt: `launch ${fakeMarkers.wake}`, agent: "opencode-r4b" });
@@ -582,7 +589,7 @@ test("Stop on a held task lingering for two background subagents: both are inter
     await waitFor(() => orch.__opencodeServerForTest.liveTurns().lingering === 1, 30_000, "the linger");
     expect(db.tasks.get(task.id)!.column).toBe("running"); // held
     const sid = sessionOf(task.id)!;
-    const children = subagentsMod.listOpenOpencodeChildSessions(task.id);
+    const children = await subagentsMod.listOpenOpencodeChildSessions(task.id);
     expect(children).toHaveLength(2);
     expect(await orch.cancelRun(second.id)).toBe(true);
     expect(orch.__opencodeServerForTest.liveTurns().lingering).toBe(0);
@@ -614,7 +621,7 @@ test("Stop on a held task lingering for two background subagents: both are inter
   }
 });
 
-test("a wake the hub could not see enqueued is classified from the server: a delivered cancelled notice of a child agetor stopped is a tail, anything else new work", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a wake the hub could not see enqueued is classified from the server: a delivered cancelled notice of a child agetor stopped is a tail, anything else new work", async () => {
   addSlowHarness("opencode-r4c");
   try {
     const task = await newTask({ prompt: `launch ${fakeMarkers.wake}`, agent: "opencode-r4c" });
@@ -622,13 +629,13 @@ test("a wake the hub could not see enqueued is classified from the server: a del
     await waitFor(() => db.runs.get(first)!.status === "succeeded", 60_000, "the first turn");
     await waitFor(() => db.subagents.listForTask(task.id).some((x) => x.status === "running"), 30_000, "the background child");
     const sid = sessionOf(task.id)!;
-    const [child] = subagentsMod.listOpenOpencodeChildSessions(task.id);
+    const [child] = await subagentsMod.listOpenOpencodeChildSessions(task.id);
     const c = serverClient("opencode-r4c");
     // Nobody acts on the wake this causes: the driver is down while it runs.
     orch.stopOpencodeServerDriver();
     try {
       expect(await orch.__opencodeServerForTest.classifyUnknown("opencode-r4c", sid)).toBe("unknown"); // idle, nothing new
-      subagentsMod.noteOpencodeChildStoppedByAgetor({ taskId: task.id, childSessionId: child! });
+      await subagentsMod.noteOpencodeChildStoppedByAgetor({ taskId: task.id, childSessionId: child! });
       expect(await c.interrupt(child!)).toBe(true);
       // The notice starts a parent execution (slow enough to look at while it runs).
       for (let i = 0; i < 200 && !(sid in (await c.activeSessions())); i++) await sleep(10);
@@ -648,7 +655,7 @@ test("a wake the hub could not see enqueued is classified from the server: a del
   }
 });
 
-test("a Stop that finds a wake waiting on a follow-up's spawn interrupts that wake's execution, not just forgets it", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a Stop that finds a wake waiting on a follow-up's spawn interrupts that wake's execution, not just forgets it", async () => {
   addHarness("opencode-sf1", SLOW_VERSION_BIN);
   try {
     const task = await newTask({ prompt: "quick", agent: "opencode-sf1" });
@@ -678,7 +685,7 @@ test("a Stop that finds a wake waiting on a follow-up's spawn interrupts that wa
   }
 });
 
-test("the Stop's tail arriving while a follow-up is starting waits for it instead of interrupting under its message", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("the Stop's tail arriving while a follow-up is starting waits for it instead of interrupting under its message", async () => {
   addHarness("opencode-sf3", SLOW_VERSION_BIN);
   try {
     const task = await newTask({ prompt: "quick", agent: "opencode-sf3" });
@@ -687,14 +694,14 @@ test("the Stop's tail arriving while a follow-up is starting waits for it instea
     const sid = sessionOf(task.id)!;
     await waitFor(() => orch.__opencodeServerForTest.watchedTask("opencode-sf3", sid) === task.id, 10_000, "the wake watch");
     const child = `ses_tailchild${task.id.replace(/-/g, "").slice(0, 12)}`;
-    subagentsMod.noteOpencodeChildStoppedByAgetor({ taskId: task.id, childSessionId: child });
+    await subagentsMod.noteOpencodeChildStoppedByAgetor({ taskId: task.id, childSessionId: child });
     writeFileSync(SLOW_VERSION_FLAG, "");
     agentStatus.__testing.clearStatusCache();
     const sending = orch.sendInput(first, "a follow-up");
     await waitFor(() => (db.tasks.get(task.id)!.runId ?? first) !== first, 10_000, "the follow-up's run row");
     const next = db.tasks.get(task.id)!.runId!;
     const tail = { items: [{ inboxId: "msg_tail", synthetic: true, source: "subagent", childID: child, state: "cancelled" }], known: true };
-    orch.__opencodeServerForTest.wake("opencode-sf3", sid, { type: "session.execution.started", id: "evt_test_tail_starting", created: Date.now() }, tail);
+    await orch.__opencodeServerForTest.wake("opencode-sf3", sid, { type: "session.execution.started", id: "evt_test_tail_starting", created: Date.now() }, tail);
     expect(wakesOf(sid)).toContain("deferred");
     expect(wakesOf(sid)).not.toContain("interrupted-tail");
     expect(orch.__opencodeServerForTest.deferredWakes()).toBe(1);
@@ -707,7 +714,7 @@ test("the Stop's tail arriving while a follow-up is starting waits for it instea
   }
 });
 
-test("a Stop OpenCode never confirms: the still-open execution's wake is interrupted on retry, never minted as a run", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a Stop OpenCode never confirms: the still-open execution's wake is interrupted on retry, never minted as a run", async () => {
   addHarness("opencode-stuck");
   const restoreTimings = driverMod.__forTest.setTimings({ stopConfirmMs: 500 });
   try {
@@ -733,7 +740,7 @@ test("a Stop OpenCode never confirms: the still-open execution's wake is interru
   }
 });
 
-test("Stop right after a follow-up registered (its prompt not sent yet) also ends the earlier turn's linger and interrupts its background subagent", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("Stop right after a follow-up registered (its prompt not sent yet) also ends the earlier turn's linger and interrupts its background subagent", async () => {
   addSlowHarness("opencode-sf5");
   // Hold the follow-up between its registration and its prompt.
   let release!: () => void;
@@ -744,7 +751,7 @@ test("Stop right after a follow-up registered (its prompt not sent yet) also end
     const first = await start(task);
     await waitFor(() => db.runs.get(first)!.status === "succeeded", 60_000, "the first turn");
     await waitFor(() => orch.__opencodeServerForTest.liveTurns().lingering === 1, 30_000, "the linger");
-    const [child] = subagentsMod.listOpenOpencodeChildSessions(task.id);
+    const [child] = await subagentsMod.listOpenOpencodeChildSessions(task.id);
     const restoreDeps = driverMod.__forTest.setDeps({
       ensureServer: async (spec) => {
         gated = true;
@@ -775,7 +782,7 @@ test("Stop right after a follow-up registered (its prompt not sent yet) also end
   }
 });
 
-test("Stop during a follow-up's pending spawn, with a linger listening: the linger ends AND the new turn is cancelled", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("Stop during a follow-up's pending spawn, with a linger listening: the linger ends AND the new turn is cancelled", async () => {
   addHarness("opencode-s1", SLOW_VERSION_BIN);
   setEnv("FAKE_OC_SPEED", "3"); // only the server this test starts runs slow
   try {
@@ -804,25 +811,25 @@ test("Stop during a follow-up's pending spawn, with a linger listening: the ling
   }
 });
 
-test("boot linger candidates: a recently orphaned child counts, one orphaned past the re-check window does not", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("boot linger candidates: a recently orphaned child counts, one orphaned past the re-check window does not", async () => {
   const task = await newTask({ prompt: "quick" });
   const runId = await start(task);
   await settled(task.id);
   const sid = sessionOf(task.id)!;
   const child = `ses_lingerchild${task.id.replace(/-/g, "").slice(0, 12)}`;
-  subagentsMod.registerOpencodeChildSession({ taskId: task.id, runId, parentSessionId: sid, childSessionId: child, depth: 1, background: true });
+  await subagentsMod.registerOpencodeChildSession({ taskId: task.id, runId, parentSessionId: sid, childSessionId: child, depth: 1, background: true });
   const now = Date.now();
-  const mine = () => orch.__opencodeServerForTest.lingerCandidates([], now).filter((c) => c.taskId === task.id);
+  const mine = async () => (await orch.__opencodeServerForTest.lingerCandidates([], now)).filter((c) => c.taskId === task.id);
   db.subagents.setStatus(subagentsMod.opencodeSubagentId(child), "orphaned", now - subagentsMod.ORPHAN_RECHECK_MAX_AGE_MS - 1000);
-  expect(mine()).toEqual([]);
+  expect(await mine()).toEqual([]);
   db.subagents.setStatus(subagentsMod.opencodeSubagentId(child), "orphaned", now - 60_000);
-  expect(mine()).toEqual([{ taskId: task.id, runId, harnessId: "opencode", sessionId: sid }]);
+  expect(await mine()).toEqual([{ taskId: task.id, runId, harnessId: "opencode", sessionId: sid }]);
   // A task with a run still running is reattached instead, never lingered.
-  expect(orch.__opencodeServerForTest.lingerCandidates([task.id], now).filter((c) => c.taskId === task.id)).toEqual([]);
+  expect((await orch.__opencodeServerForTest.lingerCandidates([task.id], now)).filter((c) => c.taskId === task.id)).toEqual([]);
   db.subagents.setStatus(subagentsMod.opencodeSubagentId(child), "failed", now);
 });
 
-test("restart with a held task: the next core listens for the child again instead of orphaning it, and the wake still lands", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("restart with a held task: the next core listens for the child again instead of orphaning it, and the wake still lands", async () => {
   await serverMod.stopOpencodeServer("opencode");
   setEnv("FAKE_OC_SPEED", "3");
   try {
@@ -848,7 +855,7 @@ test("restart with a held task: the next core listens for the child again instea
   }
 });
 
-test("Ask card answered with an empty reject refuses the tool and the turn continues: run succeeds, task to review (plan R1)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("Ask card answered with an empty reject refuses the tool and the turn continues: run succeeds, task to review (plan R1)", async () => {
   const task = await newTask({ prompt: `do it ${fakeMarkers.permission}`, mode: "ask" });
   const runId = await start(task);
   await waitFor(() => pending(task.id).length === 1, 30_000, "the permission card");
@@ -859,7 +866,7 @@ test("Ask card answered with an empty reject refuses the tool and the turn conti
   expect(runsOf(task.id)).toHaveLength(1);
 });
 
-test("the server's restart gate: a fresh spawn does not count itself, an attach always counts, every other turn counts", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("the server's restart gate: a fresh spawn does not count itself, an attach always counts, every other turn counts", async () => {
   const task = await newTask({ prompt: `run ${fakeMarkers.slow}` });
   const runId = await start(task);
   await waitFor(() => eventsOf(runId, "tool_use").length > 0, 30_000, "the tool step");
@@ -873,7 +880,7 @@ test("the server's restart gate: a fresh spawn does not count itself, an attach 
   await settled(task.id, 20_000);
 });
 
-test("restart with changed harness settings: the reattached turn keeps its server (no restart under it) and completes", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("restart with changed harness settings: the reattached turn keeps its server (no restart under it) and completes", async () => {
   addHarness("opencode-fp2");
   const task = await newTask({ prompt: `do it ${fakeMarkers.permission}`, mode: "ask", agent: "opencode-fp2" });
   const runId = await start(task);
@@ -897,7 +904,7 @@ test("restart with changed harness settings: the reattached turn keeps its serve
   expect(serverMod.getOpencodeServer("opencode-fp2")!.startedAt).toBe(before.startedAt);
 });
 
-test("a message whose steer was still waiting when the user stopped a pipeline step goes to the backlog, not a new turn", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a message whose steer was still waiting when the user stopped a pipeline step goes to the backlog, not a new turn", async () => {
   addHarness("opencode-cold3");
   const { newStep } = await import("../shared/pipeline.ts");
   const profile = db.agentProfiles.insert({
@@ -935,7 +942,22 @@ test("a message whose steer was still waiting when the user stopped a pipeline s
   expect(statusOf(stepRun).some((l) => l.startsWith("queued message not sent — this pipeline step was stopped"))).toBe(true);
 });
 
-test("a server crash mid-turn fails the run with a status line; the next turn starts a new server and resumes the same session", async () => {
+/** The fake server saves its sessions 10 ms after a change (`fake-serve.ts`
+ *  `dirty()`); a real OpenCode server has them on disk already. Wait for the
+ *  save before a SIGKILL, or under load the kill lands first and the next
+ *  server starts with no session to resume. */
+async function waitForPersistedSession(stateFile: string, sid: string): Promise<void> {
+  await waitFor(() => {
+    try {
+      const raw = JSON.parse(readFileSync(stateFile, "utf8")) as { sessions?: { id: string }[] };
+      return (raw.sessions ?? []).some((x) => x.id === sid);
+    } catch {
+      return false;
+    }
+  }, 10_000, "the fake server to save the session");
+}
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("a server crash mid-turn fails the run with a status line; the next turn starts a new server and resumes the same session", async () => {
   addHarness("opencode-crash");
   db.harnesses.update("opencode-crash", { env: { FAKE_OC_STATE_FILE: path.join(DATA_DIR, "crash-sessions.json") } });
   // Give up on the dead server in seconds, not the production minutes. The
@@ -948,6 +970,7 @@ test("a server crash mid-turn fails the run with a status line; the next turn st
   const runId = await start(task);
   await waitFor(() => eventsOf(runId, "tool_use").length > 0, 30_000, "the tool step");
   const sid = sessionOf(task.id)!;
+  await waitForPersistedSession(path.join(DATA_DIR, "crash-sessions.json"), sid);
   const before = serverMod.getOpencodeServer("opencode-crash")!;
   process.kill(hostPidOf("opencode-crash"), "SIGKILL");
   await waitFor(() => db.runs.get(runId)!.status !== "running", 90_000, "the run to give up on the dead server");
@@ -968,7 +991,7 @@ test("a server crash mid-turn fails the run with a status line; the next turn st
   }
 });
 
-test("a server crash mid-turn with a background subagent: its row is retired, so the next turn neither adopts it nor holds the task", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a server crash mid-turn with a background subagent: its row is retired, so the next turn neither adopts it nor holds the task", async () => {
   addHarness("opencode-crash2");
   db.harnesses.update("opencode-crash2", { env: { FAKE_OC_STATE_FILE: path.join(DATA_DIR, "crash2-sessions.json") } });
   hubMod.__forTest.setBackoff({ baseMs: 50, maxMs: 200, maxFailures: 3 });
@@ -977,6 +1000,7 @@ test("a server crash mid-turn with a background subagent: its row is retired, so
     const runId = await start(task);
     await waitFor(() => eventsOf(runId, "tool_use").length >= 2, 30_000, "the parent's own shell step");
     await waitFor(() => db.subagents.listForTask(task.id).some((x) => x.status === "running"), 30_000, "the background child");
+    await waitForPersistedSession(path.join(DATA_DIR, "crash2-sessions.json"), sessionOf(task.id)!);
     process.kill(hostPidOf("opencode-crash2"), "SIGKILL");
     await waitFor(() => db.runs.get(runId)!.status !== "running", 90_000, "the run to give up on the dead server");
     expect(db.runs.get(runId)!.status).toBe("failed");
@@ -999,7 +1023,7 @@ test("a server crash mid-turn with a background subagent: its row is retired, so
   }
 });
 
-test("a changed harness config restarts an otherwise idle server for the next turn (the turn doesn't count itself as busy)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a changed harness config restarts an otherwise idle server for the next turn (the turn doesn't count itself as busy)", async () => {
   db.harnesses.insert({ id: "opencode-fp", kind: "opencode", label: "OpenCode (fingerprint)", bin: STUB_BIN });
   db.harnesses.setEnabled("opencode-fp", true);
   const a = await newTask({ agent: "opencode-fp", prompt: "one" });
@@ -1017,7 +1041,7 @@ test("a changed harness config restarts an otherwise idle server for the next tu
   expect(statusOf(runA).concat(statusOf(runB)).some((l) => l.includes("changed harness settings"))).toBe(false);
 });
 
-test("delete with a permission card open cancels the card and tears the turn down without hanging", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("delete with a permission card open cancels the card and tears the turn down without hanging", async () => {
   const task = await newTask({ prompt: `do it ${fakeMarkers.permission}`, mode: "ask" });
   const runId = await start(task);
   await waitFor(() => pending(task.id).length === 1, 30_000, "the permission card");
@@ -1032,7 +1056,7 @@ test("delete with a permission card open cancels the card and tears the turn dow
   await expectInterrupted(sid);
 });
 
-test("the kill switch sends an OpenCode 2 turn down the legacy tmux path (no server, breadcrumb without agetor)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("the kill switch sends an OpenCode 2 turn down the legacy tmux path (no server, breadcrumb without agetor)", async () => {
   setEnv("AGETOR_TMUX_BIN", NO_TMUX);
   setEnv("AGETOR_OPENCODE_TRANSPORT", "run");
   try {
@@ -1053,7 +1077,7 @@ test("the kill switch sends an OpenCode 2 turn down the legacy tmux path (no ser
   }
 });
 
-test("an OpenCode 1.x CLI takes the tmux path; Ask there runs without approvals and says so", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("an OpenCode 1.x CLI takes the tmux path; Ask there runs without approvals and says so", async () => {
   setEnv("AGETOR_TMUX_BIN", NO_TMUX);
   try {
     db.harnesses.insert({ id: "opencode-v1", kind: "opencode", label: "OpenCode 1", bin: V1_BIN });
@@ -1085,7 +1109,8 @@ function watchRequeue(after: (a: { taskId: string; runId: string; texts: string[
   const prev = installedRequeueHandler();
   driverMod.setOpencodeSteerRequeueHandler((a) => {
     prev(a);
-    after(a);
+    // The orchestrator's handling reads the database, so it has finished a moment later.
+    void orch.__opencodeServerForTest.settleWakes().then(() => after(a));
   });
   return () => driverMod.setOpencodeSteerRequeueHandler(prev);
 }
@@ -1097,15 +1122,20 @@ async function finishedTask(agent = "opencode"): Promise<{ task: Task; runId: st
   return { task: db.tasks.get(task.id)!, runId };
 }
 
-test("a Stop's undelivered messages: proven ones become the next turn and uncertain ones go to the tray; archived, tearing down, exiting or switched tasks get them all in the tray; a task being deleted keeps nothing", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a Stop's undelivered messages: proven ones become the next turn and uncertain ones go to the tray; archived, tearing down, exiting or switched tasks get them all in the tray; a task being deleted keeps nothing", async () => {
   addHarness("opencode-k3");
   addHarness("opencode-k3b");
-  const requeue = installedRequeueHandler();
+  const requeueRaw = installedRequeueHandler();
+  // The handler returns at once; its decision reads the database, so wait for it to finish.
+  const requeue = async (a: { taskId: string; runId: string; texts: string[]; uncertain: string[] }): Promise<void> => {
+    requeueRaw(a);
+    await orch.__opencodeServerForTest.settleWakes();
+  };
   try {
     // An ordinary idle task: the proven text starts a turn at once (the run row
     // is minted in the same call), the uncertain one waits in the tray.
     const plain = await finishedTask("opencode-k3");
-    requeue({ taskId: plain.task.id, runId: plain.runId, texts: ["PROVEN-ONE"], uncertain: ["MAYBE-ONE"] });
+    await requeue({ taskId: plain.task.id, runId: plain.runId, texts: ["PROVEN-ONE"], uncertain: ["MAYBE-ONE"] });
     expect(runsOf(plain.task.id)).toHaveLength(2);
     expect(backlogTexts(plain.task.id)).toEqual(["MAYBE-ONE"]);
     expect(statusOf(plain.runId).some((l) => l.startsWith("couldn't confirm OpenCode withdrew a message from the stopped turn"))).toBe(true);
@@ -1117,7 +1147,7 @@ test("a Stop's undelivered messages: proven ones become the next turn and uncert
     db.tasks.update(archived.task.id, { column: "done" });
     expect(await orch.archiveTask(archived.task.id)).not.toHaveProperty("error");
     await orch.pendingTeardown(archived.task.id);
-    requeue({ taskId: archived.task.id, runId: archived.runId, texts: ["ARCH-P"], uncertain: ["ARCH-U"] });
+    await requeue({ taskId: archived.task.id, runId: archived.runId, texts: ["ARCH-P"], uncertain: ["ARCH-U"] });
     expect(runsOf(archived.task.id)).toHaveLength(1);
     expect(orch.__opencodeServerForTest.queuedFollowUps(archived.task.id)).toBe(0);
     expect(backlogTexts(archived.task.id)).toEqual(["ARCH-P", "ARCH-U"]);
@@ -1129,7 +1159,7 @@ test("a Stop's undelivered messages: proven ones become the next turn and uncert
     const teardownGate = new Promise<void>((r) => (releaseTeardown = r));
     const held = orch.__enqueueTeardownForTest(tearing.task.id, `k3-${tearing.task.id}`, () => teardownGate);
     try {
-      requeue({ taskId: tearing.task.id, runId: tearing.runId, texts: ["TEAR-P"], uncertain: [] });
+      await requeue({ taskId: tearing.task.id, runId: tearing.runId, texts: ["TEAR-P"], uncertain: [] });
       expect(runsOf(tearing.task.id)).toHaveLength(1);
       expect(backlogTexts(tearing.task.id)).toEqual(["TEAR-P"]);
     } finally {
@@ -1139,9 +1169,9 @@ test("a Stop's undelivered messages: proven ones become the next turn and uncert
 
     // The process is exiting: the tray, never a turn that would be cut off.
     const frozen = await finishedTask("opencode-k3");
-    orch.freezeLaunches();
+    await orch.freezeLaunches();
     try {
-      requeue({ taskId: frozen.task.id, runId: frozen.runId, texts: ["FROZEN-P"], uncertain: [] });
+      await requeue({ taskId: frozen.task.id, runId: frozen.runId, texts: ["FROZEN-P"], uncertain: [] });
     } finally {
       orch.__resetLaunchFreezeForTest();
     }
@@ -1151,7 +1181,7 @@ test("a Stop's undelivered messages: proven ones become the next turn and uncert
     // Switched to another OpenCode harness since the stopped run: the tray, not a turn on the new harness.
     const switched = await finishedTask("opencode-k3");
     db.tasks.update(switched.task.id, { agent: "opencode-k3b" });
-    requeue({ taskId: switched.task.id, runId: switched.runId, texts: ["SWITCH-P"], uncertain: [] });
+    await requeue({ taskId: switched.task.id, runId: switched.runId, texts: ["SWITCH-P"], uncertain: [] });
     expect(runsOf(switched.task.id)).toHaveLength(1);
     expect(backlogTexts(switched.task.id)).toEqual(["SWITCH-P"]);
     expect(statusOf(switched.runId)).toContain("undelivered message not sent — the task switched harness; saved to your backlog, resend from the tray");
@@ -1163,7 +1193,7 @@ test("a Stop's undelivered messages: proven ones become the next turn and uncert
     const gate = orch.__enqueueTeardownForTest(doomed.task.id, doomed.task.workdir, () => deleteGate);
     const deleting = orch.deleteTask(doomed.task.id);
     try {
-      requeue({ taskId: doomed.task.id, runId: doomed.runId, texts: ["DEL-P"], uncertain: ["DEL-U"] });
+      await requeue({ taskId: doomed.task.id, runId: doomed.runId, texts: ["DEL-P"], uncertain: ["DEL-U"] });
       expect(runsOf(doomed.task.id)).toHaveLength(1);
       expect(orch.__opencodeServerForTest.queuedFollowUps(doomed.task.id)).toBe(0);
       expect(backlogTexts(doomed.task.id)).toEqual([]);
@@ -1178,7 +1208,7 @@ test("a Stop's undelivered messages: proven ones become the next turn and uncert
   }
 });
 
-test("archive with Stop of a turn holding a steer OpenCode never delivered: the steer goes to the archived task's tray, and no turn starts on it", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("archive with Stop of a turn holding a steer OpenCode never delivered: the steer goes to the archived task's tray, and no turn starts on it", async () => {
   addHarness("opencode-k3c");
   try {
     const task = await newTask({ prompt: `first ${fakeMarkers.slow}`, agent: "opencode-k3c" });
@@ -1199,7 +1229,7 @@ test("archive with Stop of a turn holding a steer OpenCode never delivered: the 
   }
 });
 
-test("delete of a turn holding a steer OpenCode never delivered: the steer is dropped with the task, never queued or run", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("delete of a turn holding a steer OpenCode never delivered: the steer is dropped with the task, never queued or run", async () => {
   addHarness("opencode-k3d");
   const seen: { texts: string[]; queued: number; runs: number }[] = [];
   const restore = watchRequeue((a) =>
@@ -1226,7 +1256,7 @@ test("delete of a turn holding a steer OpenCode never delivered: the steer is dr
   }
 });
 
-test("a harness switch (to another OpenCode harness, or away from OpenCode) during a turn holding an undelivered steer: the steer goes to the tray, no turn runs it on the new harness", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a harness switch (to another OpenCode harness, or away from OpenCode) during a turn holding an undelivered steer: the steer goes to the tray, no turn runs it on the new harness", async () => {
   addHarness("opencode-k3e");
   addHarness("opencode-k3f");
   try {
@@ -1251,7 +1281,7 @@ test("a harness switch (to another OpenCode harness, or away from OpenCode) duri
   }
 });
 
-test("a wake the hub could not see enqueued is classified at once, from the idle record before it started: a Stop's tail that already ended is interrupted, never minted", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a wake the hub could not see enqueued is classified at once, from the idle record before it started: a Stop's tail that already ended is interrupted, never minted", async () => {
   addSlowHarness("opencode-blind");
   try {
     const task = await newTask({ prompt: `launch ${fakeMarkers.wake}`, agent: "opencode-blind" });
@@ -1259,14 +1289,14 @@ test("a wake the hub could not see enqueued is classified at once, from the idle
     await waitFor(() => db.runs.get(first)!.status === "succeeded", 60_000, "the first turn");
     await waitFor(() => db.subagents.listForTask(task.id).some((x) => x.status === "running"), 30_000, "the background child");
     const sid = sessionOf(task.id)!;
-    const [child] = subagentsMod.listOpenOpencodeChildSessions(task.id);
+    const [child] = await subagentsMod.listOpenOpencodeChildSessions(task.id);
     const c = serverClient("opencode-blind");
     // agetor stops the child while no core listens (the hub never sees the
     // notice enqueued nor the execution it starts on the parent).
     orch.stopOpencodeServerDriver();
     let startedAt = 0;
     try {
-      subagentsMod.noteOpencodeChildStoppedByAgetor({ taskId: task.id, childSessionId: child! });
+      await subagentsMod.noteOpencodeChildStoppedByAgetor({ taskId: task.id, childSessionId: child! });
       startedAt = Date.now();
       expect(await c.interrupt(child!)).toBe(true);
       for (let i = 0; i < 200 && !(sid in (await c.activeSessions())); i++) await sleep(10);
@@ -1280,7 +1310,7 @@ test("a wake the hub could not see enqueued is classified at once, from the idle
     await waitFor(() => orch.__opencodeServerForTest.watchedTask("opencode-blind", sid) === task.id, 10_000, "the wake watch");
     const before = orch.__opencodeServerForTest.wakeLog().length;
     // What the hub reports for such a session after a reconnect: `known: false`.
-    orch.__opencodeServerForTest.wake("opencode-blind", sid, { type: "session.execution.started", id: `evt_blind_${task.id}`, created: startedAt }, { items: [], known: false });
+    await orch.__opencodeServerForTest.wake("opencode-blind", sid, { type: "session.execution.started", id: `evt_blind_${task.id}`, created: startedAt }, { items: [], known: false });
     await waitFor(() => orch.__opencodeServerForTest.wakeLog().length > before, 15_000, "the wake decision");
     expect(wakesOf(sid)).toContain("interrupted-tail");
     expect(wakesOf(sid)).not.toContain("minted");
@@ -1290,7 +1320,7 @@ test("a wake the hub could not see enqueued is classified at once, from the idle
   }
 });
 
-test("restart, reattach, then a Stop OpenCode never confirms: the still-open execution is interrupted on retry, never minted as a wake run", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("restart, reattach, then a Stop OpenCode never confirms: the still-open execution is interrupted on retry, never minted as a wake run", async () => {
   addHarness("opencode-stuck2");
   const restoreTimings = driverMod.__forTest.setTimings({ stopConfirmMs: 500 });
   try {
@@ -1321,7 +1351,7 @@ test("restart, reattach, then a Stop OpenCode never confirms: the still-open exe
   }
 });
 
-test("a harness switch keeps the old session watched (persisted tombstone): an execution on it after the task ran on the new harness is interrupted", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a harness switch keeps the old session watched (persisted tombstone): an execution on it after the task ran on the new harness is interrupted", async () => {
   addHarness("opencode-ts1");
   addHarness("opencode-ts2");
   try {
@@ -1345,7 +1375,7 @@ test("a harness switch keeps the old session watched (persisted tombstone): an e
   }
 });
 
-test("a tombstone written by an earlier core is watched at refresh: an execution on a deleted task's session is interrupted", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a tombstone written by an earlier core is watched at refresh: an execution on a deleted task's session is interrupted", async () => {
   addHarness("opencode-ts3");
   try {
     const { task } = await finishedTask("opencode-ts3");
@@ -1370,7 +1400,7 @@ test("a tombstone written by an earlier core is watched at refresh: an execution
   }
 });
 
-test("archive keeps every OpenCode session of the task watched, not only its last run's: an execution on an older one is interrupted", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("archive keeps every OpenCode session of the task watched, not only its last run's: an execution on an older one is interrupted", async () => {
   addHarness("opencode-ts4");
   try {
     const { task } = await finishedTask("opencode-ts4");
@@ -1396,14 +1426,14 @@ test("archive keeps every OpenCode session of the task watched, not only its las
   }
 });
 
-test("a wake run being minted counts as the server busy, and one whose input holds a message says OpenCode picked up a queued message", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a wake run being minted counts as the server busy, and one whose input holds a message says OpenCode picked up a queued message", async () => {
   addHarness("opencode-mint");
   try {
     const { task } = await finishedTask("opencode-mint");
     const sid = sessionOf(task.id)!;
     await waitFor(() => orch.__opencodeServerForTest.watchedTask("opencode-mint", sid) === task.id, 10_000, "the wake watch");
     expect(orch.__opencodeServerForTest.turnHooks("opencode-mint", "another-run", "another-task").isBusy()).toBe(false);
-    orch.__opencodeServerForTest.wake(
+    await orch.__opencodeServerForTest.wake(
       "opencode-mint",
       sid,
       { type: "session.execution.started", id: `evt_mint_${task.id}`, created: Date.now() },
@@ -1422,7 +1452,7 @@ test("a wake run being minted counts as the server busy, and one whose input hol
   }
 });
 
-test("idle sweep: a server a turn or card is using, or that has an executing session, is never stopped", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("idle sweep: a server a turn or card is using, or that has an executing session, is never stopped", async () => {
   const farFuture = Date.now() + 60 * 60_000;
   // (1) a card is open
   const task = await newTask({ prompt: `do it ${fakeMarkers.permission}`, mode: "ask" });
@@ -1449,7 +1479,7 @@ test("idle sweep: a server a turn or card is using, or that has an executing ses
   expect(serverMod.getOpencodeServer("opencode")).toBeNull();
 });
 
-test("a sweep classifies a dead server that can't be asked anything: stopped and forgotten, not retried forever", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a sweep classifies a dead server that can't be asked anything: stopped and forgotten, not retried forever", async () => {
   db.harnesses.insert({ id: "opencode-dead", kind: "opencode", label: "OpenCode (dead)", bin: STUB_BIN });
   db.harnesses.setEnabled("opencode-dead", true);
   const task = await newTask({ agent: "opencode-dead", prompt: "hi" });
@@ -1466,7 +1496,7 @@ test("a sweep classifies a dead server that can't be asked anything: stopped and
   expect(serverMod.getOpencodeServer("opencode-dead")).toBeNull();
 });
 
-test("a sweep keeps a server that is only slow: a timeout is no proof of death", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a sweep keeps a server that is only slow: a timeout is no proof of death", async () => {
   addHarness("opencode-slow");
   const task = await newTask({ agent: "opencode-slow", prompt: "hi" });
   await start(task);
@@ -1488,7 +1518,7 @@ test("a sweep keeps a server that is only slow: a timeout is no proof of death",
   expect(serverMod.getOpencodeServer("opencode-slow")?.startedAt).toBe(handle.startedAt);
 });
 
-test("quit right after a long turn: the probe that saw it executing no longer counts once it ended", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("quit right after a long turn: the probe that saw it executing no longer counts once it ended", async () => {
   const task = await newTask({ prompt: `run ${fakeMarkers.slow}` });
   const runId = await start(task);
   await waitFor(() => eventsOf(runId, "tool_use").length > 0, 30_000, "the tool step");
@@ -1502,7 +1532,7 @@ test("quit right after a long turn: the probe that saw it executing no longer co
   expect(serverMod.getOpencodeServer("opencode")).toBeNull();
 });
 
-test("quit: the before-quit decision stops idle servers synchronously; a hand-over to the background host and busy servers are left alone", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("quit: the before-quit decision stops idle servers synchronously; a hand-over to the background host and busy servers are left alone", async () => {
   const task = await newTask({ prompt: "again" });
   await start(task);
   await settled(task.id);
@@ -1535,4 +1565,101 @@ test("quit: the before-quit decision stops idle servers synchronously; a hand-ov
   await settled(task2.id);
   expect(db.runs.get(runId)!.status).toBe("succeeded");
   expect(serverMod.getOpencodeServer("opencode")).not.toBeNull();
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("busy gate: an open card with no tracked turn keeps its harness busy until it is answered; another harness is not held by it", async () => {
+  addHarness("opencode-busy1");
+  addHarness("opencode-busy2");
+  const task = await newTask({ prompt: "idle", agent: "opencode-busy1" });
+  const reg = () =>
+    interactions.registerFxPermission({
+      taskId: task.id,
+      runId: "run-none",
+      toolCall: { toolCallId: "tc", title: "t", kind: "execute" } as never,
+      options: [{ optionId: "once", name: "Once", kind: "allow_once" }] as never,
+      mode: "ask",
+    });
+  const hasTurn = () => orch.__opencodeServerForTest.liveTurns().driving + orch.__opencodeServerForTest.liveTurns().lingering;
+  expect(hasTurn()).toBe(0);
+  expect(orch.__opencodeServerForTest.harnessBusy("opencode-busy1")).toBe(false);
+  const card = reg();
+  // The task's harness is read a moment after the card registers; then only that harness is busy.
+  await waitFor(() => !orch.__opencodeServerForTest.harnessBusy("opencode-busy2"), 5_000, "the card's harness to be known");
+  expect(orch.__opencodeServerForTest.harnessBusy("opencode-busy1")).toBe(true);
+  // Answered: no longer busy.
+  interactions.cancelPendingForTask(task.id, "test");
+  await card.answer.catch(() => undefined);
+  expect(orch.__opencodeServerForTest.harnessBusy("opencode-busy1")).toBe(false);
+  // A restart loses the registry; the restored card (re-registered by the driver) holds the harness again.
+  interactions.__testing.reset();
+  expect(orch.__opencodeServerForTest.harnessBusy("opencode-busy1")).toBe(false);
+  reg();
+  expect(orch.__opencodeServerForTest.harnessBusy("opencode-busy1")).toBe(true); // true at once, known or not
+  await sleep(50);
+  expect(orch.__opencodeServerForTest.harnessBusy("opencode-busy1")).toBe(true);
+  expect(orch.__opencodeServerForTest.harnessBusy("opencode-busy2")).toBe(false);
+  interactions.cancelPendingForTask(task.id, "test");
+  expect(orch.__opencodeServerForTest.harnessBusy("opencode-busy1")).toBe(false);
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("busy gate: a card for a deleted task, or for a task on another kind of harness, never holds an OpenCode harness", async () => {
+  addHarness("opencode-orphan1");
+  const reg = (taskId: string) =>
+    interactions.registerFxPermission({
+      taskId,
+      runId: "run-none",
+      toolCall: { toolCallId: "tc", title: "t", kind: "execute" } as never,
+      options: [{ optionId: "once", name: "Once", kind: "allow_once" }] as never,
+      mode: "ask",
+    });
+  const busy = () => orch.__opencodeServerForTest.harnessBusy("opencode-orphan1");
+  // A task that does not exist (deleted while its card stayed pending).
+  const gone = reg("task-that-was-deleted");
+  expect(busy()).toBe(true); // conservative until the read settles
+  await waitFor(() => !busy(), 5_000, "the deleted task's card to stop counting busy");
+  // A task on a cursor harness.
+  const cursorTask = await newTask({ prompt: "idle", agent: "cursor" });
+  const other = reg(cursorTask.id);
+  await sleep(100);
+  expect(busy()).toBe(false);
+  interactions.cancelPendingForTask("task-that-was-deleted", "test");
+  interactions.cancelPendingForTask(cursorTask.id, "test");
+  await gone.answer.catch(() => undefined);
+  await other.answer.catch(() => undefined);
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("busy gate: a failed harness read for a new card is retried once, so the card stops blocking other harnesses (review N2)", async () => {
+  addHarness("opencode-retry1");
+  addHarness("opencode-retry2");
+  const task = await newTask({ prompt: "idle", agent: "opencode-retry1" });
+  const { spyOn } = await import("bun:test");
+  const rpc = (await import("./db-rpc.ts")).getDbRpc();
+  const realCall = rpc.call.bind(rpc);
+  let failed = 0;
+  const spy = spyOn(rpc, "call").mockImplementation(((m: string, meth: string, a: unknown[]) => {
+    if (m === "tasks" && meth === "get" && failed < 1 && String(new Error().stack).includes("orchestrator-opencode-server.ts")) {
+      failed++;
+      return Promise.reject(new Error("transient read failure"));
+    }
+    return realCall(m, meth, a);
+  }) as never);
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const card = interactions.registerFxPermission({
+      taskId: task.id,
+      runId: "run-none",
+      toolCall: { toolCallId: "tc", title: "t", kind: "execute" } as never,
+      options: [{ optionId: "once", name: "Once", kind: "allow_once" }] as never,
+      mode: "ask",
+    });
+    await waitFor(() => !orch.__opencodeServerForTest.harnessBusy("opencode-retry2"), 5_000, "the retried read to resolve the harness");
+    expect(failed).toBe(1);
+    expect(orch.__opencodeServerForTest.harnessBusy("opencode-retry1")).toBe(true);
+    expect(warn.mock.calls.filter((c) => String(c[0]).includes("retried once"))).toHaveLength(0);
+    interactions.cancelPendingForTask(task.id, "test");
+    await card.answer.catch(() => undefined);
+  } finally {
+    spy.mockRestore();
+    warn.mockRestore();
+  }
 });

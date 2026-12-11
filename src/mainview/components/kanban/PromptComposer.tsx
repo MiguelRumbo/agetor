@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Dispatch, ReactNode, RefObject, SetStateAction } from "react";
 import { api, type AvailableCommand, type AvailableExtension } from "@/lib/api";
 import { mergeAgentCapabilities } from "@/lib/agent-capabilities";
 import { Textarea } from "@/components/ui/textarea";
+import type { DictateProp } from "../dictation/DictationMic.tsx";
+import { FieldLabel } from "@/components/ui/field";
 import { cn } from "@/lib/utils";
 import type { SavedPrompt, TaskReference } from "../../../shared/types.ts";
 import {
@@ -29,12 +31,86 @@ import {
 } from "@/lib/use-project-files";
 import { mapWithConcurrency } from "@/lib/map-with-concurrency";
 import { spliceAtSelection, readCaret, restoreCaret } from "@/lib/textarea-insert";
-import { unresolvedAtTokens, isSafeClientRelPath, isListedPath } from "@/lib/at-highlight";
+import { unresolvedAtTokens, isSafeClientRelPath, isListedPath, isHandleLikeAtToken } from "@/lib/at-highlight";
 import { multiScopeStatTargets } from "@/lib/at-scope-targets";
+import { findAtTokens } from "../../../shared/at-refs.ts";
 
 /** Stable empty set so clearing the on-disk override doesn't churn state
  *  identity (and thus the warning memo) on every effect pass. */
 const EMPTY_PATH_SET: ReadonlySet<string> = new Set();
+
+// ---------------------------------------------------------------------------
+// Voice dictation (docs/plans/agetor-whisper.md T10, D10)
+// ---------------------------------------------------------------------------
+
+/** How many expected words a composer hands the dictation engine (the server keeps at most 100 in all). */
+export const DICTATION_PROJECT_WORDS_MAX = 40;
+
+/** A hash, a commit sha or a worktree id: never a word anyone says, so never worth priming the model with. */
+const OPAQUE_WORD = /^(?:[0-9a-f]{7,40}|[0-9a-f-]{16,})$/i;
+
+/** The last path segment of `p`, without trailing slashes. */
+function lastSegment(p: string): string {
+  const trimmed = p.replace(/[/\\]+$/, "");
+  const i = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  return i >= 0 ? trimmed.slice(i + 1) : trimmed;
+}
+
+/**
+ * The project's names for the dictation engine's expected words (D10):
+ * trimmed, deduplicated, at most 60 characters each, at most
+ * `DICTATION_PROJECT_WORDS_MAX` in all. Best effort: an opaque id (a sha, a
+ * worktree uuid), `HEAD` and empty values are dropped. Callers pass repository
+ * names, branch names and anything else the form knows.
+ */
+export function dictationProjectWords(candidates: ReadonlyArray<string | null | undefined>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of candidates) {
+    const word = (raw ?? "").trim();
+    if (!word || word.length > 60 || word === "HEAD" || OPAQUE_WORD.test(word) || seen.has(word)) continue;
+    seen.add(word);
+    out.push(word);
+    if (out.length >= DICTATION_PROJECT_WORDS_MAX) break;
+  }
+  return out;
+}
+
+/** The basename of a directory path, as a project word candidate. */
+export function projectNameOf(dir: string | null | undefined): string {
+  return dir ? lastSegment(dir) : "";
+}
+
+/** File and folder basenames of the `@` tokens in `text`, in order of appearance. Handles like `@octocat` are not files. */
+function atTokenWords(text: string): string[] {
+  if (!text.includes("@")) return [];
+  const words: string[] = [];
+  for (const t of findAtTokens(text)) {
+    const path = t.path.replace(/\/+$/, "");
+    if (!path || isHandleLikeAtToken(path)) continue;
+    words.push(lastSegment(path));
+    if (words.length >= DICTATION_PROJECT_WORDS_MAX) break;
+  }
+  return words;
+}
+
+/**
+ * The dictation options a composer takes, forwarded to its textarea's
+ * `dictate` (`DictateOptions` without `kind`, which is always `"prose"`).
+ * Every field is optional, and the composer already adds the repository and
+ * branch names of its `fileScope` / `fileScopes` and the basenames of the
+ * `@` tokens in its text to `projectWords`.
+ */
+export interface PromptComposerDictation {
+  /** The task whose draft this composer edits (RunPanel's send box). */
+  taskId?: string;
+  /** A `registerSink` id, for a composer that can vanish while dictating (New Task's prompt). */
+  sinkId?: string;
+  /** The task's title, read when recording starts, for the "added to <title>'s draft" notice. */
+  taskTitle?: () => string | undefined;
+  /** Extra expected words (the project's names the composer can't see). */
+  projectWords?: string[];
+}
 
 /**
  * Shared prompt-composer block: the label row + Extensions picker, the
@@ -94,6 +170,20 @@ const EMPTY_PATH_SET: ReadonlySet<string> = new Set();
  * triggers at BOF or after whitespace/a `@`-token boundary the same way `@`
  * does — `findActiveAtQuery`'s grammar excludes `/` from ever appearing
  * inside an open `@` slice, so an `@src/` query never pops the slash menu.
+ *
+ * **Voice dictation** (docs/plans/agetor-whisper.md T10): the textarea carries
+ * the shared `dictate` prop, so a mic sits bottom-right inside the prompt box on
+ * every surface that uses this composer. `dictation` (below) is how a surface
+ * tunes it (`taskId`, `sinkId`, `taskTitle`, `projectWords`) or switches it off
+ * (`null`); it is never `undefined` on the textarea, because toggling `dictate`
+ * between `undefined` and a value remounts the field. A dictated `Textarea`
+ * sits in a `relative` wrapper `div`, directly inside the `relative` block this
+ * file renders, so `AtHighlightBackdrop` (absolute `inset-0` of that block)
+ * still overlays the textarea exactly, and both popovers still anchor to the
+ * block. The mic adds `pr-10` to the textarea only while it shows, and the
+ * backdrop mirrors the textarea's computed padding, so wrapped text and the
+ * highlight marks keep lining up. Layout classes for the wrapper go in
+ * `textareaWrapperClassName`; the field keeps `textareaClassName`.
  */
 
 /**
@@ -504,6 +594,16 @@ export interface PromptComposerProps {
    *  `"prompt-textarea"`, matching every existing consumer/e2e locator;
    *  RunPanel uses `"send-textarea"` to stay distinguishable. */
   textareaTestId?: string;
+  /** Accessible name for the textarea when `label` is `null` (no visible
+   *  `<label>`): RunPanel's send box passes "Message". */
+  textareaAriaLabel?: string;
+  /** Right-aligned cluster at the END of the toolbar row, after `actions` —
+   *  RunPanel puts its Send button here so the actions and Send share a row. */
+  toolbarEnd?: ReactNode;
+  /** `ExtensionPicker`'s variant. `"launch"` (the task-launch surfaces) puts
+   *  the label on its own row and the picker full width under it, without the
+   *  Agents group; `"toolbar"` (default) keeps both on one row (RunPanel). */
+  extensionPickerVariant?: "toolbar" | "launch";
   /**
    * External override for the hint line normally driven by
    * `activeCapture.dropHint`. `undefined` (the default) leaves that
@@ -514,11 +614,24 @@ export interface PromptComposerProps {
    */
   hint?: string | null;
   /** Extra className merged (via `cn`) onto the hint paragraph's default
-   *  `"text-[10px] text-muted-foreground"` — applies whether the rendered
+   *  `"text-3xs text-muted-foreground"` — applies whether the rendered
    *  text comes from `hint` or from `activeCapture.dropHint`. RunPanel
    *  passes `"mt-1"` so its dock's hint line keeps the same rendered class
    *  list it had before this prop existed. */
   hintClassName?: string;
+  /**
+   * The voice-dictation mic inside the prompt box. Omitted: a mic with kind
+   * `"prose"`, expected words from the composer itself (the repository and
+   * branch of `fileScope` / `fileScopes`, plus the file names of the `@`
+   * tokens typed so far). An object tunes it; `null` shows no mic (the field
+   * still keeps its wrapper, so switching never remounts the textarea). The
+   * mic is also absent while dictation is off in Settings or unsupported, and
+   * while the composer is `disabled`. See {@link PromptComposerDictation}.
+   * RunPanel passes `{ taskId, taskTitle, projectWords }` here.
+   */
+  dictation?: PromptComposerDictation | null;
+  /** Outer layout classes for the dictated textarea's wrapper `div` (`h-full`, `min-h-*`, ...): anything that sat on `textareaClassName` and sizes the box from outside. */
+  textareaWrapperClassName?: string;
 }
 
 /**
@@ -564,8 +677,13 @@ export function PromptComposer({
   onFocus,
   textareaClassName,
   textareaTestId = "prompt-textarea",
+  textareaAriaLabel,
+  toolbarEnd,
+  extensionPickerVariant = "toolbar",
   hint,
   hintClassName,
+  dictation,
+  textareaWrapperClassName,
 }: PromptComposerProps) {
   const internalTextareaRef = useRef<HTMLTextAreaElement>(null);
   const ref = textareaRef ?? internalTextareaRef;
@@ -650,7 +768,9 @@ export function PromptComposer({
   // default classes the same way regardless of which source the text came
   // from — see that prop's doc.
   const hintText = hint !== undefined ? hint : activeCapture.dropHint;
-  const hintClass = cn("text-[10px] text-muted-foreground", hintClassName);
+  const hintClass = cn("text-3xs text-muted-foreground", hintClassName);
+  // The label row's `<label htmlFor>` points here (the textarea's id).
+  const textareaId = `prompt-composer-${useId()}`;
 
   const referencesPicker = (
     <ReferencesPicker
@@ -723,7 +843,9 @@ export function PromptComposer({
   const unlistedTokens = useMemo(() => {
     if (!hasFileScope || projectFiles.loading || projectFiles.error) return [];
     if (projectFiles.entries.length === 0) return [];
-    return unresolvedAtTokens(value, projectFiles.validPaths).filter((t) => !extensionNames.has(t.path));
+    return unresolvedAtTokens(value, projectFiles.validPaths).filter(
+      (t) => !extensionNames.has(t.path) && !isHandleLikeAtToken(t.path),
+    );
   }, [hasFileScope, projectFiles.loading, projectFiles.error, projectFiles.entries.length, projectFiles.validPaths, value, extensionNames]);
   // Paths the live-scope stat check confirmed on disk, keyed by token path
   // with any trailing "/" stripped.
@@ -962,12 +1084,41 @@ export function PromptComposer({
     [projectFiles.validPaths, verifiedEntryPaths],
   );
 
+  // Dictation (D10): the project's names the model should expect. The scope's
+  // repository and branch, the caller's own words and the `@` file names typed
+  // so far, small and deduplicated. `dictate` is `null`, never `undefined`,
+  // when the mic is off: `undefined` would remount the textarea.
+  const extraWordsKey = dictation?.projectWords?.join("\u0000") ?? "";
+  const scopeWords = useMemo(() => {
+    const scopes: Array<FileScope & { name?: string }> = multiScope ? (fileScopes ?? []) : fileScope ? [fileScope] : [];
+    return scopes.flatMap((s) => [s.name, projectNameOf(s.dir), s.ref]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- multiScopesKey and the scope's primitives stand in for the arrays
+  }, [multiScope, multiScopesKey, fileScope?.dir, fileScope?.ref]);
+  const atWords = useMemo(() => atTokenWords(value), [value]);
+  const projectWords = useMemo(
+    () => dictationProjectWords([...(dictation?.projectWords ?? []), ...scopeWords, ...atWords]),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- extraWordsKey stands in for dictation.projectWords
+    [extraWordsKey, scopeWords, atWords],
+  );
+  const dictate: DictateProp | null =
+    dictation === null
+      ? null
+      : {
+          kind: "prose",
+          ...(dictation?.taskId !== undefined ? { taskId: dictation.taskId } : {}),
+          ...(dictation?.sinkId !== undefined ? { sinkId: dictation.sinkId } : {}),
+          ...(dictation?.taskTitle !== undefined ? { taskTitle: dictation.taskTitle } : {}),
+          projectWords,
+        };
+
   const textareaBlock = (
     <div className={cn("relative", trailing && "flex-1")}>
       {hasFileScope && <AtHighlightBackdrop textareaRef={ref} value={value} validPaths={highlightValidPaths} />}
       <Textarea
         ref={ref}
+        id={textareaId}
         data-testid={textareaTestId}
+        aria-label={label === null ? textareaAriaLabel : undefined}
         placeholder={placeholder}
         value={value}
         onChange={(e) => { onChange(e.target.value); if (activeCapture.dropHint) activeCapture.clearDropHint(); }}
@@ -992,6 +1143,8 @@ export function PromptComposer({
         rows={rows}
         className={cn("relative resize-none", textareaClassName)}
         disabled={disabled}
+        dictate={dictate}
+        wrapperClassName={textareaWrapperClassName}
       />
       <SlashAutocomplete
         commands={commands}
@@ -1032,9 +1185,27 @@ export function PromptComposer({
       {referencesPosition === "before" && referencesPicker}
       <div className={innerClassName}>
         {notice}
-        {toolbar && (
-          <div className="flex items-center justify-between gap-2">
-            {label !== null && <label className="text-muted-foreground">{label}</label>}
+        {toolbar && extensionPickerVariant === "launch" && (
+          <div className="space-y-1.5">
+            {label !== null && <FieldLabel htmlFor={textareaId}>{label}</FieldLabel>}
+            <ExtensionPicker
+              variant="launch"
+              extensions={extensions}
+              savedPrompts={savedPrompts}
+              onPromptsOpen={reload}
+              value={value}
+              onChange={onChange}
+              textareaRef={ref}
+              placement={placement}
+              disabled={disabled || !fileScope?.dir?.trim()}
+            />
+            {actions && <div className="flex flex-wrap items-center gap-1.5">{actions}</div>}
+            {toolbarEnd && <div className="flex justify-end gap-2">{toolbarEnd}</div>}
+          </div>
+        )}
+        {toolbar && extensionPickerVariant !== "launch" && (
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+            {label !== null && <FieldLabel htmlFor={textareaId}>{label}</FieldLabel>}
             <ExtensionPicker
               extensions={extensions}
               savedPrompts={savedPrompts}
@@ -1046,13 +1217,14 @@ export function PromptComposer({
               align={actions ? "left" : "right"}
               disabled={disabled || !fileScope?.dir?.trim()}
             />
-            {actions && <div className="flex items-center gap-2">{actions}</div>}
+            {actions && <div className="flex flex-wrap items-center gap-1.5">{actions}</div>}
+            {toolbarEnd && <div className="ml-auto flex shrink-0 items-center gap-2">{toolbarEnd}</div>}
           </div>
         )}
         {textareaRow}
         {hintText && <p className={hintClass}>{hintText}</p>}
         {unresolvedWarning && (
-          <p data-testid="at-unresolved-warning" className={cn("text-[10px] text-warning", hintClassName)}>
+          <p data-testid="at-unresolved-warning" className={cn("text-3xs text-warning", hintClassName)}>
             {unresolvedWarning}
           </p>
         )}

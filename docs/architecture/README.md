@@ -28,6 +28,9 @@ Code comments cite these docs by path (`docs/architecture/<doc>.md`); `src/bun/c
 | item 20, Agents + Pipelines bundle | [bundle.md](bundle.md) |
 | item 21, Native notifications | [notifications.md](notifications.md) |
 | item 22, Always-on host | [always-on-host.md](always-on-host.md) |
+| New with the Companion (no old section): the remote gateway, the router and its class rules, signed decisions, the phone terminal, the audit log, ship-dark | [remote-gateway.md](remote-gateway.md); the keys, trust and invariants in [security.md](security.md) |
+| New with voice dictation (no old section): the helper and its protocol, the model downloads, the `dictate` prop, the controller and its sinks, the microphone entitlement and release checks | [dictation.md](dictation.md); the trust shape in [security.md](security.md), the run panel's sink contract in [run-panel.md](run-panel.md), the seams in [testing-seams.md](testing-seams.md) |
+| Windows support (no old section): the platform/command layer, psmux, ConPTY terminals, notifications, background host, release build and the explicit POSIX test skips | [windows.md](windows.md) |
 | "Importing Claude Code / OpenCode sessions started outside Agetor" | [session-import.md](session-import.md) |
 | "Agent command shape": intro, auto-enable, session-id scoping, defaults, speed tiers, `AGENT_OPTIONS` | [harnesses.md](harnesses.md) |
 | Harness account stacks (backup accounts, automatic failover) | [harness-stacks.md](harness-stacks.md) |
@@ -38,6 +41,7 @@ Code comments cite these docs by path (`docs/architecture/<doc>.md`); `src/bun/c
 | "Persistence" | [persistence.md](persistence.md); the how-to for adding a migration is in [CLAUDE.md § Persistence, in brief](../../CLAUDE.md#persistence-in-brief) |
 | "Things that will trip you up": the `RunPanel` bullet | [run-panel.md](run-panel.md) |
 | "Things that will trip you up": main thread, event-loop-lag monitor, busy banner, real-watcher seam | [core-responsiveness.md](core-responsiveness.md) |
+| New with the non-blocking core (no old section): the database and transcript workers, named ops, `core.log`, the task-list delta and push, the benchmark | [core-responsiveness.md](core-responsiveness.md); the connection, pragmas and migration 093 in [persistence.md](persistence.md); the worker test seams in [testing-seams.md](testing-seams.md); `core.log` redaction and the worker threads in [security.md](security.md) |
 | "Things that will trip you up": `POST /refs/pick` and the fake-pick seam | [testing-seams.md](testing-seams.md) |
 
 The rest of the old file (what this is, commands, UI conventions and the remaining traps) is still in `CLAUDE.md`.
