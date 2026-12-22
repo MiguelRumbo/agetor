@@ -452,6 +452,11 @@ export const es: Record<string, string> = {
   "Command and prompt suggestions": "Sugerencias de comandos y prompts",
   "Attachment not found": "Adjunto no encontrado",
   "Couldn't open attachment": "No se pudo abrir el adjunto",
+  "Confirm": "Confirmar",
+  "The project's current branch when the task starts": "La rama actual del proyecto al iniciar la tarea",
+  "current branch": "rama actual",
+  "The browser blocked the new tab. Allow pop-ups for this page and try again.":
+    "El navegador bloqueó la pestaña nueva. Permite las ventanas emergentes de esta página y vuelve a intentarlo.",
   "PR head branch — checked out as-is.": "Rama de la PR: se usa tal cual.",
   "Always isolated — the PR's head branch is checked out in its own worktree, so your checkout stays clean.":
     "Siempre aislada: la rama de la PR se extrae en su propio worktree, así tu copia de trabajo queda limpia.",

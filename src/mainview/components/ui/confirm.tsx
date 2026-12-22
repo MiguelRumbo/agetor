@@ -123,7 +123,7 @@ export function ConfirmProvider({ children }: { children: React.ReactNode }) {
                   variant={pending.variant === "destructive" ? "destructive" : "default"}
                   onClick={() => settle(true)}
                 >
-                  {pending.confirmLabel ?? "Confirm"}
+                  {pending.confirmLabel ?? t("Confirm")}
                 </Button>
               </div>
             </React.Fragment>

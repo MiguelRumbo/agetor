@@ -28,6 +28,8 @@ describe("i18n con idioma español guardado", () => {
       const m = await import("./index.ts?es");
       expect(m.getLocale()).toBe("es");
       expect(m.t("Settings")).toBe("Ajustes");
+      expect(m.t("Confirm")).toBe("Confirmar");
+      expect(m.t("current branch")).toBe("rama actual");
       expect(m.t("Not translated yet")).toBe("Not translated yet");
       expect(m.tColumn("Review")).toBe("En revisión");
     } finally {
