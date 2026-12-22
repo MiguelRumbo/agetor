@@ -172,6 +172,7 @@ import { configureCoreBusy, noteCoreFrame, noteCoreHeartbeat, setCoreHeartbeatCo
 import { CORE_HEARTBEAT_PARAM, isCoreHeartbeatFrame } from "../../shared/core-heartbeat.ts";
 import { opencodeSkipBody } from "./opencode-interactions.ts";
 import { openEventStream } from "./sse-fetch.ts";
+import { t } from "./i18n";
 import { setProviderInfoFetcher } from "./provider-info-cache.ts";
 
 export interface UpdateSnapshot {
@@ -621,6 +622,34 @@ async function claudeExtCall<R extends ClaudeExtRoute>(route: R, call: ClaudeExt
 /** Reads take a signal, so a list nobody looks at any more gives its connection back. */
 export interface ClaudeExtReadOpts {
   signal?: AbortSignal;
+}
+
+/** Set by the first 501 from `/open-external`: this core has no native
+ *  bridge, and it will not grow one while the page lives. */
+let noNativeOpener = false;
+
+/** Open `url` from the webview itself. The scheme check mirrors the one in
+ *  `server.ts`'s `/open-external` and is mandatory here: once the 501 is
+ *  remembered the URL never reaches the core, and it can come from agent or
+ *  third-party text (`javascript:`, `file:`). Throws rather than answering
+ *  `opened: false` because most callers only look at `.catch`. */
+function openInTab(url: string): { opened: boolean; url: string } {
+  if (!/^(https?|mailto):/i.test(url)) {
+    throw new Error("unsupported url scheme (only http, https, mailto)");
+  }
+  if (/^mailto:/i.test(url)) {
+    // Hands off to the mail app without leaving a blank tab behind.
+    window.location.href = url;
+  } else {
+    // Not the "noopener" feature: with it `window.open` always returns null,
+    // and a blocked pop-up could not be told apart. Cut the link right after.
+    const tab = window.open(url, "_blank");
+    if (!tab) {
+      throw new Error(t("The browser blocked the new tab. Allow pop-ups for this page and try again."));
+    }
+    tab.opener = null;
+  }
+  return { opened: true, url };
 }
 
 function j<T>(
@@ -2565,12 +2594,27 @@ export const api = {
    * Open an http(s) or mailto URL in the OS default browser. The webview is
    * sandboxed; `target="_blank"` does nothing, so anchor clicks need to
    * round-trip through the Bun main process to reach `Utils.openExternal`.
+   *
+   * A core with no native bridge (headless, where the UI is a browser tab)
+   * answers 501, and the URL opens as a new tab instead. The first 501 is
+   * remembered and later calls skip the request: the click's permission to
+   * open a tab expires after a few seconds, and with a busy core the first
+   * `await` can use it up.
    */
-  openExternal: (url: string) =>
-    j<{ opened: boolean; url: string }>(`/open-external`, {
-      method: "POST",
-      body: JSON.stringify({ url }),
-    }),
+  openExternal: async (url: string): Promise<{ opened: boolean; url: string }> => {
+    // No `await` may run before this: it must stay inside the click.
+    if (noNativeOpener) return openInTab(url);
+    try {
+      return await j<{ opened: boolean; url: string }>(`/open-external`, {
+        method: "POST",
+        body: JSON.stringify({ url }),
+      });
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 501)) throw e;
+      noNativeOpener = true;
+      return openInTab(url);
+    }
+  },
 
   /** Absolute, TOKEN-LESS URL for an inline thumbnail of a referenced image
    *  path. The route needs the `Authorization` header, which an `<img src>`
