@@ -242,6 +242,7 @@ When iterating on the webview, run `bun run dev:hmr`. When iterating on `src/bun
 Este repositorio es un **fork personal** (`MiguelRumbo/agetor`) que se usa en **Linux**, sin Mac. No se envían PRs al upstream (`alamops/agetor`). Reglas propias del fork:
 
 - **Prioridades:** 1) que compile en Linux, 2) que tenga UI. Romper algo exclusivo de macOS es aceptable: se **documenta** en [`docs/linux-port.md`](docs/linux-port.md) (sección "Lo que se rompe o no aplica en macOS") y no se arregla salvo que afecte a lo que se está trabajando.
+- **Compilar e instalar tras un cambio:** [`docs/guia-linux-fork.md`](docs/guia-linux-fork.md).
 - **Cómo se ejecuta en Linux:** `scripts/linux.sh start` (core compilado + UI en el navegador). Detalle, verificación y problemas conocidos en [`docs/linux-port.md`](docs/linux-port.md).
 - **Ramas:** la rama que crea cada sesión de Claude no recibe el trabajo. Todo cambio va en una **rama aparte** con nombre `<tipo>/<tema>` (`metodo:git-flujo`), y desde ella se abre el PR contra `main` del fork.
 - **Idioma:** el producto está en inglés. La documentación propia del fork (bitácora, ADRs, `docs/linux-port.md`) va en español. El inventario de textos visibles para traducir está en [`docs/traduccion-inventario.md`](docs/traduccion-inventario.md).
