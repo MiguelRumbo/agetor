@@ -7,8 +7,9 @@ export const WINDOWS_BUN_VERSION = "1.4.5";
 /** The oldest Bun the Windows app may bundle; T02 proved the host and `Bun.Terminal` from this version up. */
 export const MIN_WINDOWS_BUN_VERSION = "1.3.14";
 
-/** GitHub Releases' "latest" download URL: where a stable build looks for updates. */
-export const DEFAULT_UPDATE_BASE_URL = "https://github.com/alamops/agetor/releases/latest/download";
+/** GitHub Releases' "latest" download URL: where a stable build looks for updates. This fork's own, never upstream's: the app
+ *  downloads an update by itself, and an upstream one would replace the fork's changes. With no release published it finds none. */
+export const DEFAULT_UPDATE_BASE_URL = "https://github.com/MiguelRumbo/agetor/releases/latest/download";
 
 /** The marker comment the Electrobun patch (patches/electrobun@*.patch) puts in the Windows update script; the packaged app must contain it. */
 export const UPDATE_SCRIPT_MARKER = "agetor-update-wait-by-app-folder";
