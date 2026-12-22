@@ -122,12 +122,12 @@ export function TaskChangesPane({
           ) : (
             <span data-testid="changes-summary">
               <span className="font-medium">
-                {totals.files} file{totals.files === 1 ? "" : "s"} changed
+                {totals.files === 1 ? t("{count} file changed", { count: totals.files }) : t("{count} files changed", { count: totals.files })}
               </span>
               <span className="ml-2 font-mono text-success">+{totals.additions}</span>
               <span className="ml-1 font-mono text-danger">−{totals.deletions}</span>
-              {diff?.base && <span className="ml-2 font-mono text-[10px] text-muted-foreground">vs {diff.base}</span>}
-              {repo && <span className="ml-2 font-mono text-[10px] text-muted-foreground">in {repo}</span>}
+              {diff?.base && <span className="ml-2 font-mono text-[10px] text-muted-foreground">{t("vs {base}", { base: diff.base })}</span>}
+              {repo && <span className="ml-2 font-mono text-[10px] text-muted-foreground">{t("in")}{" "}{repo}</span>}
             </span>
           )}
         </div>
@@ -187,7 +187,7 @@ export function TaskChangesPane({
                     <span>{name}</span>
                   </span>
                   {f.binary ? (
-                    <span className="shrink-0 text-[10px] text-muted-foreground">binary</span>
+                    <span className="shrink-0 text-[10px] text-muted-foreground">{t("binary")}</span>
                   ) : (
                     <span className="shrink-0 font-mono text-[10px]">
                       <span className="text-success">+{f.additions}</span>{" "}

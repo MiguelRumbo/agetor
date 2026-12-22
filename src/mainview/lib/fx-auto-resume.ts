@@ -10,6 +10,7 @@
 import { useEffect, useState } from "react";
 import { fxAutoResumeCountdownText } from "../../shared/fx-recovery.ts";
 import { FX_AUTO_RESUME_MAX, type TaskFxRecovery } from "../../shared/types.ts";
+import { t } from "@/lib/i18n";
 
 /**
  * The one ticking clock behind every countdown in the webview: returns the
@@ -91,11 +92,11 @@ export function fxPausedBadgeTitle(rec: TaskFxRecovery): string {
     : rec.autoResumeStopped === "exhausted"
       ? `auto-resume gave up (${FX_AUTO_RESUME_MAX} attempts)`
       : rec.autoResumeStopped === "cancelled"
-        ? "auto-resume cancelled"
+        ? t("auto-resume cancelled")
         : rec.autoResumeStopped === "disabled"
-          ? "auto-resume disabled in Settings"
+          ? t("auto-resume disabled in Settings")
           : rec.autoResumeStopped === "failed"
-            ? "auto-resume could not start"
-            : "resume from the task panel";
+            ? t("auto-resume could not start")
+            : t("resume from the task panel");
   return rec.message ? `${rec.message} — ${suffix}` : suffix;
 }

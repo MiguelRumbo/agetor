@@ -149,7 +149,7 @@ function Tile({
               previewFailureTitle(previewFailure === "missing" ? "error" : previewFailure, tile.path)
             : tile.path
         }
-        aria-label={`Open ${tile.name}`}
+        aria-label={t("Open {name}", { name: tile.name })}
         onClick={onClick}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -304,8 +304,8 @@ export const SentFilesCard = memo(function SentFilesCard({ call, result, taskId 
           path,
           message:
             action === "open"
-              ? "The OS declined to open this file."
-              : "The OS declined to reveal this file.",
+              ? t("The OS declined to open this file.")
+              : t("The OS declined to reveal this file."),
         });
       }
     } catch (e) {
@@ -379,8 +379,8 @@ export const SentFilesCard = memo(function SentFilesCard({ call, result, taskId 
         <span className="text-xs text-muted-foreground">
           {tiles.length} {tiles.length === 1 ? "file" : "files"}
         </span>
-        {req.display === "attach" && <Pill>attachment</Pill>}
-        {req.status === "proactive" && <Pill>proactive</Pill>}
+        {req.display === "attach" && <Pill>{t("attachment")}</Pill>}
+        {req.status === "proactive" && <Pill>{t("proactive")}</Pill>}
       </div>
 
       {req.caption && <p className="mt-1 whitespace-pre-wrap break-words text-sm">{req.caption}</p>}

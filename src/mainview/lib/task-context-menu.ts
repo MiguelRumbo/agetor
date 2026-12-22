@@ -121,7 +121,7 @@ export function buildTaskContextMenu(task: Task, ctx: { isOpen: boolean }): Task
     }
   }
   if (!archived && !awaiting && !active && !openable && !imported) {
-    entries.push({ action: "start", label: "Run", group: "primary" });
+    entries.push({ action: "start", label: t("Run"), group: "primary" });
   }
   if (stoppable && !archived) {
     entries.push({ action: "stop", label: t("Stop"), group: "primary" });
@@ -141,7 +141,7 @@ export function buildTaskContextMenu(task: Task, ctx: { isOpen: boolean }): Task
     entries.push({ action: "mark-done", label: t("Mark done"), group: "primary" });
   }
   if (!archived && !isStepTask && (task.column === "done" || active)) {
-    entries.push({ action: "archive", label: active ? "Stop & archive…" : "Archive", group: "primary" });
+    entries.push({ action: "archive", label: active ? t("Stop & archive…") : t("Archive"), group: "primary" });
   }
   if (archived && !isStepTask) {
     entries.push({ action: "unarchive", label: t("Unarchive"), group: "primary" });
@@ -163,7 +163,7 @@ export function buildTaskContextMenu(task: Task, ctx: { isOpen: boolean }): Task
       for (const pr of taskPrsOf(repo)) {
         prEntries.push({
           action: "view-repo-pr",
-          label: pr.head ? `View ${repo.name} PR: ${pr.head}` : `View ${repo.name} pull request`,
+          label: pr.head ? t("View {repo} PR: {head}", { repo: repo.name, head: pr.head }) : t("View {repo} pull request", { repo: repo.name }),
           group: "inspect",
           repoName: repo.name,
           prUrl: pr.url,
@@ -174,7 +174,7 @@ export function buildTaskContextMenu(task: Task, ctx: { isOpen: boolean }): Task
     for (const pr of taskPrsOf(task)) {
       prEntries.push({
         action: "view-pr",
-        label: pr.head ? `View PR: ${pr.head}` : "View pull request",
+        label: pr.head ? `${t("View PR")}: ${pr.head}` : t("View pull request"),
         group: "inspect",
         prUrl: pr.url,
       });
@@ -187,7 +187,7 @@ export function buildTaskContextMenu(task: Task, ctx: { isOpen: boolean }): Task
     entries.push({
       action: prEntries[0]!.action,
       id: "view-prs",
-      label: "View pull requests",
+      label: t("View pull requests"),
       group: "inspect",
       children: prEntries,
     });
@@ -216,7 +216,7 @@ export function buildTaskContextMenu(task: Task, ctx: { isOpen: boolean }): Task
       if (repo.branch) {
         entries.push({
           action: "copy-repo-branch",
-          label: `Copy ${repo.name} branch`,
+          label: t("Copy {repo} branch", { repo: repo.name }),
           group: "utility",
           repoName: repo.name,
         });
@@ -224,7 +224,7 @@ export function buildTaskContextMenu(task: Task, ctx: { isOpen: boolean }): Task
       if (repo.worktreePath) {
         entries.push({
           action: "copy-repo-worktree",
-          label: `Copy ${repo.name} worktree path`,
+          label: t("Copy {repo} worktree path", { repo: repo.name }),
           group: "utility",
           repoName: repo.name,
         });

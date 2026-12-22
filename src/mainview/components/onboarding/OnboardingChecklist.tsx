@@ -39,7 +39,7 @@ import {
 import type { AgentKind, Harness, HarnessStatus, Project } from "../../../shared/types.ts";
 import type { AgentProfileStarter } from "@/components/kanban/AgentProfileFormDialog";
 import { AntigravityTermsLink } from "@/components/settings/AntigravitySignInField";
-import { t } from "@/lib/i18n";
+import { t, tColumn } from "@/lib/i18n";
 
 interface Props {
   steps: OnboardingStep[];
@@ -71,12 +71,12 @@ interface Props {
 }
 
 const STEP_LABEL: Record<OnboardingStepId, string> = {
-  harness: "Connect a coding agent",
-  project: "Add a project",
-  agent: "Create an agent",
-  task: "Create your first task",
-  run: "Run it and review",
-  pipeline: "Build a pipeline",
+  harness: t("Connect a coding agent"),
+  project: t("Add a project"),
+  agent: t("Create an agent"),
+  task: t("Create your first task"),
+  run: t("Run it and review"),
+  pipeline: t("Build a pipeline"),
 };
 
 const STEP_ICON: Record<OnboardingStepId, ReactNode> = {
@@ -89,9 +89,9 @@ const STEP_ICON: Record<OnboardingStepId, ReactNode> = {
 };
 
 const GROUP_LABEL: Record<OnboardingGroup, string> = {
-  setup: "Set up",
-  workflow: "Learn the workflow",
-  further: "Go further",
+  setup: t("Set up"),
+  workflow: t("Learn the workflow"),
+  further: t("Go further"),
 };
 
 /** Exact login command per harness kind. Gemini is absent: `gemini` on its
@@ -112,19 +112,19 @@ export const LOGIN_COMMAND: Partial<Record<AgentKind, string>> = {
 export const AGENT_STARTERS: (AgentProfileStarter & { blurb: string })[] = [
   {
     name: "Implementer",
-    blurb: "Builds features and fixes bugs end to end.",
+    blurb: t("Builds features and fixes bugs end to end."),
     instructions:
       "You implement changes end to end. Read the relevant code first, keep the change focused on the task, follow the project's existing conventions, and run the tests and linters before you finish. End with a short summary of what you changed and anything left to do.",
   },
   {
     name: "Reviewer",
-    blurb: "Reads a branch and reports what to fix.",
+    blurb: t("Reads a branch and reports what to fix."),
     instructions:
       "You review code changes. Read the diff against the base branch and look for bugs, missing tests, security problems and unclear code. Don't edit files. Report each finding with the file, the line and a suggested fix, most important first.",
   },
   {
     name: "Planner",
-    blurb: "Turns a request into a step-by-step plan.",
+    blurb: t("Turns a request into a step-by-step plan."),
     instructions:
       "You plan before anyone writes code. Explore the codebase, then write a short plan: the goal, the files to change, the steps in order, and the risks. Don't edit files.",
   },
@@ -187,7 +187,7 @@ function CommandLine({ command, action }: { command: string; action?: ReactNode 
         onClick={() => {
           void Promise.resolve()
             .then(() => navigator.clipboard.writeText(command))
-            .then(() => toast.success("Copied"), () => toast.error("Couldn't copy"));
+            .then(() => toast.success(t("Copied")), () => toast.error(t("Couldn't copy")));
         }}
       >
         <Copy className="size-3.5" />
@@ -198,10 +198,10 @@ function CommandLine({ command, action }: { command: string; action?: ReactNode 
 }
 
 const READINESS_LABEL: Record<HarnessReadiness, string> = {
-  ready: "Ready",
-  signin: "Sign in needed",
-  off: "Turned off",
-  missing: "Not installed",
+  ready: t("Ready"),
+  signin: t("Sign in needed"),
+  off: t("Turned off"),
+  missing: t("Not installed"),
 };
 
 const READINESS_TONE: Record<HarnessReadiness, string> = {
@@ -327,7 +327,7 @@ function HarnessDetail({
     <div className="space-y-3">
       {done && (
         <DoneNote>
-          <span className="font-medium">{readyLabels.join(", ") || "A harness"}</span> {readyLabels.length > 1 ? "are" : "is"}{" "}{t("ready to run tasks.")}
+          <span className="font-medium">{readyLabels.join(", ") || t("A harness")}</span> {readyLabels.length > 1 ? t("are ready to run tasks.") : t("is ready to run tasks.")}
         </DoneNote>
       )}
       {present.length > 0 && <ul className="divide-y divide-border/60 rounded-lg border border-border/70">{present.map(row)}</ul>}
@@ -392,7 +392,7 @@ function ProjectDetail({
                 <span className="truncate text-2xs text-muted-foreground">{p.path}</span>
               </li>
             ))}
-            {projects.length > 4 && <li className="text-2xs text-muted-foreground">and {projects.length - 4} more</li>}
+            {projects.length > 4 && <li className="text-2xs text-muted-foreground">{t("and {count} more", { count: projects.length - 4 })}</li>}
           </ul>
         </DoneNote>
       )}
@@ -512,7 +512,7 @@ function RunDetail({ done, hasTask }: { done: boolean; hasTask: boolean }) {
           <span key={c.name} className="flex items-center gap-1.5">
             <span className="flex items-center gap-1.5 rounded-full border border-border/70 bg-card px-2.5 py-1 text-2xs font-medium text-foreground">
               <span className={cn("size-1.5 rounded-full", c.dot)} />
-              {c.name}
+              {tColumn(c.name)}
             </span>
             {i < RUN_FLOW.length - 1 && <ArrowRight className="size-3 text-muted-foreground" />}
           </span>
@@ -521,19 +521,19 @@ function RunDetail({ done, hasTask }: { done: boolean; hasTask: boolean }) {
       <ul className="space-y-1.5 text-xs text-muted-foreground">
         <li className="flex gap-2">
           <Play className="mt-0.5 size-3.5 shrink-0" />
-          <span>Press <span className="text-foreground">{t("Run")}</span>{" "}{t("on a card. It moves to Running and the agent's work streams live.")}</span>
+          <span>{t("Press")}{" "}<span className="text-foreground">{t("Run")}</span>{" "}{t("on a card. It moves to Running and the agent's work streams live.")}</span>
         </li>
         <li className="flex gap-2">
           <ListChecks className="mt-0.5 size-3.5 shrink-0" />
           <span>
-            {t("Click the card to open its panel:")}{" "}<span className="text-foreground">Conversation</span>,{" "}
-            <span className="text-foreground">Changes</span>, <span className="text-foreground">Terminal</span> and{" "}
-            <span className="text-foreground">Runs</span>{t(". Send follow-ups from the box at the bottom.")}
+            {t("Click the card to open its panel:")}{" "}<span className="text-foreground">{t("Conversation")}</span>,{" "}
+            <span className="text-foreground">{t("Changes")}</span>, <span className="text-foreground">{t("Terminal")}</span>{" "}{t("and")}{" "}
+            <span className="text-foreground">{t("Runs")}</span>{t(". Send follow-ups from the box at the bottom.")}
           </span>
         </li>
         <li className="flex gap-2">
           <Layers className="mt-0.5 size-3.5 shrink-0" />
-          <span>{t("When the agent asks a question or wants a plan approved, the card shows")}{" "}<span className="text-foreground">Waiting for you</span>.</span>
+          <span>{t("When the agent asks a question or wants a plan approved, the card shows")}{" "}<span className="text-foreground">{t("Waiting for you")}</span>.</span>
         </li>
         <li className="flex gap-2">
           <GitPullRequest className="mt-0.5 size-3.5 shrink-0" />
@@ -590,7 +590,7 @@ function PipelineDetail({
           {t("Build a pipeline")}
         </Button>
         <Button size="sm" variant="ghost" onClick={onOpenPipelines}>
-          Open pipelines
+          {t("Open pipelines")}
         </Button>
       </div>
     </div>
@@ -613,21 +613,21 @@ function CompleteDetail({
       icon: <GitPullRequest className="size-4" />,
       title: t("Git workspace"),
       body: t("Browse pull requests and issues, start a task from an issue, and have an agent review a PR or fix its checks."),
-      action: "Open Git",
+      action: t("Open Git"),
       onClick: onOpenGit,
     },
     {
       icon: <Layers className="size-4" />,
       title: t("Account stacks"),
       body: t("Add more accounts per CLI and let Agetor switch when one reaches its limit."),
-      action: "Open harnesses",
+      action: t("Open harnesses"),
       onClick: onOpenSettingsHarnesses,
     },
     {
       icon: <Workflow className="size-4" />,
       title: t("Your pipelines"),
       body: t("Edit steps, add approvals, and follow a run step by step."),
-      action: "Open pipelines",
+      action: t("Open pipelines"),
       onClick: onOpenPipelines,
     },
   ];
@@ -659,24 +659,24 @@ function CompleteDetail({
         ))}
       </div>
       <Button size="sm" onClick={onDismiss}>
-        Finish
+        {t("Finish")}
       </Button>
     </div>
   );
 }
 
 const STEP_LEAD: Record<OnboardingStepId, string> = {
-  harness: "Agetor drives the coding CLIs you already use. You need at least one installed and signed in.",
-  project: "A project is a folder, usually a git repository, where your agents do the work.",
-  agent: "An agent is a reusable teammate: a harness, a model and standing instructions. Pick it for any task, or chain several in a pipeline.",
-  task: "A task is a card on the board. Write it in the New task panel on the left.",
-  run: "Run a task and follow it across the board while the agent works.",
-  pipeline: "A pipeline chains your agents so one task flows from planning to building to review.",
+  harness: t("Agetor drives the coding CLIs you already use. You need at least one installed and signed in."),
+  project: t("A project is a folder, usually a git repository, where your agents do the work."),
+  agent: t("An agent is a reusable teammate: a harness, a model and standing instructions. Pick it for any task, or chain several in a pipeline."),
+  task: t("A task is a card on the board. Write it in the New task panel on the left."),
+  run: t("Run a task and follow it across the board while the agent works."),
+  pipeline: t("A pipeline chains your agents so one task flows from planning to building to review."),
 };
 
 const STEP_OPTIONAL: Partial<Record<OnboardingStepId, string>> = {
-  agent: "Recommended",
-  pipeline: "Optional",
+  agent: t("Recommended"),
+  pipeline: t("Optional"),
 };
 
 function Guide(props: Props & { onCollapse?: () => void }) {
@@ -767,7 +767,7 @@ function Guide(props: Props & { onCollapse?: () => void }) {
           <div className="flex items-center gap-3">
             <ProgressBar done={doneCount} total={steps.length} className="w-40" />
             <span className="text-2xs text-muted-foreground">
-              {doneCount} of {steps.length} done
+              {t("{done} of {total} done", { done: doneCount, total: steps.length })}
             </span>
           </div>
         </div>
@@ -775,7 +775,7 @@ function Guide(props: Props & { onCollapse?: () => void }) {
           {t("Take the tour")}
         </Button>
         {onCollapse && (
-          <Button variant="ghost" size="sm" className="size-8 p-0" title="Collapse" aria-label={t("Collapse the guide")} onClick={onCollapse}>
+          <Button variant="ghost" size="sm" className="size-8 p-0" title={t("Collapse")} aria-label={t("Collapse the guide")} onClick={onCollapse}>
             <ChevronUp className="size-4" />
           </Button>
         )}
@@ -854,7 +854,7 @@ function Guide(props: Props & { onCollapse?: () => void }) {
                     size="sm"
                     onClick={() => setPicked(continueTo ?? null)}
                   >
-                    {continueTo ? `${doneById.get(active) ? "Next" : "Skip for now"}: ${STEP_LABEL[continueTo]}` : t("See what's next")}
+                    {continueTo ? `${doneById.get(active) ? t("Next") : t("Skip for now")}: ${STEP_LABEL[continueTo]}` : t("See what's next")}
                     <ArrowRight className="size-3.5" />
                   </Button>
                 </div>
@@ -905,10 +905,10 @@ export function OnboardingChecklist(props: Props) {
         <div className="flex items-center gap-2">
           <ProgressBar done={doneCount} total={steps.length} className="w-24" />
           <span className="text-2xs text-muted-foreground">
-            {doneCount} of {steps.length}
+            {t("{done} of {total}", { done: doneCount, total: steps.length })}
           </span>
         </div>
-        <div className="hidden items-center gap-1 md:flex" aria-label="Steps">
+        <div className="hidden items-center gap-1 md:flex" aria-label={t("Steps")}>
           {steps.map((step, i) => (
             <span
               key={step.id}

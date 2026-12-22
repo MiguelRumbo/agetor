@@ -490,7 +490,7 @@ export function NewTaskForm({ onSubmit, agents, harnesses, stacks = [], onOpenSe
       {!collapsed && (
         <ResizeHandle
           testId="new-task-panel-resize"
-          label="Resize new task panel"
+          label={t("Resize new task panel")}
           value={width}
           min={NEW_TASK_PANEL_MIN_WIDTH}
           max={Math.max(NEW_TASK_PANEL_MIN_WIDTH, Math.min(NEW_TASK_PANEL_MAX_WIDTH, (typeof window === "undefined" ? 1440 : window.innerWidth) - NEW_TASK_PANEL_MIN_BOARD_WIDTH))}
@@ -528,7 +528,7 @@ export function NewTaskForm({ onSubmit, agents, harnesses, stacks = [], onOpenSe
                 <h2 className="text-sm font-semibold">{t("New task")}</h2>
                 <InfoTip
                   label={t("How these fields fit together")}
-                  text="A task is a unit of agent work. Type, Title and Prompt say what to do. Project, Branch and Isolate say where — with Isolate on, work happens on a fresh branch in a separate worktree, so your checkout stays clean. Pipeline, Agent, Harness, Model and Effort pick which agent runs it; Mode (under More options) starts in Code. Defaults are sensible — a title, a prompt and a project are enough to start."
+                  text={t("A task is a unit of agent work. Type, Title and Prompt say what to do. Project, Branch and Isolate say where — with Isolate on, work happens on a fresh branch in a separate worktree, so your checkout stays clean. Pipeline, Agent, Harness, Model and Effort pick which agent runs it; Mode (under More options) starts in Code. Defaults are sensible — a title, a prompt and a project are enough to start.")}
                 />
               </div>
             </div>
@@ -564,9 +564,7 @@ export function NewTaskForm({ onSubmit, agents, harnesses, stacks = [], onOpenSe
                 startingFolder={workdir || undefined}
                 footer={promptOverage && (
                   <Notice tone="warning">
-                    This prompt is {Math.ceil(promptOverage.bytes / 1024)} KB — {overageLabel}'s
-                    one-shot launch caps prompts at {Math.floor(promptOverage.limit / 1024)} KB. Pick
-                    another harness or trim the prompt.
+                    {t("This prompt is {size} KB — {harness}'s one-shot launch caps prompts at {limit} KB. Pick another harness or trim the prompt.", { size: Math.ceil(promptOverage.bytes / 1024), harness: overageLabel, limit: Math.floor(promptOverage.limit / 1024) })}
                   </Notice>
                 )}
               />

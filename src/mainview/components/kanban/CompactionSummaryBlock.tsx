@@ -19,6 +19,7 @@ import { useExpandOnJump } from "@/lib/use-expand-on-jump";
 import { compactionSummaryBytes } from "../../../shared/compaction.ts";
 import { formatByteSize } from "../../../shared/sent-files.ts";
 import { ASSISTANT_MD_COMPONENTS, MD_URL_TRANSFORM } from "./md-components";
+import { t } from "@/lib/i18n";
 
 export const CompactionSummaryBlock = memo(function CompactionSummaryBlock({
   text,
@@ -50,7 +51,7 @@ export const CompactionSummaryBlock = memo(function CompactionSummaryBlock({
           className={cn("size-3 shrink-0 transition-transform", open && "rotate-90")}
           aria-hidden
         />
-        Compaction summary
+        {t("Compaction summary")}
         <span className="ml-1 font-normal normal-case tracking-normal text-muted-foreground">
           {formatByteSize(compactionSummaryBytes(text))}
         </span>

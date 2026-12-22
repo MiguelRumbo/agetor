@@ -51,7 +51,7 @@ export function TrustCard({
       onResolved(req.id);
     } catch (e) {
       if (!mounted.current) return;
-      setError(e instanceof Error ? e.message : "Failed to send the answer.");
+      setError(e instanceof Error ? e.message : t("Failed to send the answer."));
     } finally {
       if (mounted.current) setBusy(null);
     }
@@ -62,19 +62,19 @@ export function TrustCard({
       className="rounded-md border border-warning/60 bg-card p-3 ring-1 ring-warning/40"
       data-testid="trust-card"
       role="group"
-      aria-label={view.title}
+      aria-label={t(view.title)}
     >
       <div className="mb-2 flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-warning">
         <ShieldQuestion className="size-3.5" aria-hidden />
-        {view.title}
+        {t(view.title)}
       </div>
       <ul className="max-h-48 space-y-1 overflow-auto rounded-md border border-border/40 bg-muted/40 p-2 font-mono text-[11px] leading-snug" data-testid="trust-card-paths">
         {view.paths.map((p) => (
           <li key={p} className="break-all" data-testid="trust-card-path">{p}</li>
         ))}
       </ul>
-      <p className="mt-2 text-[11px] text-muted-foreground">{TRUST_EXPLANATION}</p>
-      <p className="mt-1 text-[11px] text-muted-foreground">{DONT_TRUST_EXPLANATION}</p>
+      <p className="mt-2 text-[11px] text-muted-foreground">{t(TRUST_EXPLANATION)}</p>
+      <p className="mt-1 text-[11px] text-muted-foreground">{t(DONT_TRUST_EXPLANATION)}</p>
       <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
         <Button
           type="button"
@@ -84,7 +84,7 @@ export function TrustCard({
           onClick={() => void answer(view.dontTrustKey)}
           data-testid="trust-card-dont-trust"
         >
-          {busy === view.dontTrustKey ? t("Sending…") : CLAUDE_TRUST_LABEL_DONT_TRUST}
+          {busy === view.dontTrustKey ? t("Sending…") : t(CLAUDE_TRUST_LABEL_DONT_TRUST)}
         </Button>
         <Button
           type="button"
@@ -93,7 +93,7 @@ export function TrustCard({
           onClick={() => void answer(view.trustKey)}
           data-testid="trust-card-trust"
         >
-          {busy === view.trustKey ? t("Sending…") : CLAUDE_TRUST_LABEL_TRUST}
+          {busy === view.trustKey ? t("Sending…") : t(CLAUDE_TRUST_LABEL_TRUST)}
         </Button>
       </div>
       {error && (

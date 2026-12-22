@@ -35,6 +35,7 @@ import { spliceAtSelection, readCaret, restoreCaret } from "@/lib/textarea-inser
 import { unresolvedAtTokens, isSafeClientRelPath, isListedPath, isHandleLikeAtToken } from "@/lib/at-highlight";
 import { multiScopeStatTargets } from "@/lib/at-scope-targets";
 import { findAtTokens } from "../../../shared/at-refs.ts";
+import { t } from "@/lib/i18n";
 
 /** Stable empty set so clearing the on-disk override doesn't churn state
  *  identity (and thus the warning memo) on every effect pass. */
@@ -441,9 +442,9 @@ export function usePromptCapture(opts: {
     error?: string;
   }) => {
     setDropHint(dropHintMessage(result, {
-      partialFolder: "Attached the files — one folder couldn't be attached; use the folder picker.",
-      allFolder: "Couldn't attach the folder — use the folder picker instead.",
-      nothingToAttach: "Nothing to attach — drag a file from Finder, or paste a screenshot.",
+      partialFolder: t("Attached the files — one folder couldn't be attached; use the folder picker."),
+      allFolder: t("Couldn't attach the folder — use the folder picker instead."),
+      nothingToAttach: t("Nothing to attach — drag a file from Finder, or paste a screenshot."),
     }));
   };
 
@@ -712,9 +713,9 @@ export function PromptComposer({
   savedPrompts: savedPromptsProp,
   onManageExtensions,
   rows = 6,
-  placeholder = "What should the agent do? Type / for commands, @ for files.",
-  label = "Prompt",
-  referencesLabel = "Files / Folders",
+  placeholder = t("What should the agent do? Type / for commands, @ for files."),
+  label = t("Prompt"),
+  referencesLabel = t("Files / Folders"),
   startingFolder,
   disabled,
   footer,
@@ -1124,10 +1125,10 @@ export function PromptComposer({
     });
     if (unresolved.length === 0) return null;
     const shown = unresolved.slice(0, 3).map((t) => t.raw).join(", ");
-    const extra = unresolved.length > 3 ? ` and ${unresolved.length - 3} more` : "";
+    const extra = unresolved.length > 3 ? ` ${t("and {count} more", { count: unresolved.length - 3 })}` : "";
     return unresolved.length === 1
-      ? `${shown} doesn't match a project file — it will be sent as plain text, not expanded to a path`
-      : `${unresolved.length} @ references don't match a project file (${shown}${extra}) — they'll be sent as plain text, not expanded to paths`;
+      ? t("{shown} doesn't match a project file — it will be sent as plain text, not expanded to a path", { shown })
+      : t("{count} @ references don't match a project file ({shown}) — they'll be sent as plain text, not expanded to paths", { count: unresolved.length, shown: `${shown}${extra}` });
   }, [unlistedTokens, existsOnDisk, verifiedListed, checkedMissing, projectFiles.truncated]);
 
   // Union in server-verified past-the-cap entries so a truncated scope's

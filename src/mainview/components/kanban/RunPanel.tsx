@@ -320,22 +320,22 @@ export function capabilitiesTaskOf(task: Pick<Task, "id" | "multiRepo" | "reposi
 }
 
 /** Said when a manager command was kept in the box, see `managerSlashOf`. */
-export const ACCOUNTS_LOADING_HINT = "The accounts are still loading. Try again in a moment.";
+export const ACCOUNTS_LOADING_HINT = tr("The accounts are still loading. Try again in a moment.");
 /** Said when the manager was opened and the message kept, because a list that decides could not be read, see `routeManagerSlash`. */
-export const LISTS_UNREAD_HINT = "Nothing was sent: this task's commands or servers could not be read. The message is still here to try again.";
+export const LISTS_UNREAD_HINT = tr("Nothing was sent: this task's commands or servers could not be read. The message is still here to try again.");
 /** Shown while a manager command waits for the lists that decide, see `routeManagerSlash`. */
-export const LOOKING_UP_HINT = "Looking up this command…";
+export const LOOKING_UP_HINT = tr("Looking up this command…");
 /** Said when the lists came and what was pressed was not there any more as it was pressed. */
-export const NOT_DONE_HINT = "Nothing was sent or opened: something changed while the command was looked up. Try again.";
+export const NOT_DONE_HINT = tr("Nothing was sent or opened: something changed while the command was looked up. Try again.");
 
 /** What the manager would have shown for a command, in the words of the note that says it does not (`ownCommandRunNote`). */
 const MANAGER_SCREEN: Record<ManagerTab, string> = {
-  servers: "servers screen",
-  plugins: "plugins screen",
-  skills: "skills screen",
-  permissions: "rules screen",
-  hooks: "hooks screen",
-  account: "account screen",
+  servers: tr("servers screen"),
+  plugins: tr("plugins screen"),
+  skills: tr("skills screen"),
+  permissions: tr("rules screen"),
+  hooks: tr("hooks screen"),
+  account: tr("account screen"),
 };
 
 /**
@@ -344,9 +344,9 @@ const MANAGER_SCREEN: Record<ManagerTab, string> = {
  * Agetor's rules screen."
  */
 export function ownCommandRunNote(cmd: Pick<AvailableCommand, "name" | "source" | "kind">, target: ManagerSlashTarget): string {
-  const whose = cmd.source === "project" ? "this repository's" : cmd.source === "plugin" ? "a plugin's" : "your own";
-  const screen = target.intent === "login" ? "sign-in" : target.intent === "reload" ? "reload of plugins" : MANAGER_SCREEN[target.tab ?? "servers"];
-  return `Runs ${whose} ${cmd.name} ${cmd.kind === "skill" ? "skill" : "command"}, not Agetor's ${screen}.`;
+  const whose = cmd.source === "project" ? tr("this repository's") : cmd.source === "plugin" ? t("a plugin's") : tr("your own");
+  const screen = target.intent === "login" ? t("sign-in") : target.intent === "reload" ? tr("reload of plugins") : MANAGER_SCREEN[target.tab ?? "servers"];
+  return t("Runs {whose} {name} {kind}, not Agetor's {screen}.", { whose, name: cmd.name, kind: cmd.kind === "skill" ? t("skill") : t("command"), screen });
 }
 
 /** A message that runs a command of the task's own instead of opening the manager (`routeManagerSlash`), and what the box says. */
@@ -600,25 +600,25 @@ export function PipelineStripText({
   helper: boolean;
 }) {
   if (state === "missing") {
-    return <>{helper ? "Helper for a pipeline whose task no longer exists" : "Part of a pipeline whose task no longer exists"}</>;
+    return <>{helper ? tr("Helper for a pipeline whose task no longer exists") : tr("Part of a pipeline whose task no longer exists")}</>;
   }
   // The second half: the panel is one instance and resets this state in an
   // effect, so the first render after a task switch still holds the previous
   // task's strip, which must not caption a helper as a step or the reverse.
   if (!state || state === "loading" || state === "error" || (state.kind === "helper") !== helper) {
-    return <>{helper ? "Helper for a pipeline step" : "Part of a pipeline"}</>;
+    return <>{helper ? tr("Helper for a pipeline step") : tr("Part of a pipeline")}</>;
   }
   if (state.kind === "helper") {
     return (
       <>
-        Helper for step <strong className="font-semibold">{state.stepName}</strong> · persona{" "}
+        {t("Helper for step")}{" "}<strong className="font-semibold">{state.stepName}</strong> · {t("persona")}{" "}
         <strong className="font-semibold">{state.personaName}</strong>
       </>
     );
   }
   return (
     <>
-      Part of pipeline <strong className="font-semibold">{state.pipelineName}</strong> · step{" "}
+      {t("Part of pipeline")}{" "}<strong className="font-semibold">{state.pipelineName}</strong> · {t("step")}{" "}
       <strong className="font-semibold">{state.stepName}</strong>
       {state.stepIndex !== null && state.stepTotal > 0 ? ` (${state.stepIndex}/${state.stepTotal})` : null}
     </>
@@ -1784,11 +1784,11 @@ function RunPanelBody({
       const res = await api.rebuildRunEvents(latestRun.id);
       if (currentTaskIdRef.current !== sentTaskId) return;
       if (res.events.length === 0) {
-        setRebuildNote(res.reason ?? "no events found in JSONL");
+        setRebuildNote(res.reason ?? tr("no events found in JSONL"));
         return;
       }
       if (!installRebuild(sessionId, res.events, boundary, res.throughEventId)) {
-        setRebuildNote("New output arrived during the rebuild, so the live stream is shown. Rebuild again once it is quiet.");
+        setRebuildNote(tr("New output arrived during the rebuild, so the live stream is shown. Rebuild again once it is quiet."));
         return;
       }
       // The route byte-budgets the snapshot (newest events first); when it
@@ -1797,12 +1797,12 @@ function RunPanelBody({
       if (res.hasMore) setHasMoreEarlier(true);
       setRebuildNote(
         res.hasMore
-          ? `Loaded the most recent ${res.events.length} events from session JSONL — older history is available via "Load earlier messages".`
-          : `Loaded ${res.events.length} events from session JSONL.`,
+          ? t("Loaded the most recent {count} events from session JSONL — older history is available via \"Load earlier messages\".", { count: res.events.length })
+          : t("Loaded {count} events from session JSONL.", { count: res.events.length }),
       );
     } catch (e) {
       if (currentTaskIdRef.current !== sentTaskId) return;
-      setRebuildNote(`rebuild failed: ${(e as Error).message}`);
+      setRebuildNote(t("rebuild failed: {error}", { error: (e as Error).message }));
     } finally {
       if (currentTaskIdRef.current === sentTaskId) setRebuildBusy(false);
     }
@@ -2680,7 +2680,7 @@ function RunPanelBody({
       if (res.events.length > 0) {
         // Output received during the rebuild may be missing from it: stay on the live stream.
         if (!installRebuild(sessionId, res.events, boundary, res.throughEventId)) return;
-        setRebuildNote(`Loaded ${res.events.length} events from session JSONL.`);
+        setRebuildNote(t("Loaded {count} events from session JSONL.", { count: res.events.length }));
         // The rebuild itself has no DB row ids to page from (JSONL events are
         // synthesized, not persisted `run_events` rows), so this only ever
         // grows the affordance's visibility — it never clobbers an
@@ -3073,11 +3073,11 @@ function RunPanelBody({
       else agents++;
     }
     const parts: string[] = [];
-    if (monitors > 0) parts.push(`${monitors} monitor${monitors > 1 ? "s" : ""}`);
-    if (shells > 0) parts.push(`${shells} shell${shells > 1 ? "s" : ""}`);
-    if (workflows > 0) parts.push(`${workflows} workflow${workflows > 1 ? "s" : ""}`);
-    if (agents > 0) parts.push(`${agents} agent${agents > 1 ? "s" : ""}`);
-    return parts.length > 0 ? `Holding in running — ${parts.join(" · ")} still active` : null;
+    if (monitors > 0) parts.push((monitors > 1 ? t("{count} monitors", { count: monitors }) : t("{count} monitor", { count: monitors })));
+    if (shells > 0) parts.push((shells > 1 ? t("{count} shells", { count: shells }) : t("{count} shell", { count: shells })));
+    if (workflows > 0) parts.push((workflows > 1 ? t("{count} workflows", { count: workflows }) : t("{count} workflow", { count: workflows })));
+    if (agents > 0) parts.push((agents > 1 ? t("{count} agents", { count: agents }) : t("{count} agent", { count: agents })));
+    return parts.length > 0 ? t("Holding in running — {parts} still active", { parts: parts.join(" · ") }) : null;
   }, [activeStream, task.column, interactions.length, runs, subagentList]);
 
   // The run-status RunEventList uses to gate its bottom heartbeat. On a
@@ -4017,7 +4017,7 @@ function RunPanelBody({
     const stepId = task.pipelineStepId;
     const isHelper = task.helperOfTaskId != null;
     const buildInfo = (pipelineName: string, graph: PipelineGraph | null): PipelineStripInfo => {
-      const stepName = graph && stepId ? stepNameById(graph, stepId) : (stepId ?? "this step");
+      const stepName = graph && stepId ? stepNameById(graph, stepId) : (stepId ?? tr("this step"));
       const stepTotal = graph?.steps.length ?? 0;
       let stepIndex: number | null = null;
       if (graph && stepId) {
@@ -4835,7 +4835,7 @@ function RunPanelBody({
     () =>
       scopePrs.map((p, n) => ({
         id: `pr-${n}`,
-        label: p.head ? `View PR: ${p.head}${p.base ? ` → ${p.base}` : ""}` : t("View pull request"),
+        label: p.head ? `${t("View PR")}: ${p.head}${p.base ? ` → ${p.base}` : ""}` : t("View pull request"),
         icon: GitPullRequest,
         onSelect: () => viewPrRef.current(p.url),
       })),
@@ -4942,7 +4942,7 @@ function RunPanelBody({
       }
     } catch (err) {
       if (currentTaskIdRef.current !== taskId) return;
-      setImportedBranchError(err instanceof ApiError ? err.message : "Couldn't switch branch");
+      setImportedBranchError(err instanceof ApiError ? err.message : tr("Couldn't switch branch"));
     } finally {
       if (currentTaskIdRef.current === taskId) setImportedBranchBusy(false);
     }
@@ -4958,7 +4958,7 @@ function RunPanelBody({
       if (currentTaskIdRef.current === taskId) setImportRetryOk(true);
     } catch (err) {
       if (currentTaskIdRef.current !== taskId) return;
-      setImportRetryError(err instanceof ApiError ? err.message : "Couldn't retry the import");
+      setImportRetryError(err instanceof ApiError ? err.message : tr("Couldn't retry the import"));
     } finally {
       if (currentTaskIdRef.current === taskId) setImportRetryBusy(false);
     }
@@ -5058,7 +5058,7 @@ function RunPanelBody({
   /** Says that files whose upload or picker ended after a switch were not attached: the box shown then is another task's. */
   const notAttached = (refs: readonly TaskReference[]): false => {
     const names = refs.map((r) => escapeCapped(refBasename(r.path), 80)).join(", ");
-    if (names) toast.warning(`${names} ${refs.length === 1 ? "was" : "were"} not attached: its task was closed or left in the meantime. Open the task and attach ${refs.length === 1 ? "the file" : "the files"} again.`);
+    if (names) toast.warning(refs.length === 1 ? t("{names} was not attached: its task was closed or left in the meantime. Open the task and attach the file again.", { names }) : t("{names} were not attached: its task was closed or left in the meantime. Open the task and attach the files again.", { names }));
     return false;
   };
   // Which tree the `@` file popover lists/validates against — derived via
@@ -5305,7 +5305,7 @@ function RunPanelBody({
               subpage directly; otherwise (an unrecognized provider URL
               shape) fall back to the plain external link, as before. */}
           {prUrl && scopePrs.length > 1 && (
-            <Tooltip align="end" label={`Open one of the ${scopePrs.length} pull requests created for this task`}>
+            <Tooltip align="end" label={t("Open one of the {count} pull requests created for this task", { count: scopePrs.length })}>
               <Button
                 size="icon"
                 variant="outline"
@@ -5379,13 +5379,13 @@ function RunPanelBody({
           {/* Manual re-check — only once a first fetch has settled, so it
               doesn't appear (and immediately duplicate) the initial load. */}
           {parsedPrUrl && (prStatus != null || prStatusError != null) && (
-            <Tooltip align="end" label={prStatusError ?? "Re-check PR mergeability"}>
+            <Tooltip align="end" label={prStatusError ?? tr("Re-check PR mergeability")}>
               <Button
                 size="icon"
                 variant="ghost"
                 onClick={refreshPrStatus}
                 disabled={prStatusLoading}
-                aria-label={prStatusError ? `Re-check PR status — ${prStatusError}` : "Re-check PR status"}
+                aria-label={prStatusError ? `${t("Re-check PR status")} — ${prStatusError}` : tr("Re-check PR status")}
               >
                 <RefreshCw className="size-4" />
               </Button>
@@ -5406,8 +5406,8 @@ function RunPanelBody({
             label={
               openFolderUnavailable
                 ?? (task.worktreePath
-                  ? `Open the worktree in your file manager: ${task.worktreePath}`
-                  : `Open the project workdir in your file manager: ${task.workdir}`)
+                  ? t("Open the worktree in your file manager: {path}", { path: task.worktreePath })
+                  : t("Open the project workdir in your file manager: {path}", { path: task.workdir }))
             }
           >
             <Button
@@ -5429,7 +5429,7 @@ function RunPanelBody({
                 }).catch((err: unknown) => {
                   // Single tasks stay best-effort and silent; a multi task's
                   // workspace failing to open is worth saying out loud.
-                  if (multiRepo) toast.error(err instanceof Error ? err.message : "Could not open the workspace folder");
+                  if (multiRepo) toast.error(err instanceof Error ? err.message : tr("Could not open the workspace folder"));
                 });
               }}
               aria-label={t("Open working folder")}
@@ -5534,7 +5534,7 @@ function RunPanelBody({
         {multiRepo && (
           // Per-repository selector (issue #291): the diff tabs' sibling for
           // status, PR head/path and new terminal cwd.
-          <div className="mt-1 flex flex-wrap gap-1" role="tablist" aria-label="Repositories">
+          <div className="mt-1 flex flex-wrap gap-1" role="tablist" aria-label={tr("Repositories")}>
             {(task.repositories ?? []).map((r) => {
               // A repository whose checkout or source can't be read (deleted,
               // no longer a git repository) is marked so the user can find
@@ -5578,7 +5578,7 @@ function RunPanelBody({
           >
             {importedSession.kind === "claude-code" && importedBranchMismatch && (
               <p className="text-warning" data-testid="imported-claude-branch">
-                This session was on <span className="font-mono">{importedGitBranch}</span>, folder is on{" "}
+                {t("This session was on")}{" "}<span className="font-mono">{importedGitBranch}</span>, {t("folder is on")}{" "}
                 <span className="font-mono">{folderBranch}</span>.
                 <button
                   type="button"
@@ -5587,7 +5587,7 @@ function RunPanelBody({
                   disabled={importedBranchBusy}
                   onClick={() => { void switchImportedBranch(); }}
                 >
-                  Switch to {importedGitBranch}
+                  {t("Switch to")}{" "}{importedGitBranch}
                 </button>
               </p>
             )}
@@ -5596,14 +5596,14 @@ function RunPanelBody({
             )}
             {importedSession.status === "importing" && (
               <p className="text-muted-foreground">
-                {importedSession.kind === "opencode" ? "OpenCode history is still importing…" : "Importing history…"}
+                {importedSession.kind === "opencode" ? tr("OpenCode history is still importing…") : tr("Importing history…")}
               </p>
             )}
             {importedSession.status === "failed" && !importRetryOk && (
               <p className="text-destructive">
                 {importRetryBusy
-                  ? "Retrying…"
-                  : (importRetryError ?? importedSession.error ?? "Import failed")}
+                  ? tr("Retrying…")
+                  : (importRetryError ?? importedSession.error ?? tr("Import failed"))}
                 <button
                   type="button"
                   className="ml-2 underline disabled:opacity-50"
@@ -5653,7 +5653,7 @@ function RunPanelBody({
               </>
             )}
             {(multiRepo ? activeRepo?.baseRef : task.baseRef) && (
-              <> · <span className="font-mono opacity-70">base {(multiRepo ? activeRepo?.baseRef : task.baseRef)!.slice(0, 7)}</span></>
+              <> · <span className="font-mono opacity-70">{tr("base")}{" "}{(multiRepo ? activeRepo?.baseRef : task.baseRef)!.slice(0, 7)}</span></>
             )}
           </span>
           <SwitchAccountControl
@@ -5715,7 +5715,7 @@ function RunPanelBody({
             // The parent 404'd (L-A10) — there's no run view to open, and
             // App's own vanished-row sync would bounce it straight back.
             disabled={pipelineStrip === "missing"}
-            title={pipelineStrip === "missing" ? "The pipeline task was deleted" : undefined}
+            title={pipelineStrip === "missing" ? tr("The pipeline task was deleted") : undefined}
             onClick={() => {
               // Close first — otherwise the run view opens behind this
               // non-portaled `fixed` <aside> (z-40 > the page views' < 30)
@@ -5980,7 +5980,7 @@ function RunPanelBody({
                 disabled={loadingEarlier}
                 className="h-6 px-2 text-[10px] uppercase tracking-wide text-muted-foreground"
               >
-                {loadingEarlier ? t("Loading…") : "Load earlier messages"}
+                {loadingEarlier ? t("Loading…") : tr("Load earlier messages")}
               </Button>
             </div>
           )}
@@ -6020,10 +6020,10 @@ function RunPanelBody({
                     title={t("Re-parse the latest run's events from claude's on-disk session JSONL. Useful when the stored events were truncated by an older agetor version.")}
                   >
                     {rebuildBusy
-                      ? "Reloading…"
+                      ? tr("Reloading…")
                       : rebuilt
-                        ? `Reload from JSONL (${rebuilt.events.length} events)`
-                        : "Load from session JSONL"}
+                        ? t("Reload from JSONL ({count} events)", { count: rebuilt.events.length })
+                        : tr("Load from session JSONL")}
                   </button>
                 ) : <span />}
                 {rebuildNote && (
@@ -6226,7 +6226,7 @@ function RunPanelBody({
               </Button>
             }
           >
-            Viewing a background agent — read-only. Switch back to Main to send a message.
+            {tr("Viewing a background agent — read-only. Switch back to Main to send a message.")}
           </Notice>
         </div>
       ) : (
@@ -6297,7 +6297,7 @@ function RunPanelBody({
                     disabled={sending || backlogBusy}
                     title={t("Save this message to the backlog to send later — without sending it now.")}
                   >
-                    <BookmarkPlus className="mr-1 size-3.5" aria-hidden /> Save for later
+                    <BookmarkPlus className="mr-1 size-3.5" aria-hidden />{" "}{tr("Save for later")}
                   </Button>
                 )}
                 {/* Commit & push keys on live git state (uncommitted changes or
@@ -6313,9 +6313,9 @@ function RunPanelBody({
                     size="sm"
                     variant="secondary"
                     onClick={() => void sendCommitPush()}
-                    title="Ask the agent to commit the working-tree changes, push the current branch to origin, and reply with the base branch, a link that opens the PR against it, and a PR title and description in copyable code blocks."
+                    title={tr("Ask the agent to commit the working-tree changes, push the current branch to origin, and reply with the base branch, a link that opens the PR against it, and a PR title and description in copyable code blocks.")}
                   >
-                    <GitCommit className="mr-1 size-3.5" aria-hidden /> Commit &amp; push
+                    <GitCommit className="mr-1 size-3.5" aria-hidden />{" "}{tr("Commit & push")}
                   </Button>
                 )}
                 {/* Offered once the branch is pushed and synced with its
@@ -6335,10 +6335,10 @@ function RunPanelBody({
                     variant="secondary"
                     onClick={() => setCreatePrsOpen(true)}
                     disabled={allPrsBusy}
-                    title="Open one pull request per branch that doesn't have one yet. You review each title, description and base branch before anything is created."
+                    title={tr("Open one pull request per branch that doesn't have one yet. You review each title, description and base branch before anything is created.")}
                     data-testid="create-all-prs"
                   >
-                    <GitPullRequest className="mr-1 size-3.5" aria-hidden /> {allPrsBusy ? "Creating PRs…" : "Create all PRs"}
+                    <GitPullRequest className="mr-1 size-3.5" aria-hidden /> {allPrsBusy ? tr("Creating PRs…") : tr("Create all PRs")}
                   </Button>
                 )}
                 {prHead != null && !livePr(scopePrs, [prHead]) && shouldOfferOpenPr(activeGitStatus) && !sending && (
@@ -6347,9 +6347,9 @@ function RunPanelBody({
                     variant="secondary"
                     disabled={chipBusy}
                     onClick={() => void openCreatePrChip()}
-                    title="Create a pull request for this task's branch — prefilled from the agent's proposal and targeting the branch the task started from"
+                    title={tr("Create a pull request for this task's branch — prefilled from the agent's proposal and targeting the branch the task started from")}
                   >
-                    {chipBusy ? <Loader2 className="mr-1 size-3.5 animate-spin" aria-hidden /> : <GitPullRequest className="mr-1 size-3.5" aria-hidden />} Create PR
+                    {chipBusy ? <Loader2 className="mr-1 size-3.5 animate-spin" aria-hidden /> : <GitPullRequest className="mr-1 size-3.5" aria-hidden />}{" "}{tr("Create PR")}
                   </Button>
                 )}
                 {/* Post-PR counterpart to "Open PR" above: offered once the
@@ -6371,17 +6371,17 @@ function RunPanelBody({
                     disabled={!canSend || modalPending || sending || backlogBusy || resolvingConflicts || resolveConflictsSent}
                     title={
                       !canSend
-                        ? "Start the task before asking the agent to resolve conflicts"
+                        ? tr("Start the task before asking the agent to resolve conflicts")
                         : modalPending
-                          ? "Answer the pending prompt before sending another message"
+                          ? tr("Answer the pending prompt before sending another message")
                           : resolveConflictsSent
-                            ? "Already sent — waiting for the agent to pick it up"
+                            ? tr("Already sent — waiting for the agent to pick it up")
                             : sending || backlogBusy || resolvingConflicts
-                              ? "A message is already being sent"
-                              : "Ask the agent to merge the base branch and resolve the reported conflicts"
+                              ? tr("A message is already being sent")
+                              : tr("Ask the agent to merge the base branch and resolve the reported conflicts")
                     }
                   >
-                    <GitMerge className="mr-1 size-3.5" aria-hidden /> {resolveConflictsSent ? "Sent to agent" : "Resolve Conflicts"}
+                    <GitMerge className="mr-1 size-3.5" aria-hidden /> {resolveConflictsSent ? tr("Sent to agent") : tr("Resolve Conflicts")}
                   </Button>
                 )}
               </>
@@ -6451,7 +6451,7 @@ function RunPanelBody({
                   ? t("Open the extensions manager — Enter")
                   : shownOwnRun
                   ? `${shownOwnRun.own} — Enter`
-                  : `${liveRunId ? "Send to the live agent" : "Resume the conversation with this message"} — Enter · Shift+Enter for a new line`}
+                  : `${liveRunId ? tr("Send to the live agent") : tr("Resume the conversation with this message")} — ${t("Enter · Shift+Enter for a new line")}`}
               >
                 <Button
                   onClick={() => void send()}
@@ -6464,7 +6464,7 @@ function RunPanelBody({
                 </Button>
               </Tooltip>
             }
-            textareaAriaLabel="Message"
+            textareaAriaLabel={tr("Message")}
             // The mic sits bottom-right of the box and the history trigger top-
             // right (`inputAdornment`): a 64 px box fits both, and the
             // dictated textarea's own `pr-10` clears them for the text.
@@ -6474,26 +6474,26 @@ function RunPanelBody({
             textareaTestId="send-textarea"
             placeholder={
               modalPending
-                ? "Answer the prompt above — or type a message and Save it for later."
+                ? tr("Answer the prompt above — or type a message and Save it for later.")
                 : claudeCardOpen
                 ? t("Answer the prompt above — a message you send now waits in the queue until you do.")
                 : importedSession?.kind === "opencode" && importedSession.status === "importing"
-                ? "OpenCode history is still importing — type a message and Save it for later."
+                ? tr("OpenCode history is still importing — type a message and Save it for later.")
                 : importedSession?.kind === "opencode" && importedSession.status === "failed"
-                ? "OpenCode history didn't import — retry it above, or type a message and Save it for later."
+                ? tr("OpenCode history didn't import — retry it above, or type a message and Save it for later.")
                 : canSend
                 ? task.column === "running"
-                  ? "Agent is working — your message will be added to the current turn. Type / for commands, @ for files."
+                  ? tr("Agent is working — your message will be added to the current turn. Type / for commands, @ for files.")
                   : task.column === "blocked"
-                    ? "Answer the question, or send any follow-up. Type / for commands, @ for files."
-                    : "Send a message — resumes the conversation in a fresh session. Type / for commands, @ for files."
+                    ? tr("Answer the question, or send any follow-up. Type / for commands, @ for files.")
+                    : tr("Send a message — resumes the conversation in a fresh session. Type / for commands, @ for files.")
                 // `!canSend` covers two states: never run, and "ran but has
                 // no resumable session" (a codex task whose run_id was
                 // cleared — claude falls back to its newest run). Don't
                 // claim "not running yet" in the latter.
                 : runs.length > 0
-                  ? "No live session to send to — save this message for later, or re-run the task."
-                  : "Not running yet — type a message and Save it for later, ready to send once the task runs."
+                  ? tr("No live session to send to — save this message for later, or re-run the task.")
+                  : tr("Not running yet — type a message and Save it for later, ready to send once the task runs.")
             }
             // Typing is allowed in every state the composer renders, even
             // when we can't send: that's the point of "Save for later".
@@ -6592,7 +6592,7 @@ function RunPanelBody({
         open={prMenu !== null}
         x={prMenu?.x ?? 0}
         y={prMenu?.y ?? 0}
-        label="Pull requests"
+        label={tr("Pull requests")}
         testId="run-panel-pr-menu"
         onClose={() => setPrMenu(null)}
         items={prMenuItems}
@@ -6707,7 +6707,7 @@ export function BacklogTray({
         // make every role-based "Cancel" lookup in the panel ambiguous. The
         // hint stays exposed as the description below, and the count is part
         // of the name so screen readers still hear how many drafts are saved.
-        aria-label={`${collapsed ? "Expand" : "Collapse"} backlog, ${items.length} ${items.length === 1 ? "saved message" : "saved messages"}`}
+        aria-label={`${collapsed ? t("Expand backlog") : t("Collapse backlog")}, ${items.length === 1 ? t("{count} saved message", { count: items.length }) : t("{count} saved messages", { count: items.length })}`}
         aria-describedby={hintId}
         // Only when the list is actually rendered: an `aria-controls` pointing
         // at an unmounted id is a dangling reference (same rule as
@@ -6715,7 +6715,7 @@ export function BacklogTray({
         // collapsed anyway — the list is unmounted, not hidden.
         aria-controls={collapsed ? undefined : listId}
         aria-disabled={collapseBlocked || undefined}
-        title={collapseBlocked ? "Save or cancel your edit first" : collapsed ? "Expand backlog" : "Collapse backlog"}
+        title={collapseBlocked ? tr("Save or cancel your edit first") : collapsed ? tr("Expand backlog") : tr("Collapse backlog")}
         className={cn(
           "flex w-full items-center gap-1.5 px-3 pb-1 pt-2 text-left text-[11px] font-medium text-muted-foreground transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
           // No hover affordance while blocked: the header is intentionally
@@ -6734,12 +6734,12 @@ export function BacklogTray({
         <span className="shrink-0 rounded bg-muted px-1 text-[10px]">{items.length}</span>
         <span id={hintId} className="ml-1 min-w-0 truncate font-normal text-muted-foreground/70">
           {collapseBlocked
-            ? "save or cancel your edit first"
+            ? tr("save or cancel your edit first")
             : collapsed
-              ? "saved messages — expand to review"
+              ? tr("saved messages — expand to review")
               : readOnly
-                ? "saved messages — unarchive the task to edit or send"
-                : "saved messages — send when you're ready"}
+                ? tr("saved messages — unarchive the task to edit or send")
+                : tr("saved messages — send when you're ready")}
         </span>
       </button>
       {!collapsed && (
@@ -6949,7 +6949,7 @@ function BacklogItemRow({
       <div className="min-w-0 flex-1">
         <p className="line-clamp-3 whitespace-pre-wrap break-words text-xs text-foreground/90">
           {item.text || (
-            <span className="italic text-muted-foreground">(references only)</span>
+            <span className="italic text-muted-foreground">{tr("(references only)")}</span>
           )}
         </p>
         {item.references.length > 0 && (
@@ -7017,7 +7017,7 @@ function BacklogItemRow({
                 ? t("Open the extensions manager")
                 : canSend
                 ? t("Send now")
-                : "Can't send right now — run the task, or answer the pending prompt first"
+                : tr("Can't send right now — run the task, or answer the pending prompt first")
             }
           >
             <button
@@ -7061,7 +7061,7 @@ export function SubagentTab({ s, selected, onSelect }: { s: Subagent; selected: 
   // redundant label right next to the Terminal glyph below when there's no
   // description to pair it with — prefer a more descriptive fallback for
   // that row kind.
-  const label = s.parentKind === "bg_session" ? "background shell" : (s.agentType ?? "agent");
+  const label = s.parentKind === "bg_session" ? tr("background shell") : (s.agentType ?? tr("agent"));
   // An Antigravity launch has one name, stored as both the type and the
   // description: say it once, not "title · title".
   const detail = s.description === label ? null : s.description;
@@ -7129,7 +7129,7 @@ export function TranscriptContent({ subagent, empty, children }: {
       {!empty && children}
       {silent ? (
         <div className={cn("text-muted-foreground", !empty && "mt-3")} data-testid="subagent-no-output">
-          Antigravity reports no output for a subagent. Its result appears in the Main stream.
+          {tr("Antigravity reports no output for a subagent. Its result appears in the Main stream.")}
         </div>
       ) : (
         empty && <div className="text-muted-foreground">{t("Waiting for the first event…")}</div>
@@ -7204,7 +7204,7 @@ function SubagentTabs({
         )}
       >
         <Bot className="size-3" />
-        Main
+        {tr("Main")}
       </button>
       {shown.map((s) => (
         <SubagentTabItem key={s.id} s={s} selected={active === s.id} onSelect={onSelect} taskId={taskId} />
@@ -7214,9 +7214,9 @@ function SubagentTabs({
           type="button"
           onClick={() => setExpanded((v) => !v)}
           className="shrink-0 rounded-md px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted/40"
-          title={expanded ? "Collapse background-agent tabs" : `Show ${overflow.length} more background agent${overflow.length === 1 ? "" : "s"}`}
+          title={expanded ? tr("Collapse background-agent tabs") : (overflow.length === 1 ? t("Show {count} more background agent", { count: overflow.length }) : t("Show {count} more background agents", { count: overflow.length }))}
         >
-          {expanded ? "Show less" : `+${overflow.length}`}
+          {expanded ? tr("Show less") : `+${overflow.length}`}
         </button>
       )}
     </div>
@@ -7255,7 +7255,7 @@ function ProviderChip({ provider }: { provider: string }) {
   return (
     <span
       className="inline-block max-w-[10rem] truncate align-bottom text-muted-foreground"
-      title="fx provider"
+      title={tr("fx provider")}
       data-testid="fx-provider-chip"
     >
       {provider}
@@ -7271,7 +7271,7 @@ function SessionTitleChip({ title }: { title: string }) {
   return (
     <span
       className="inline-block max-w-[14rem] truncate align-bottom text-muted-foreground"
-      title="fx session title"
+      title={tr("fx session title")}
       data-testid="fx-session-title-chip"
     >
       {title}
@@ -7387,7 +7387,7 @@ function TaskPanelTabs({
           >
             {TASK_PANEL_TAB_LABEL[t]}
             {t === "conversation" && waiting && (
-              <span className="size-1.5 rounded-full bg-warning" data-testid="task-panel-waiting-dot" {...(waitingSaid ? { "aria-hidden": true } : { "aria-label": "waiting for you" })} />
+              <span className="size-1.5 rounded-full bg-warning" data-testid="task-panel-waiting-dot" {...(waitingSaid ? { "aria-hidden": true } : { "aria-label": tr("waiting for you") })} />
             )}
             {t === "changes" && changesDot && (
               <span className="size-1.5 rounded-full bg-warning" aria-label={tr("uncommitted or unpushed work")} />
@@ -7411,7 +7411,7 @@ function RunOriginBadges({ run }: { run: Run }) {
           className="shrink-0 px-1.5 py-0 text-[9px] uppercase text-muted-foreground"
           title={CONTINUATION_BADGE_TITLE}
         >
-          auto
+          {tr("auto")}
         </Badge>
       )}
       {run.origin === "imported" && (
@@ -7481,14 +7481,14 @@ function RunsPane({
                 </Badge>
                 <RunOriginBadges run={r} />
                 <span className={cn("truncate", i > 0 && "text-muted-foreground")}>
-                  Run #{runs.length - i} · {formatTime(r.startedAt)}
+                  {t("Run #{number}", { number: runs.length - i })} · {formatTime(r.startedAt)}
                 </span>
               </span>
               <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] text-muted-foreground">
                 <span>
                   {formatDuration(r)}
                   {r.exitCode !== null && r.exitCode !== 0 && (
-                    <span className="ml-1 text-destructive">exit {r.exitCode}</span>
+                    <span className="ml-1 text-destructive">{t("exit {code}", { code: r.exitCode })}</span>
                   )}
                 </span>
                 {usageByRun?.get(r.id) && <UsageChip usage={usageByRun.get(r.id)!} />}
@@ -8282,7 +8282,7 @@ function PausedRecoveryNotice({
       {autoResume && (
         <div className="flex items-center gap-2">
           <span data-testid="fx-recovery-countdown" className="min-w-0 flex-1">
-            {`Auto-resume in ${countdown} (${autoResume.attempt}/${autoResume.max})`}
+            {t("Auto-resume in {countdown} ({attempt}/{max})", { countdown: countdown ?? "", attempt: autoResume.attempt, max: autoResume.max })}
           </span>
           <Button
             type="button"
@@ -8300,12 +8300,12 @@ function PausedRecoveryNotice({
       {stopped && (
         <span className="text-danger/80">
           {stopped === "exhausted"
-            ? `Auto-resume gave up after ${FX_AUTO_RESUME_MAX} attempts.`
+            ? t("Auto-resume gave up after {max} attempts.", { max: FX_AUTO_RESUME_MAX })
             : stopped === "cancelled"
-              ? "Auto-resume cancelled."
+              ? tr("Auto-resume cancelled.")
               : stopped === "failed"
-                ? "Auto-resume could not start — resume manually."
-                : "Auto-resume disabled in Settings."}
+                ? tr("Auto-resume could not start — resume manually.")
+                : tr("Auto-resume disabled in Settings.")}
         </span>
       )}
     </div>
@@ -8742,7 +8742,7 @@ export const UserMessageBlock = memo(function UserMessageBlock({ text, taskId, p
         {isHandoffReminder && <HandoffReminderBadge />}
         {parsed?.kind === "command-output" ? (
           <>
-            <MachineLabel>command output</MachineLabel>
+            <MachineLabel>{tr("command output")}</MachineLabel>
             <div ref={contentRef} className={collapseClassName}>
               <CommandOutputBody output={parsed.output} />
             </div>
@@ -8751,7 +8751,7 @@ export const UserMessageBlock = memo(function UserMessageBlock({ text, taskId, p
         ) : parsed?.kind === "command" ? (
           <>
             <div className="mb-0.5 text-[9px] font-semibold uppercase tracking-wide text-primary/80">
-              you
+              {tr("you")}
             </div>
             <div className="mb-1 flex flex-wrap items-center gap-1.5">
               <span className="inline-flex items-center gap-1 rounded-md border border-primary/40 bg-primary/15 px-1.5 py-0.5 font-mono text-[11px] font-medium text-primary">
@@ -8769,7 +8769,7 @@ export const UserMessageBlock = memo(function UserMessageBlock({ text, taskId, p
           </>
         ) : parsed?.kind === "tagged" ? (
           <>
-            {hasAuthoredContent(taggedSegments) && <MachineLabel>you</MachineLabel>}
+            {hasAuthoredContent(taggedSegments) && <MachineLabel>{tr("you")}</MachineLabel>}
             <div ref={contentRef} className={collapseClassName}>
               <MessageSegments segments={taggedSegments} />
             </div>
@@ -8778,7 +8778,7 @@ export const UserMessageBlock = memo(function UserMessageBlock({ text, taskId, p
         ) : (
           <>
             <div className="mb-0.5 text-[9px] font-semibold uppercase tracking-wide text-primary/80">
-              you
+              {tr("you")}
             </div>
             <div ref={contentRef} className={collapseClassName}>
               {/* The UN-shortened text plus `pathRoots`: on a step's prompt
@@ -8798,7 +8798,7 @@ export const UserMessageBlock = memo(function UserMessageBlock({ text, taskId, p
             onClick={onToggle}
             className="mt-1 text-[10px] font-medium uppercase tracking-wide text-primary/70 hover:text-primary"
           >
-            {expanded ? "Show less" : "Show more"}
+            {expanded ? tr("Show less") : tr("Show more")}
           </button>
         )}
       </div>
@@ -8927,7 +8927,7 @@ function HarnessStackBanner({
             disabled={runBusy}
             onClick={runNow}
           >
-            <Play className="mr-1 size-3" /> {runBusy ? t("Starting…") : "Run now"}
+            <Play className="mr-1 size-3" /> {runBusy ? t("Starting…") : tr("Run now")}
           </Button>
         )}
         {onOpenSettingsHarnesses && view.openHarnesses && (
@@ -8938,7 +8938,7 @@ function HarnessStackBanner({
             data-testid="harness-stack-open-harnesses"
             onClick={onOpenSettingsHarnesses}
           >
-            Open Harnesses
+            {tr("Open Harnesses")}
           </Button>
         )}
       </div>
@@ -8996,7 +8996,7 @@ export function SwitchAccountControl({
         mergeResult(res.task);
         if (res.status === "switched") {
           const label = harnesses.find((h) => h.id === res.task.agent)?.label ?? res.task.agent;
-          toast.success(`Switched to ${label}`);
+          toast.success(t("Switched to {account}", { account: label }));
         }
       }
     } catch (e) {
@@ -9011,7 +9011,7 @@ export function SwitchAccountControl({
       {scheduled ? (
         <>
           <span className="text-info" data-testid="switch-account-scheduled">
-            Switch scheduled for the end of this turn
+            {tr("Switch scheduled for the end of this turn")}
           </span>
           <Button
             size="sm"
@@ -9021,7 +9021,7 @@ export function SwitchAccountControl({
             disabled={taskBusy !== null}
             onClick={() => void run("cancel")}
           >
-            {taskBusy === "cancel" ? "Cancelling…" : t("Cancel")}
+            {taskBusy === "cancel" ? tr("Cancelling…") : t("Cancel")}
           </Button>
         </>
       ) : (
@@ -9030,11 +9030,11 @@ export function SwitchAccountControl({
           variant="outline"
           className="h-5 px-1.5 text-[10px]"
           data-testid="switch-account-button"
-          title="Move this task to the next account in its stack, keeping the conversation"
+          title={tr("Move this task to the next account in its stack, keeping the conversation")}
           disabled={taskBusy !== null}
           onClick={() => void run("switch")}
         >
-          {taskBusy === "switch" ? "Switching…" : "Switch to next account"}
+          {taskBusy === "switch" ? tr("Switching…") : tr("Switch to next account")}
         </Button>
       )}
     </span>
@@ -9066,11 +9066,11 @@ const StatusDivider = memo(function StatusDivider({ text, testId }: { text: stri
  *  task, a turn typed in the attached terminal, Claude continuing on its own)
  *  isn't stored on the run row — it's named by the run's opening status line
  *  (`CONTINUATION_STATUS_TEXT`) — so the badge stays neutral. */
-const CONTINUATION_BADGE_TITLE = "a turn Agetor didn't send — its first status line says what started it";
+const CONTINUATION_BADGE_TITLE = tr("a turn Agetor didn't send — its first status line says what started it");
 
 /** `origin: "agent"` runs: OpenCode began a turn on the task's session on its
  *  own, with no message from the user (a background task finished, say). */
-const AGENT_ORIGIN_BADGE_TITLE = "OpenCode started this turn itself — you didn't send a message";
+const AGENT_ORIGIN_BADGE_TITLE = tr("OpenCode started this turn itself — you didn't send a message");
 
 const ThinkingBlock = memo(function ThinkingBlock({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
@@ -9086,7 +9086,7 @@ const ThinkingBlock = memo(function ThinkingBlock({ text }: { text: string }) {
         className="flex w-full items-center gap-1 text-left text-[10px] uppercase tracking-wide text-muted-foreground hover:text-foreground"
       >
         <span>{open ? "▼" : "▶"}</span>
-        <span>thinking</span>
+        <span>{tr("thinking")}</span>
       </button>
       <div className="mt-1 whitespace-pre-wrap text-[11px] italic text-muted-foreground">
         {open ? text : preview}
@@ -9183,10 +9183,10 @@ const ToolUseBlock = memo(function ToolUseBlock({
           <span className="ml-2 min-w-0 truncate text-muted-foreground" data-testid="tool-use-title">{call.title}</span>
         )}
         {call.serverSide && (
-          <span className={cn(SECONDARY_BADGE_CLASS, "px-1 py-0 text-[9px] uppercase")}>server</span>
+          <span className={cn(SECONDARY_BADGE_CLASS, "px-1 py-0 text-[9px] uppercase")}>{tr("server")}</span>
         )}
         {summary && <span className="truncate text-muted-foreground">· {summary}</span>}
-        {!expanded && result?.isError && <span className="shrink-0 text-destructive">· error</span>}
+        {!expanded && result?.isError && <span className="shrink-0 text-destructive">{tr("· error")}</span>}
       </button>
       {expanded && (
         <>
@@ -9200,10 +9200,10 @@ const ToolUseBlock = memo(function ToolUseBlock({
           data-testid={cursorAsk ? "cursor-ask-waiting" : undefined}
         >
           {call.name === "AskUserQuestion"
-            ? "Claude is asking — answer it in the card above (its text box takes a note with an option, or your own answer)."
+            ? tr("Claude is asking — answer it in the card above (its text box takes a note with an option, or your own answer).")
             : cursorAsk
               ? cursorFooter
-              : "Claude is waiting for plan approval — use the card above. To reject or request changes, press Stop, then send a message."}
+              : tr("Claude is waiting for plan approval — use the card above. To reject or request changes, press Stop, then send a message.")}
         </div>
       )}
     </div>
@@ -9240,9 +9240,9 @@ const PlanCard = memo(function PlanCard({
       )}
     >
       <ClipboardList className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-      <span className="min-w-0 flex-1 truncate font-medium">{plan.name ?? "Implementation plan"}</span>
+      <span className="min-w-0 flex-1 truncate font-medium">{plan.name ?? tr("Implementation plan")}</span>
       <PlanStatusBadge status={plan.status} />
-      <span className="shrink-0 text-muted-foreground">View plan →</span>
+      <span className="shrink-0 text-muted-foreground">{tr("View plan →")}</span>
     </button>
   );
 });
@@ -9252,7 +9252,7 @@ const ToolResultBlock = memo(function ToolResultBlock({ result }: { result: Pars
   return (
     <div className="rounded-md border border-border/40 bg-muted/20">
       <div className="border-b border-border/30 px-2 py-1 text-[10px] uppercase tracking-wide text-muted-foreground">
-        tool result (orphan)
+        {tr("tool result (orphan)")}
       </div>
       <ToolResultBody result={result} />
     </div>
@@ -9312,7 +9312,7 @@ function ExpandableBlock({
           onClick={() => setOpen((o) => !o)}
           className="mt-0.5 text-[10px] uppercase tracking-wide text-muted-foreground hover:text-foreground"
         >
-          {open ? "Show less" : `Show more (${full.length.toLocaleString()} chars)`}
+          {open ? tr("Show less") : t("Show more ({count} chars)", { count: full.length.toLocaleString() })}
         </button>
       )}
     </div>
@@ -9332,7 +9332,7 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
           <div className="pt-1 text-[10px] text-muted-foreground">{input.description}</div>
         )}
         {input.run_in_background === true && (
-          <Badge variant="secondary" className="mt-1 px-1.5 py-0 text-[9px] uppercase">background</Badge>
+          <Badge variant="secondary" className="mt-1 px-1.5 py-0 text-[9px] uppercase">{tr("background")}</Badge>
         )}
       </div>
     );
@@ -9345,8 +9345,8 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
         <span className="break-all">{target}</span>
         {(typeof offset === "number" || typeof limit === "number") && (
           <span className="ml-2 text-[10px] text-muted-foreground">
-            {typeof offset === "number" ? `from line ${offset}` : ""}
-            {typeof limit === "number" ? ` · ${limit} lines` : ""}
+            {typeof offset === "number" ? t("from line {line}", { line: offset }) : ""}
+            {typeof limit === "number" ? ` · ${t("{count} lines", { count: limit })}` : ""}
           </span>
         )}
       </div>
@@ -9374,7 +9374,7 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
           <ExpandableBlock text={input.content} />
         )}
         {input.replace_all === true && (
-          <Badge variant="secondary" className="mt-1 px-1.5 py-0 text-[9px] uppercase">replace all</Badge>
+          <Badge variant="secondary" className="mt-1 px-1.5 py-0 text-[9px] uppercase">{tr("replace all")}</Badge>
         )}
       </div>
     );
@@ -9382,13 +9382,13 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
   if (name === "Grep" && isRecord(input)) {
     return (
       <div className="space-y-1 px-2 py-1.5">
-        <Field label="pattern">
+        <Field label={tr("pattern")}>
           <code className="rounded bg-muted/40 px-1 font-mono">{String(input.pattern ?? "")}</code>
         </Field>
-        {typeof input.path === "string" && <Field label="in"><span className="font-mono">{input.path}</span></Field>}
+        {typeof input.path === "string" && <Field label={tr("in")}><span className="font-mono">{input.path}</span></Field>}
         {typeof input.glob === "string" && <Field label="glob"><span className="font-mono">{input.glob}</span></Field>}
-        {typeof input.type === "string" && <Field label="type"><span className="font-mono">{input.type}</span></Field>}
-        {typeof input.output_mode === "string" && <Field label="mode"><span className="font-mono">{input.output_mode}</span></Field>}
+        {typeof input.type === "string" && <Field label={tr("type")}><span className="font-mono">{input.type}</span></Field>}
+        {typeof input.output_mode === "string" && <Field label={tr("mode")}><span className="font-mono">{input.output_mode}</span></Field>}
       </div>
     );
   }
@@ -9396,12 +9396,12 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
     return (
       <div className="space-y-1 px-2 py-1.5">
         {typeof input.subagent_type === "string" && (
-          <Field label="subagent">
+          <Field label={tr("subagent")}>
             <Badge variant="secondary" className="px-1.5 py-0 font-mono text-[10px]">{input.subagent_type}</Badge>
           </Field>
         )}
         {typeof input.description === "string" && (
-          <Field label="task"><span className="text-foreground">{input.description}</span></Field>
+          <Field label={tr("task")}><span className="text-foreground">{input.description}</span></Field>
         )}
         {typeof input.prompt === "string" && (
           <ExpandableBlock text={input.prompt} previewLimit={400} />
@@ -9481,11 +9481,11 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
   if (name === "ToolSearch" && isRecord(input)) {
     return (
       <div className="space-y-1 px-2 py-1.5">
-        <Field label="query">
+        <Field label={tr("query")}>
           <code className="rounded bg-muted/40 px-1 font-mono">{String(input.query ?? "")}</code>
         </Field>
         {typeof input.max_results === "number" && (
-          <Field label="max"><span className="font-mono">{input.max_results}</span></Field>
+          <Field label={tr("max")}><span className="font-mono">{input.max_results}</span></Field>
         )}
       </div>
     );
@@ -9504,12 +9504,12 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
             {safeUrl ? (
               <ExternalLink className="font-mono" href={safeUrl}>{safeUrl}</ExternalLink>
             ) : (
-              <span className="font-mono text-muted-foreground" title="non-http(s) URL — rendered as plain text for safety">{rawUrl}</span>
+              <span className="font-mono text-muted-foreground" title={tr("non-http(s) URL — rendered as plain text for safety")}>{rawUrl}</span>
             )}
           </Field>
         )}
         {typeof input.prompt === "string" && (
-          <Field label="prompt"><ExpandableBlock text={input.prompt} previewLimit={240} /></Field>
+          <Field label={tr("prompt")}><ExpandableBlock text={input.prompt} previewLimit={240} /></Field>
         )}
       </div>
     );
@@ -9517,11 +9517,11 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
   if (name === "WebSearch" && isRecord(input)) {
     return (
       <div className="space-y-1 px-2 py-1.5">
-        <Field label="query">
+        <Field label={tr("query")}>
           <code className="rounded bg-muted/40 px-1 font-mono">{String(input.query ?? "")}</code>
         </Field>
         {Array.isArray(input.allowed_domains) && input.allowed_domains.length > 0 && (
-          <Field label="allow">
+          <Field label={tr("allow")}>
             <span className="flex flex-wrap gap-1">
               {(input.allowed_domains as unknown[]).map((d, i) => (
                 <Badge key={i} variant="outline" className="px-1.5 py-0 font-mono text-[10px]">{String(d)}</Badge>
@@ -9530,7 +9530,7 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
           </Field>
         )}
         {Array.isArray(input.blocked_domains) && input.blocked_domains.length > 0 && (
-          <Field label="block">
+          <Field label={tr("block")}>
             <span className="flex flex-wrap gap-1">
               {(input.blocked_domains as unknown[]).map((d, i) => (
                 <Badge key={i} variant="destructive" className="px-1.5 py-0 font-mono text-[10px]">{String(d)}</Badge>
@@ -9552,12 +9552,12 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
     return (
       <div className="space-y-1 px-2 py-1.5">
         {typeof input.skill === "string" && (
-          <Field label="skill">
+          <Field label={tr("skill")}>
             <Badge variant="secondary" className="px-1.5 py-0 font-mono text-[10px]">{input.skill}</Badge>
           </Field>
         )}
         {typeof input.args === "string" && input.args && (
-          <Field label="args"><span className="whitespace-pre-wrap">{truncateString(input.args, 240)}</span></Field>
+          <Field label={tr("args")}><span className="whitespace-pre-wrap">{truncateString(input.args, 240)}</span></Field>
         )}
       </div>
     );
@@ -9613,7 +9613,7 @@ function ToolResultBody({ result, openSignal = 0 }: { result: ParsedToolResult; 
         className="flex w-full items-center gap-1 px-2 py-1 text-left text-[10px] uppercase tracking-wide text-muted-foreground hover:text-foreground"
       >
         <span>{open ? "▼" : "▶"}</span>
-        <span>{result.isError ? "error result" : "result"}</span>
+        <span>{result.isError ? tr("error result") : "result"}</span>
       </button>
       {result.retention?.trimmed === true && (
         <div className="px-2 pb-1 text-[10px] text-muted-foreground" data-testid="tool-result-trimmed">
@@ -9716,7 +9716,7 @@ function formatToolInputSummary(name: string, input: unknown): string {
     const q0 = input.questions[0] as Record<string, unknown>;
     return typeof q0?.question === "string" ? truncateString(q0.question, 80) : `${input.questions.length} question(s)`;
   }
-  if (name === "ExitPlanMode" || name === "createPlanToolCall" || name === "copilot_plan") return "plan ready for approval";
+  if (name === "ExitPlanMode" || name === "createPlanToolCall" || name === "copilot_plan") return tr("plan ready for approval");
   if (name === "TodoWrite" && Array.isArray(input.todos)) {
     const todos = input.todos as Array<Record<string, unknown>>;
     const done = todos.filter((t) => t.status === "completed").length;
@@ -9861,11 +9861,11 @@ function TaskDetails({
       // for (`onTaskFieldsChanged` merges by id, so a task switch mid-request
       // is safe); the panel drops a tab that pointed at the removed repository.
       onTaskFieldsChanged?.(taskId, removalMergeFields(updated));
-      toast.success(`Removed ${repo.name} from this task`, {
-        description: repo.branch ? `Branch ${repo.branch} was kept.` : undefined,
+      toast.success(t("Removed {name} from this task", { name: repo.name }), {
+        description: repo.branch ? t("Branch {branch} was kept.", { branch: repo.branch }) : undefined,
       });
     } catch (e) {
-      toast.error(`Couldn't remove ${repo.name}`, { description: e instanceof Error ? e.message : String(e) });
+      toast.error(t("Couldn't remove {name}", { name: repo.name }), { description: e instanceof Error ? e.message : String(e) });
     } finally {
       setRemovingRepo((cur) => (cur?.taskId === taskId && cur.name === repo.name ? null : cur));
     }
@@ -9891,7 +9891,7 @@ function TaskDetails({
         agentProfile: updated.agentProfile,
       });
     } catch (e) {
-      toast.error("Couldn't detach agent", { description: e instanceof Error ? e.message : String(e) });
+      toast.error(tr("Couldn't detach agent"), { description: e instanceof Error ? e.message : String(e) });
     } finally {
       setDetaching(false);
     }
@@ -10006,7 +10006,7 @@ function TaskDetails({
     const retainedRow = {
       id: retained,
       label: effortLabelFor(retained),
-      hint: `Not in ${harnessLabel}'s discovered effort menu — kept as you chose it.`,
+      hint: t("Not in {harness}'s discovered effort menu — kept as you chose it.", { harness: harnessLabel }),
       unlisted: true,
     };
     const byId = new Map<string, { id: string; label: string; hint?: string; unlisted?: boolean }>(
@@ -10026,7 +10026,7 @@ function TaskDetails({
   );
   const speedNotice = speedNoticeFor(kind, task.model ?? DEFAULT_MODEL[kind], task.speed, modelOptions);
   // Fast is a launch flag: a change to a running task lands on the next spawn.
-  const speedNote = kind === "claude-code" || kind === "codex" ? "Applies on the next run." : undefined;
+  const speedNote = kind === "claude-code" || kind === "codex" ? tr("Applies on the next run.") : undefined;
   useEffect(() => {
     // A profile-bound task's effort is owned by the profile, not this
     // cascade — mutating it here would PATCH a field the profile lock is
@@ -10220,9 +10220,9 @@ function TaskDetails({
             >
               {profileLock
                 ? (agentProfileHintName
-                  ? `Bound to agent "${agentProfileHintName}" — detach to edit.`
-                  : "Bound to an unknown agent — detach to edit.")
-                : "Stop the run to change agent / mode / model / effort."}
+                  ? t("Bound to agent \"{name}\" — detach to edit.", { name: agentProfileHintName })
+                  : tr("Bound to an unknown agent — detach to edit."))
+                : tr("Stop the run to change agent / mode / model / effort.")}
             </p>
           )}
 
@@ -10303,7 +10303,7 @@ function TaskDetails({
                   </div>
                   {switchingAgent && (
                     <span className="shrink-0 text-[10px] text-muted-foreground" data-testid="task-agent-switching">
-                      Switching…
+                      {tr("Switching…")}
                     </span>
                   )}
                 </div>
@@ -10427,7 +10427,7 @@ function TaskDetails({
 
             {multiRepo && (
               <>
-                <dt className="text-muted-foreground">Repositories</dt>
+                <dt className="text-muted-foreground">{tr("Repositories")}</dt>
                 <dd className="min-w-0 space-y-1" data-testid="task-details-repositories">
                   {repositoryDetails(task.repositories ?? [], repoStatusFor).map((d) => {
                     const repo = (task.repositories ?? []).find((r) => r.name === d.name)!;
@@ -10444,7 +10444,7 @@ function TaskDetails({
                       >
                         <div className="flex min-w-0 items-center justify-between gap-2">
                           <span className="min-w-0 truncate font-mono font-medium">{d.name}</span>
-                          <Tooltip align="end" label={removeBlockReason ?? "Detach this repository's checkout and drop it from the task"}>
+                          <Tooltip align="end" label={removeBlockReason ?? tr("Detach this repository's checkout and drop it from the task")}>
                             <Button
                               size="sm"
                               variant="ghost"
@@ -10453,7 +10453,7 @@ function TaskDetails({
                               disabled={removeBlockReason !== null || removingHere}
                               onClick={() => { void removeRepository(repo); }}
                             >
-                              {busy ? "Removing…" : "Remove from task"}
+                              {busy ? tr("Removing…") : tr("Remove from task")}
                             </Button>
                           </Tooltip>
                         </div>
@@ -10466,12 +10466,12 @@ function TaskDetails({
                           {abbreviateHome(d.path, homeDir)}
                         </div>
                         <div className="truncate font-mono">
-                          <span className="text-muted-foreground">branch </span>
+                          <span className="text-muted-foreground">{tr("branch")}{" "}</span>
                           <span className={d.drifted ? "text-warning" : undefined}>{d.branchText ?? "—"}</span>
-                          {d.baseText && <span className="text-muted-foreground"> · base {d.baseText}</span>}
+                          {d.baseText && <span className="text-muted-foreground"> · {t("base")} {d.baseText}</span>}
                         </div>
                         <div className="truncate font-mono" title={d.checkoutCreated ? d.checkoutText : undefined}>
-                          <span className="text-muted-foreground">checkout </span>
+                          <span className="text-muted-foreground">{tr("checkout")}{" "}</span>
                           {d.checkoutCreated
                             ? abbreviateHome(d.checkoutText, homeDir)
                             : <span className="italic text-muted-foreground">{d.checkoutText}</span>}
@@ -10523,7 +10523,7 @@ function TaskDetails({
                       "min-w-0 truncate font-mono",
                       task.branchSource === "existing" ? "text-warning" : undefined,
                     )}
-                    title={task.branchSource === "existing" ? "Commits here won't land on the pull request" : undefined}
+                    title={task.branchSource === "existing" ? tr("Commits here won't land on the pull request") : undefined}
                   >
                     {drift.live}
                   </dd>
@@ -10545,7 +10545,7 @@ function TaskDetails({
                   <details open>
                     <summary className="cursor-pointer text-muted-foreground">
                       <span className="font-mono">({task.references.length})</span>{" "}
-                      files / folders
+                      {tr("files / folders")}
                     </summary>
                     <ul className="mt-1 space-y-0.5">
                       {task.references.map((r) => {
@@ -10702,7 +10702,7 @@ function AgentSelect({
       value={value}
       onChange={(e) => onChange(e.target.value)}
       disabled={disabled}
-      aria-label="Harness account"
+      aria-label={tr("Harness account")}
       className="h-6 text-[11px]"
     >
       {stackOptions
@@ -10711,7 +10711,7 @@ function AgentSelect({
         const status = agents.find((a) => a.harnessId === h.id);
         const available = status?.available ?? true;
         const loggedOut = available && status?.loggedIn === false;
-        const suffix = !available ? " (unavailable)" : loggedOut ? " (not logged in)" : "";
+        const suffix = !available ? ` ${t("(unavailable)")}` : loggedOut ? ` ${t("(not logged in)")}` : "";
         return (
           <option key={h.id} value={h.id}>
             {h.label}{suffix}
@@ -10795,7 +10795,7 @@ export function AskReviewAnswer({ review, qi }: { review: AskAnswerReview; qi: n
       </div>
       {review.note !== undefined && (
         <div className="mt-0.5 whitespace-pre-wrap text-[12px] text-muted-foreground" data-testid={`ask-questions-review-note-${qi}`}>
-          Note: {review.note}
+          {tr("Note:")}{" "}{review.note}
         </div>
       )}
     </>
@@ -10866,10 +10866,10 @@ export function askAnswerReview(
   const picks = d.selected.map(pickLabel);
   if (q.multiSelect === true) {
     const pieces = text ? [...picks, text] : picks;
-    return { lead: pieces.length > 0 ? pieces.join(", ") : "(no answer)" };
+    return { lead: pieces.length > 0 ? pieces.join(", ") : tr("(no answer)") };
   }
   if (picks.length > 0) return text ? { lead: picks.join(", "), note: text } : { lead: picks.join(", ") };
-  return { lead: text || "(no answer)" };
+  return { lead: text || tr("(no answer)") };
 }
 
 /**
@@ -10983,7 +10983,7 @@ export function AskQuestionsCard({
         // card was already resolved), so that is neutral feedback, not an
         // error and no fresh card is coming.
         if (res.delivery === undefined) {
-          toast("This question was already resolved");
+          toast(tr("This question was already resolved"));
         } else {
           toast.error(t("Answer didn't reach {agentName} — resend it from the composer", { agentName }));
         }
@@ -10995,7 +10995,7 @@ export function AskQuestionsCard({
       // was sent on our behalf, so this is neutral feedback, and the card
       // goes away — the request that owns it resolves it on the server.
       if (e instanceof ApiError && e.status === 409) {
-        toast(e.message || "This question is already being answered");
+        toast(e.message || tr("This question is already being answered"));
         onResolved(req.id);
         return;
       }
@@ -11003,13 +11003,13 @@ export function AskQuestionsCard({
       // (an unknown option, text on a field that takes none, an empty answer).
       // The card stays up so the user can fix it.
       if (e instanceof ApiError && e.status === 400 && (form || cursor)) {
-        toast.error(e.message || `${agentName} could not accept this answer`);
+        toast.error(e.message || t("{agentName} could not accept this answer", { agentName }));
         return;
       }
       // The card was settled meanwhile (the turn ended), so there is nothing
       // left to answer.
       if (e instanceof ApiError && e.status === 404 && form) {
-        toast("This question was already resolved");
+        toast(tr("This question was already resolved"));
         onResolved(req.id);
         return;
       }
@@ -11026,20 +11026,20 @@ export function AskQuestionsCard({
       // Only an OpenCode card carries a reason; empty sends no text at all (the
       // route refuses one on an Antigravity card).
       const res = await api.skipAskQuestions(req.id, opencode ? skipReason : undefined);
-      if (!res.ok) toast.error(`Skip didn't reach ${form ? formAgent : "Cursor"}`);
+      if (!res.ok) toast.error(t("Skip didn't reach {agentName}", { agentName: form ? formAgent : "Cursor" }));
       onResolved(req.id);
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
-        toast(e.message || "This question is already being answered");
+        toast(e.message || tr("This question is already being answered"));
         onResolved(req.id);
         return;
       }
       if (e instanceof ApiError && e.status === 400) {
-        toast.error(e.message || "Could not skip");
+        toast.error(e.message || tr("Could not skip"));
         return;
       }
       if (e instanceof ApiError && e.status === 404 && form) {
-        toast("This question was already resolved");
+        toast(tr("This question was already resolved"));
         onResolved(req.id);
         return;
       }
@@ -11050,12 +11050,12 @@ export function AskQuestionsCard({
   };
 
   const heading = phase === "review"
-    ? "Review your answers"
+    ? tr("Review your answers")
     : form
-      ? `${formAgent} is asking`
+      ? t("{agentName} is asking", { agentName: formAgent })
       : cursor
         ? cursorAskCardHeading(req.delivery, req.followupCause)
-        : "Claude is asking";
+        : tr("Claude is asking");
 
   const displayPick = (qi: number, key: string): string =>
     askPickLabel(req.source, req.questions[qi]?.options ?? [], key);
@@ -11080,7 +11080,7 @@ export function AskQuestionsCard({
         </span>
         <span className="font-mono text-[10px] text-muted-foreground">
           {phase === "review"
-            ? "before submitting"
+            ? tr("before submitting")
             : req.questions.length === 1 ? "1 question" : `${req.questions.length} questions`}
         </span>
       </div>
@@ -11103,7 +11103,7 @@ export function AskQuestionsCard({
           <div className="mt-3 flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Button variant="ghost" size="sm" onClick={() => setPhase("answer")} disabled={submitting}>
-                ← Back
+                {tr("← Back")}
               </Button>
               {cursor && (
                 <Button variant="ghost" size="sm" data-testid="ask-questions-skip" onClick={() => void skip()} disabled={submitting}>
@@ -11112,7 +11112,7 @@ export function AskQuestionsCard({
               )}
             </div>
             <Button onClick={() => void submit()} disabled={!canSubmit || submitting} size="sm">
-              {submitting ? "Submitting…" : "Submit answers"}
+              {submitting ? tr("Submitting…") : tr("Submit answers")}
             </Button>
           </div>
         </>
@@ -11157,7 +11157,7 @@ export function AskQuestionsCard({
                   })}
                 </div>
                 {askTakesText(req.source, q) && (() => {
-                  const placeholder = askTextPlaceholder(answers[qi] ?? EMPTY_ASK_DRAFT);
+                  const placeholder = t(askTextPlaceholder(answers[qi] ?? EMPTY_ASK_DRAFT));
                   return (
                     <Textarea
                       value={answers[qi]?.custom ?? ""}
@@ -11263,7 +11263,7 @@ export function TmuxPromptCard({
       await api.answerTmuxPrompt(req.id, key === "__reject__" ? { reject: true } : { key });
       onResolved(req.id);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to send choice.");
+      setError(e instanceof Error ? e.message : tr("Failed to send choice."));
     } finally {
       setSubmitting(null);
     }
@@ -11283,19 +11283,19 @@ export function TmuxPromptCard({
   if (isPlan) {
     const planLabel = (label: string): string => {
       const l = label.toLowerCase();
-      if (/auto/.test(l)) return "Approve — auto-accept edits";
-      if (/manual/.test(l)) return "Approve — review each edit";
-      if (/tell claude/.test(l)) return "Tell Claude what to change";
-      if (/^no\b|refine|keep planning/.test(l)) return "Keep planning (don't proceed)";
+      if (/auto/.test(l)) return tr("Approve — auto-accept edits");
+      if (/manual/.test(l)) return tr("Approve — review each edit");
+      if (/tell claude/.test(l)) return tr("Tell Claude what to change");
+      if (/^no\b|refine|keep planning/.test(l)) return tr("Keep planning (don't proceed)");
       return label;
     };
     return (
       <div className="rounded-md border border-primary/60 bg-card p-3 ring-1 ring-primary/40">
         <div className="mb-2 flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-primary">
-          <ClipboardList className="size-3.5" aria-hidden /> Claude’s plan is ready
+          <ClipboardList className="size-3.5" aria-hidden />{" "}{tr("Claude’s plan is ready")}
         </div>
         <p className="mb-3 text-[12px] text-muted-foreground">
-          Claude finished a plan{planMarkdown ? "" : " (shown above)"} and is ready to execute. How should it proceed?
+          {tr("Claude finished a plan")}{planMarkdown ? "" : ` ${t("(shown above)")}`}{" "}{tr("and is ready to execute. How should it proceed?")}
         </p>
         {planMarkdown && (
           <div className="agetor-md mb-3 max-h-64 overflow-y-auto rounded-md border border-border/40 bg-muted/20 p-2 text-foreground">
@@ -11335,11 +11335,11 @@ export function TmuxPromptCard({
             disabled={submitting !== null}
             className="justify-start"
           >
-            {submitting === "__reject__" ? "Dismissing…" : "Reject — don’t approve"}
+            {submitting === "__reject__" ? tr("Dismissing…") : tr("Reject — don’t approve")}
           </Button>
         </div>
         <p className="mt-2 text-[11px] text-muted-foreground">
-          Rejecting dismisses the plan; then describe your changes in the message box below.
+          {tr("Rejecting dismisses the plan; then describe your changes in the message box below.")}
         </p>
         {error && <p className="mt-2 text-[11px] text-destructive">{error}</p>}
       </div>
@@ -11352,7 +11352,7 @@ export function TmuxPromptCard({
     <div className="rounded-md border border-warning/60 bg-card p-3 ring-1 ring-warning/40">
       <div className="mb-2 flex items-center justify-between">
         <span className="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-warning">
-          <Terminal className="size-3.5" aria-hidden /> Claude is paused on a prompt
+          <Terminal className="size-3.5" aria-hidden />{" "}{tr("Claude is paused on a prompt")}
         </span>
       </div>
       <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border/40 bg-muted/40 p-2 font-mono text-[11px] leading-snug">
@@ -11455,7 +11455,7 @@ function FxPermissionCard({
       await api.answerFxPermission(req.id, opencode ? opencodePermissionBody(optionId, reason) : { optionId });
       onResolved(req.id);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to send the answer.");
+      setError(e instanceof Error ? e.message : tr("Failed to send the answer."));
     } finally {
       setSubmitting(null);
     }
@@ -11472,13 +11472,13 @@ function FxPermissionCard({
       await api.answerFxPermission(req.id, { cancel: true });
       onResolved(req.id);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to dismiss.");
+      setError(e instanceof Error ? e.message : tr("Failed to dismiss."));
     } finally {
       setSubmitting(null);
     }
   };
 
-  const title = req.toolCall.title || req.toolCall.kind || "tool call";
+  const title = req.toolCall.title || req.toolCall.kind || tr("tool call");
 
   return (
     <div
@@ -11492,13 +11492,13 @@ function FxPermissionCard({
           <ShieldAlert className="size-3.5" aria-hidden />{" "}
           {opencode
             ? req.mode === "plan"
-              ? "OpenCode’s Plan agent is requesting permission"
-              : "OpenCode is requesting permission"
+              ? tr("OpenCode’s Plan agent is requesting permission")
+              : tr("OpenCode is requesting permission")
             : antigravity
-              ? "Antigravity asks to do this"
+              ? tr("Antigravity asks to do this")
               : req.harness === "rovo"
                 ? t("Rovo is requesting permission")
-                : "Fx is requesting permission"}
+                : tr("Fx is requesting permission")}
         </span>
         {/* The agetor mode (`auto`/`ask`) that caused this to surface as a
          *  card — `yolo` auto-allows and never reaches here, so an auto-mode
@@ -11556,7 +11556,7 @@ function FxPermissionCard({
          *  with zero options — but if it ever happens, Dismiss is the only
          *  affordance the card offers. */}
         {req.options.length === 0 && (
-          <p className="mr-auto text-[11px] text-muted-foreground">fx offered no options</p>
+          <p className="mr-auto text-[11px] text-muted-foreground">{tr("fx offered no options")}</p>
         )}
         {req.options.map((opt) => {
           const isReject = opt.kind?.startsWith("reject") ?? false;
@@ -11583,7 +11583,7 @@ function FxPermissionCard({
             variant="outline"
             disabled={submitting !== null}
           >
-            {submitting === FX_DISMISS_SUBMIT_KEY ? "Dismissing…" : "Dismiss (reject)"}
+            {submitting === FX_DISMISS_SUBMIT_KEY ? tr("Dismissing…") : tr("Dismiss (reject)")}
           </Button>
         )}
       </div>

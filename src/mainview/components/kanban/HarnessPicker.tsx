@@ -16,10 +16,10 @@ const TONE_CLASS: Record<StatusTone, string> = {
 };
 
 const TONE_LABEL: Record<StatusTone, string> = {
-  ok: "Available",
-  warn: "Not logged in",
-  error: "Unavailable",
-  unknown: "Checking status…",
+  ok: t("Available"),
+  warn: t("Not logged in"),
+  error: t("Unavailable"),
+  unknown: t("Checking status…"),
 };
 
 /** The three-state (plus "checking") dot of a harness row. */

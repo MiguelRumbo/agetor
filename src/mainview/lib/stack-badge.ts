@@ -8,6 +8,7 @@ import {
   type Task,
   type TaskHarnessState,
 } from "../../shared/types.ts";
+import { t } from "./i18n";
 
 /**
  * The state the task-card's stack chip renders.
@@ -171,8 +172,8 @@ export function stackPickerOptions(args: {
     const available = status?.available ?? true;
     const loggedOut = available && status?.loggedIn === false;
     const cooling = activeCooldown(limitStates, member.harnessId, model, now);
-    const coolText = cooling ? ` ⏳ cooling until ${formatResetClock(cooling.exhaustedUntilMs, now)}` : "";
-    const suffix = !available ? " (unavailable)" : loggedOut ? " (not logged in)" : "";
+    const coolText = cooling ? ` ⏳ ${t("cooling until {time}", { time: formatResetClock(cooling.exhaustedUntilMs, now) })}` : "";
+    const suffix = !available ? ` ${t("(unavailable)")}` : loggedOut ? ` ${t("(not logged in)")}` : "";
     return { id: member.harnessId, label: `${label} ${index + 1}/${stack.members.length}${coolText}${suffix}` };
   });
 }

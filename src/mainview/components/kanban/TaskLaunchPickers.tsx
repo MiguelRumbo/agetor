@@ -147,7 +147,7 @@ export function TaskLaunchPickers({
             <p data-testid="launch-pipelines-loading" className="text-2xs text-muted-foreground">{t("Loading pipelines…")}</p>
           ) : pipelinesUnavailable ? (
             <p data-testid="launch-pipelines-error" className="text-2xs text-danger">
-              Couldn't load pipelines {pipelinesError ? `— ${pipelinesError}` : ""}
+              {t("Couldn't load pipelines")}{" "}{pipelinesError ? `— ${pipelinesError}` : ""}
             </p>
           ) : pipelines.length === 0 && pipelineId === null ? (
             <p className="text-2xs text-muted-foreground">{t("No pipelines yet. Create one on the Pipelines page.")}</p>
@@ -175,8 +175,8 @@ export function TaskLaunchPickers({
             </Button>
           </div>
           <p className="text-2xs text-muted-foreground">
-            {selectedPipeline.graph.steps.length} step{selectedPipeline.graph.steps.length === 1 ? "" : "s"}
-            {pipelineStartProfile && <> · starts with {pipelineStartProfile.name}</>}
+            {selectedPipeline.graph.steps.length === 1 ? t("{count} step", { count: 1 }) : t("{count} steps", { count: selectedPipeline.graph.steps.length })}
+            {pipelineStartProfile && <> · {t("starts with {name}", { name: pipelineStartProfile.name })}</>}
           </p>
           {pipelineState === "checking" ? (
             <p data-testid="launch-pipeline-checking" className="text-2xs text-muted-foreground">
@@ -339,7 +339,7 @@ export function TaskLaunchPickers({
   const variantLabel = !modeShown
     ? null
     : primaryMode === "plan"
-      ? "Plan"
+      ? t("Plan")
       : variantsShown && mode !== defaultMode
         ? (modes.find((m) => m.id === mode)?.label ?? mode)
         : null;
@@ -362,7 +362,7 @@ export function TaskLaunchPickers({
         disabled={disabled}
         aria-describedby={fieldDescriptionId(id("variant"))}
       />
-      <FieldDescription>How much the agent asks before it edits files or runs commands. Applies to Code.</FieldDescription>
+      <FieldDescription>{t("How much the agent asks before it edits files or runs commands. Applies to Code.")}</FieldDescription>
     </Field>
   ) : null;
 
@@ -475,8 +475,8 @@ export async function createAndStartTask(input: Parameters<typeof api.createTask
     const rolledBack = await api.deleteTask(created.id).then(() => true, () => false);
     throw new Error(
       rolledBack
-        ? `couldn't start the task: ${detail}`
-        : `task was created but couldn't start (${detail}) — find it on the board and start it manually`,
+        ? t("couldn't start the task: {detail}", { detail })
+        : t("task was created but couldn't start ({detail}) — find it on the board and start it manually", { detail }),
     );
   }
   if (input.pipelineId) void refreshPipelines().catch(() => {});

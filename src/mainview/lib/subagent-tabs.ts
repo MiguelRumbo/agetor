@@ -5,6 +5,7 @@
  * behaviour is validated by testing the logic the component drives.
  */
 import type { Subagent } from "../../shared/types.ts";
+import { t } from "@/lib/i18n";
 
 /** Max tabs rendered before the rest collapse behind a "+N" affordance. */
 export const MAX_VISIBLE_TABS = 6;
@@ -146,7 +147,7 @@ export function canStopSubagentTab(s: Pick<Subagent, "parentKind" | "status" | "
 
 /** The tab Stop button's accessible name: the tab's own label, so two Stop buttons are told apart. */
 export function stopSubagentLabel(s: Pick<Subagent, "parentKind" | "agentType" | "description">): string {
-  const label = s.parentKind === "bg_session" ? "background shell" : (s.agentType ?? "agent");
+  const label = s.parentKind === "bg_session" ? t("background shell") : (s.agentType ?? t("agent"));
   const detail = s.description && s.description !== label ? `: ${s.description}` : "";
-  return `Stop ${label}${detail}`;
+  return t("Stop {name}", { name: `${label}${detail}` });
 }

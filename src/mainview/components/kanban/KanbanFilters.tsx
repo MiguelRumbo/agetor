@@ -118,7 +118,7 @@ export function KanbanFilters({
         values={harnessFilter}
         onChange={onHarnessFilterChange}
         items={harnessItems}
-        emptyLabel="All harnesses"
+        emptyLabel={t("All harnesses")}
         placeholder={t("Search harnesses…")}
         leadingIcon={<Cpu className="size-3.5" />}
         className="w-48 max-w-full"
@@ -161,7 +161,7 @@ export function KanbanFilters({
         values={repoFilter}
         onChange={onRepoFilterChange}
         items={repoItems}
-        emptyLabel="All repos"
+        emptyLabel={t("All repos")}
         placeholder={t("Search projects…")}
         leadingIcon={<Folder className="size-3.5" />}
         className="w-56 max-w-full"
@@ -170,7 +170,7 @@ export function KanbanFilters({
         values={statusFilter}
         onChange={onStatusFilterChange}
         items={statusItems}
-        emptyLabel="All statuses"
+        emptyLabel={t("All statuses")}
         placeholder={t("Search statuses…")}
         leadingIcon={<Tag className="size-3.5" />}
         className="w-48 max-w-full"
@@ -179,7 +179,7 @@ export function KanbanFilters({
         values={typeFilter}
         onChange={onTypeFilterChange}
         items={typeItems}
-        emptyLabel="All types"
+        emptyLabel={t("All types")}
         placeholder={t("Search types…")}
         leadingIcon={<Shapes className="size-3.5" />}
         className="w-44 max-w-full"

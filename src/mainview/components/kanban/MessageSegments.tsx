@@ -146,7 +146,7 @@ export function OpenManagerButton({ taskId, command }: { taskId: string; command
       type="button"
       data-testid="open-claude-ext"
       onClick={open}
-      aria-label={`Open the extensions manager for ${slashCommandWord(command)}`}
+      aria-label={t("Open the extensions manager for {command}", { command: slashCommandWord(command) })}
       className="inline-flex items-center gap-1 rounded-md border border-border px-1.5 py-0.5 text-2xs font-medium text-foreground hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
     >
       <Settings2 className="size-3" aria-hidden />{" "}{t("Open")}
@@ -174,7 +174,7 @@ export function ForkedSkillCard({ launch }: { launch: ForkedSkillLaunch }) {
           className="font-mono text-[10px] text-muted-foreground"
           title={launch.agentId}
         >
-          agent {launch.agentId.slice(0, 8)}
+          {t("agent")}{" "}{launch.agentId.slice(0, 8)}
         </span>
       )}
     </div>
@@ -185,7 +185,7 @@ export function ForkedSkillCard({ launch }: { launch: ForkedSkillLaunch }) {
 export function ShellInputBlock({ command }: { command: string }) {
   return (
     <div data-testid="shell-input-block">
-      <MachineLabel>shell</MachineLabel>
+      <MachineLabel>{t("shell")}</MachineLabel>
       <div className="flex items-start gap-1">
         <Terminal className="mt-0.5 size-3 shrink-0 text-muted-foreground" />
         <span className="whitespace-pre-wrap font-mono text-[11px] text-foreground">
@@ -214,7 +214,7 @@ export function ShellOutputBlock({
   const isError = kind === "stderr";
   return (
     <div data-testid="shell-output-block" data-kind={kind}>
-      <MachineLabel>{isError ? "shell error" : "shell output"}</MachineLabel>
+      <MachineLabel>{isError ? t("shell error") : t("shell output")}</MachineLabel>
       <div
         className={cn(
           "whitespace-pre-wrap font-mono text-[11px]",
@@ -253,7 +253,7 @@ export function AgentInstructionsBlock({ body }: { body: string }) {
           className={cn("size-3 shrink-0 transition-transform", open && "rotate-90")}
           aria-hidden
         />
-        Agent instructions
+        {t("Agent instructions")}
       </button>
       {open && trimmed && (
         <div className="agetor-md px-2 pb-1.5 pt-0.5">
@@ -388,7 +388,7 @@ export function MessageSegments({
   if (segments.length > 0 && visibleSegments.length === 0) {
     return (
       <div data-testid="message-segments">
-        <MachineLabel>shell output</MachineLabel>
+        <MachineLabel>{t("shell output")}</MachineLabel>
         <CommandOutputBody output="" />
       </div>
     );
@@ -410,7 +410,7 @@ export function MessageSegments({
         if (seg.name === "local-command-stdout") {
           return (
             <div key={i}>
-              <MachineLabel>command output</MachineLabel>
+              <MachineLabel>{t("command output")}</MachineLabel>
               <CommandOutputBody output={stripAnsiSgr(seg.body).trim()} />
             </div>
           );

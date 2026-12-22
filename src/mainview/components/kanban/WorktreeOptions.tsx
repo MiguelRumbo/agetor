@@ -246,11 +246,10 @@ export function useWorktreeOptions({
 }
 
 const isolateTitle =
-  "Runs the agent on a dedicated branch off the chosen base, so parallel tasks "
-  + "on the same repo don't collide. No-op when the workdir isn't a git repo.";
+  t("Runs the agent on a dedicated branch off the chosen base, so parallel tasks on the same repo don't collide. No-op when the workdir isn't a git repo.");
 
 const forcedIsolateTitle =
-  "Two or more projects always use worktree isolation: each project gets its own worktree and branch.";
+  t("Two or more projects always use worktree isolation: each project gets its own worktree and branch.");
 
 type Props =
   | {
@@ -449,7 +448,7 @@ function LiveWorktreeOptions({
       )}
       {repos.length > 1 ? (
         <FieldDescription>
-          This name is used in every project, with a `-N` fallback where it is already taken.
+          {t("This name is used in every project, with a `-N` fallback where it is already taken.")}
         </FieldDescription>
       ) : null}
     </Field>
@@ -476,7 +475,7 @@ function LiveWorktreeOptions({
 
       {repos.length === 0 ? (
         <p data-testid="select-projects-empty" className="text-2xs text-muted-foreground">
-          Select a project to choose its branch and worktree options.
+          {t("Select a project to choose its branch and worktree options.")}
         </p>
       ) : (
         // Read-only summary of what the dialog saved: one line per project
@@ -487,7 +486,7 @@ function LiveWorktreeOptions({
           type="button"
           data-testid="selected-branches"
           onClick={() => setSelectOpen(true)}
-          title="Change the branch for each project in Select projects"
+          title={t("Change the branch for each project in Select projects")}
           className="group flex w-full items-center gap-2 rounded-md border border-input bg-background px-3 py-1.5 text-left transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <span className="min-w-0 flex-1 space-y-1">
@@ -521,7 +520,7 @@ function LiveWorktreeOptions({
         disabled={forceIsolate}
         onChange={setIsolate}
         title={forceIsolate ? forcedIsolateTitle : isolateTitle}
-        note={forceIsolate ? "Always on when more than one project is selected." : null}
+        note={forceIsolate ? t("Always on when more than one project is selected.") : null}
       />
 
       {branchNameField ? (renderBranchName ? renderBranchName(branchNameField) : branchNameField) : null}

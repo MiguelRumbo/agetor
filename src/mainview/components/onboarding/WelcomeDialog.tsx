@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
-import { t } from "@/lib/i18n";
+import { t, tColumn } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 interface Props {
@@ -79,8 +79,8 @@ function Highlight({ icon, title, children }: { icon: ReactNode; title: string; 
 
 const BOARD_COLUMNS: { name: string; hint: string; dot: string; card?: string }[] = [
   { name: "Backlog", hint: t("Saved for later"), dot: "bg-muted-foreground" },
-  { name: "Running", hint: t("An agent is working"), dot: "bg-info", card: "Add dark mode" },
-  { name: "Review", hint: t("Done, check the changes"), dot: "bg-warning", card: "Fix login bug" },
+  { name: "Running", hint: t("An agent is working"), dot: "bg-info", card: t("Add dark mode") },
+  { name: "Review", hint: t("Done, check the changes"), dot: "bg-warning", card: t("Fix login bug") },
   { name: "Done", hint: t("You approved it"), dot: "bg-success" },
 ];
 
@@ -91,7 +91,7 @@ function BoardPreview() {
         <div key={c.name} className="flex min-h-[7.5rem] flex-col gap-2 rounded-lg border border-border/70 bg-muted/40 p-2">
           <div className="flex items-center gap-1.5">
             <span className={cn("size-1.5 rounded-full", c.dot)} />
-            <span className="text-2xs font-semibold uppercase tracking-wide text-muted-foreground">{c.name}</span>
+            <span className="text-2xs font-semibold uppercase tracking-wide text-muted-foreground">{tColumn(c.name)}</span>
           </div>
           {c.card && (
             <div className="rounded-md border border-border bg-card px-2 py-1.5 shadow-sm">
@@ -150,7 +150,7 @@ function slides(readyHarnessLabels: string[]): Slide[] {
           <div className="flex items-center gap-2 rounded-lg border border-dashed border-border/70 p-3 text-xs text-muted-foreground">
             <Layers className="size-4 shrink-0" />
             <span>
-              {t("Harness")}{" "}<ArrowRight className="inline size-3" />{" "}{t("Agent")}{" "}<ArrowRight className="inline size-3" /> Task{" "}
+              {t("Harness")}{" "}<ArrowRight className="inline size-3" />{" "}{t("Agent")}{" "}<ArrowRight className="inline size-3" />{" "}{t("Task")}{" "}
               <ArrowRight className="inline size-3" />{" "}{t("Pipeline")}
             </span>
           </div>
@@ -174,7 +174,7 @@ function slides(readyHarnessLabels: string[]): Slide[] {
             <li className="flex gap-2">
               <Sparkles className="mt-0.5 size-3.5 shrink-0" />
               <span>
-                {t("A card that needs an answer or an approval glows and shows")}{" "}<span className="text-foreground">Waiting for you</span>.
+                {t("A card that needs an answer or an approval glows and shows")}{" "}<span className="text-foreground">{t("Waiting for you")}</span>.
               </span>
             </li>
           </ul>
@@ -192,14 +192,14 @@ function slides(readyHarnessLabels: string[]): Slide[] {
               label: t("Connect a coding agent"),
               note:
                 readyHarnessLabels.length > 0
-                  ? `Found and ready: ${readyHarnessLabels.join(", ")}`
-                  : "Install or sign in to Claude Code, Codex, Cursor…",
+                  ? t("Found and ready: {names}", { names: readyHarnessLabels.join(", ") })
+                  : t("Install or sign in to Claude Code, Codex, Cursor…"),
               done: readyHarnessLabels.length > 0,
             },
-            { label: "Add a project", note: "Pick a folder or clone a repository" },
-            { label: t("Create an agent"), note: "Start from an idea like Reviewer or Planner" },
-            { label: t("Run your first task"), note: "And watch it move across the board" },
-            { label: t("Build a pipeline"), note: "Chain your agents into one flow" },
+            { label: t("Add a project"), note: t("Pick a folder or clone a repository") },
+            { label: t("Create an agent"), note: t("Start from an idea like Reviewer or Planner") },
+            { label: t("Run your first task"), note: t("And watch it move across the board") },
+            { label: t("Build a pipeline"), note: t("Chain your agents into one flow") },
           ].map((item, i) => (
             <li key={item.label} className="flex items-center gap-3 rounded-lg border border-border/70 px-3 py-2">
               {item.done ? (
@@ -267,7 +267,7 @@ export function WelcomeDialog({ open, onAcknowledge, onSkip, variant = "first-ru
           <div className="flex items-center gap-2 text-2xs font-medium uppercase tracking-wide text-muted-foreground">
             <CheckCircle2 className="size-3.5 text-primary" />
             <span>
-              {index + 1} of {all.length}
+              {t("{done} of {total}", { done: index + 1, total: all.length })}
             </span>
           </div>
           <h2 id="onboarding-welcome-title" className="mt-2 text-xl font-semibold tracking-tight text-foreground">
@@ -296,7 +296,7 @@ export function WelcomeDialog({ open, onAcknowledge, onSkip, variant = "first-ru
                   type="button"
                   role="tab"
                   aria-selected={i === index}
-                  aria-label={`Slide ${i + 1}: ${s.title}`}
+                  aria-label={t("Slide {number}: {title}", { number: i + 1, title: s.title })}
                   onClick={() => setIndex(i)}
                   className={cn(
                     "h-1.5 rounded-full transition-all",

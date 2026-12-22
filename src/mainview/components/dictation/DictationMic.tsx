@@ -160,9 +160,9 @@ export const SPACE_TO_TALK = "Space to talk";
 export function dictationPlaceholder(placeholder: string | undefined, editable: boolean): string | undefined {
   if (!editable) return placeholder;
   const p = placeholder?.trimEnd() ?? "";
-  if (p === "") return `Press ${SPACE_TO_TALK}`;
-  if (p.includes("\n")) return `${p}\n${SPACE_TO_TALK}`;
-  return `${p} · ${SPACE_TO_TALK}`;
+  if (p === "") return t("Press {hint}", { hint: t(SPACE_TO_TALK) });
+  if (p.includes("\n")) return `${p}\n${t(SPACE_TO_TALK)}`;
+  return `${p} · ${t(SPACE_TO_TALK)}`;
 }
 
 export function useDictationAvailable(): boolean {

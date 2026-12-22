@@ -81,7 +81,7 @@ function TaskCardImpl({ task, homeDir, stacks = [], limitStates = [], onStart, o
     disabled: archived,
     // A group, not dnd-kit's default `role="button"`: the card contains
     // buttons.
-    attributes: { role: "group", roleDescription: "draggable task", tabIndex: 0 },
+    attributes: { role: "group", roleDescription: t("draggable task"), tabIndex: 0 },
   });
   // One stable callback ref for both dnd-kit nodes: an inline arrow would be
   // re-attached (null, then the node) on every render and make dnd-kit's

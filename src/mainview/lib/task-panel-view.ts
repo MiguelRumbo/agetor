@@ -5,6 +5,7 @@
  */
 import { escapeCapped } from "../../shared/terminal-text.ts";
 import type { ColumnId, DiffFile, RunStatus, TaskGitStatus } from "../../shared/types.ts";
+import { t } from "@/lib/i18n";
 
 /** What the header's status pill says. */
 export type TaskPanelStatusKind =
@@ -50,25 +51,25 @@ export interface TaskPanelStatusInput {
  */
 export function taskPanelStatus(input: TaskPanelStatusInput): TaskPanelStatus {
   const { column, archived, pendingInteractions, canControl, latestRun } = input;
-  if (archived) return { kind: "archived", label: "Archived", tone: "muted", since: null };
+  if (archived) return { kind: "archived", label: t("Archived"), tone: "muted", since: null };
   if (pendingInteractions > 0) {
-    return { kind: "waiting", label: "Waiting for you", tone: "warning", since: null };
+    return { kind: "waiting", label: t("Waiting for you"), tone: "warning", since: null };
   }
   if (canControl || column === "running") {
     const since = latestRun?.status === "running" ? latestRun.startedAt : null;
-    return { kind: "running", label: "Running", tone: "info", since };
+    return { kind: "running", label: t("Running"), tone: "info", since };
   }
-  if (column === "blocked") return { kind: "blocked", label: "Blocked", tone: "warning", since: null };
-  if (column === "review") return { kind: "review", label: "Ready for review", tone: "success", since: null };
-  if (column === "done") return { kind: "done", label: "Done", tone: "success", since: null };
+  if (column === "blocked") return { kind: "blocked", label: t("Blocked"), tone: "warning", since: null };
+  if (column === "review") return { kind: "review", label: t("Ready for review"), tone: "success", since: null };
+  if (column === "done") return { kind: "done", label: t("Done"), tone: "success", since: null };
   if (latestRun?.status === "failed" || latestRun?.status === "orphaned") {
-    return { kind: "failed", label: "Last run failed", tone: "danger", since: null };
+    return { kind: "failed", label: t("Last run failed"), tone: "danger", since: null };
   }
   if (latestRun?.status === "cancelled") {
-    return { kind: "stopped", label: "Stopped", tone: "muted", since: null };
+    return { kind: "stopped", label: t("Stopped"), tone: "muted", since: null };
   }
-  if (column === "backlog") return { kind: "backlog", label: latestRun ? "Backlog" : "Not started", tone: "muted", since: null };
-  return { kind: "ready", label: latestRun ? "Ready" : "Ready to run", tone: "muted", since: null };
+  if (column === "backlog") return { kind: "backlog", label: latestRun ? t("Backlog") : t("Not started"), tone: "muted", since: null };
+  return { kind: "ready", label: latestRun ? t("Ready") : t("Ready to run"), tone: "muted", since: null };
 }
 
 /** `3m 12s`, `1h 04m`, `45s`. Negative or non-finite input reads `0s`. */
@@ -87,11 +88,11 @@ export const TASK_PANEL_TABS = ["conversation", "changes", "terminal", "runs", "
 export type TaskPanelTab = (typeof TASK_PANEL_TABS)[number];
 
 export const TASK_PANEL_TAB_LABEL: Record<TaskPanelTab, string> = {
-  conversation: "Conversation",
-  changes: "Changes",
-  terminal: "Terminal",
-  runs: "Runs",
-  details: "Details",
+  conversation: t("Conversation"),
+  changes: t("Changes"),
+  terminal: t("Terminal"),
+  runs: t("Runs"),
+  details: t("Details"),
 };
 
 /** The tab after (`+1`) or before (`-1`) `tab`, wrapping, for arrow-key moves
@@ -126,12 +127,12 @@ export function diffTotals(files: readonly Pick<DiffFile, "additions" | "deletio
 export function gitStateLines(status: Pick<TaskGitStatus, "ignored" | "hasChanges" | "ahead" | "hasUpstream" | "remoteSynced"> | null): string[] {
   if (!status || status.ignored) return [];
   const lines: string[] = [];
-  lines.push(status.hasChanges ? "Uncommitted changes in the working folder" : "No uncommitted changes");
+  lines.push(status.hasChanges ? t("Uncommitted changes in the working folder") : t("No uncommitted changes"));
   if (status.ahead > 0) {
-    lines.push(`${status.ahead} commit${status.ahead === 1 ? "" : "s"} not pushed yet`);
+    lines.push((status.ahead === 1 ? t("{count} commit not pushed yet", { count: status.ahead }) : t("{count} commits not pushed yet", { count: status.ahead })));
   }
-  if (!status.hasUpstream) lines.push("Branch not pushed to the remote");
-  else if (status.remoteSynced) lines.push("No local commits left to push");
+  if (!status.hasUpstream) lines.push(t("Branch not pushed to the remote"));
+  else if (status.remoteSynced) lines.push(t("No local commits left to push"));
   return lines;
 }
 
@@ -141,15 +142,15 @@ export function interactionAsk(
   isPlanPrompt: (paneText: string) => boolean,
 ): string {
   if (items.length === 0) return "";
-  if (items.length > 1) return `The agent is waiting on ${items.length} answers from you`;
+  if (items.length > 1) return t("The agent is waiting on {count} answers from you", { count: items.length });
   const it = items[0]!;
   switch (it.kind) {
     case "ask_questions":
-      return "The agent asked you a question";
+      return t("The agent asked you a question");
     case "fx_permission":
-      return "The agent needs your permission to continue";
+      return t("The agent needs your permission to continue");
     case "tmux_prompt":
-      return isPlanPrompt(it.paneText) ? "The agent wrote a plan for you to approve" : "The agent needs your answer to continue";
+      return isPlanPrompt(it.paneText) ? t("The agent wrote a plan for you to approve") : t("The agent needs your answer to continue");
   }
 }
 
@@ -157,6 +158,6 @@ export function interactionAsk(
  *  have no card. A server's name is the server's own text, so it is escaped. */
 export function extensionAsk(servers: readonly string[]): string {
   if (servers.length === 0) return "";
-  if (servers.length > 1) return `MCP servers are waiting on ${servers.length} answers from you`;
-  return `The MCP server “${escapeCapped(servers[0]!, 60)}” is waiting on your answer`;
+  if (servers.length > 1) return t("MCP servers are waiting on {count} answers from you", { count: servers.length });
+  return t("The MCP server “{name}” is waiting on your answer", { name: escapeCapped(servers[0]!, 60) });
 }

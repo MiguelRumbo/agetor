@@ -179,10 +179,10 @@ function ErrorToast({ error, onDismiss }: { error: string | null; onDismiss: () 
  *  is visible (see `Column`'s `emptyHint` prop). Review/done intentionally
  *  have no entry — an empty Review/Done column needs no explanation. */
 const EMPTY_COLUMN_HINT: Partial<Record<ColumnId, string>> = {
-  backlog: "Ideas you haven't queued yet",
-  ready: "Tasks return here when a run needs another go",
-  running: "Agents working right now",
-  blocked: "Needs your attention",
+  backlog: tr("Ideas you haven't queued yet"),
+  ready: tr("Tasks return here when a run needs another go"),
+  running: tr("Agents working right now"),
+  blocked: tr("Needs your attention"),
 };
 
 /** One icon per `TaskMenuAction`, for the task context menu built from
@@ -465,7 +465,7 @@ function AppInner() {
       void confirm({
         title: tr("Discard unsaved pipeline changes?"),
         confirmLabel: tr("Discard"),
-        cancelLabel: "Keep editing",
+        cancelLabel: tr("Keep editing"),
         variant: "destructive",
       }).then((ok) => {
         if (!ok) return;
@@ -1119,7 +1119,7 @@ function AppInner() {
     }
     const v = viewRef.current;
     if (v.kind === "pipeline-run" && vanished(v.taskId)) {
-      toast("That pipeline task no longer exists — back to the board.");
+      toast(tr("That pipeline task no longer exists — back to the board."));
       navigate({ kind: "board" });
     }
   }, [tasks, selected, navigate]);
@@ -1253,7 +1253,7 @@ function AppInner() {
     const parent = tasksRef.current.find((t) => t.id === parentId);
     toastPending({
       taskId: parentId,
-      title: parent?.title || `Pipeline ${parentId.slice(0, 7)}`,
+      title: parent?.title || tr("Pipeline {id}", { id: parentId.slice(0, 7) }),
       subtitle: tr("Pipeline needs you"),
       isSelected:
         parentId === selectedIdRef.current
@@ -1272,7 +1272,7 @@ function AppInner() {
     const parent = tasksRef.current.find((t) => t.id === parentId);
     toastPipelineReview({
       taskId: parentId,
-      title: parent?.title || `Pipeline ${parentId.slice(0, 7)}`,
+      title: parent?.title || tr("Pipeline {id}", { id: parentId.slice(0, 7) }),
       subtitle: humanReviewSubtitle(pendingGates),
       isSelected:
         parentId === selectedIdRef.current
@@ -1431,7 +1431,7 @@ function AppInner() {
       }
       if (ev.type === "claude_sessions_found") {
         const n = ev.count;
-        toast(`${n} Claude Code session${n === 1 ? "" : "s"} found outside Agetor — Review`, {
+        toast((n === 1 ? tr("{count} Claude Code session found outside Agetor — Review", { count: n }) : tr("{count} Claude Code sessions found outside Agetor — Review", { count: n })), {
           action: { label: tr("Review"), onClick: () => setImportSessionsOpen(true) },
         });
         return;
@@ -1651,7 +1651,7 @@ function AppInner() {
       // Resolve a display title from the latest tasks snapshot; fall back to
       // a short id slice if the row hasn't been polled in yet.
       const task = tasksRef.current.find((t) => t.id === ev.taskId);
-      const title = task?.title || `Task ${ev.taskId.slice(0, 7)}`;
+      const title = task?.title || tr("Task {id}", { id: ev.taskId.slice(0, 7) });
       const subtitle = task?.agent;
       const onOpen = () => {
         const fresh = tasksRef.current.find((t) => t.id === ev.taskId);
@@ -1680,7 +1680,7 @@ function AppInner() {
             const parent = tasksRef.current.find((t) => t.id === stepParentId);
             return {
               taskId: stepParentId,
-              title: parent?.title || stepParentTitleOf(ev) || `Pipeline ${stepParentId.slice(0, 7)}`,
+              title: parent?.title || stepParentTitleOf(ev) || tr("Pipeline {id}", { id: stepParentId.slice(0, 7) }),
               subtitle: stepSubtitle(task, parent),
               isSelected: viewingTask(stepParentId),
               isFocused,
@@ -1804,7 +1804,7 @@ function AppInner() {
               isSelected,
               isFocused,
               onOpen,
-              reason: ev.status === "orphaned" ? "agetor restarted while running" : undefined,
+              reason: ev.status === "orphaned" ? tr("agetor restarted while running") : undefined,
             });
           }
         }
@@ -2344,7 +2344,7 @@ function AppInner() {
     // Done buttons perform. Every other drop stays refused — an optimistic
     // flip would 409 and snap back (L-A4).
     if (t.pipelineId && !(col === "done" && t.pipelineRun?.status === "done")) {
-      toast("This pipeline task's column is managed by its run.");
+      toast(tr("This pipeline task's column is managed by its run."));
       return;
     }
     setTasks((cur) => cur.map((x) => (x.id === id ? { ...x, column: col } : x)));
@@ -2381,7 +2381,7 @@ function AppInner() {
     if (!branchBefore || !list) return;
     const after = list.find((t) => t.id === taskId);
     if (after?.branch && after.branch !== branchBefore) {
-      toast(`Branch changed to “${after.branch}” — “${branchBefore}” was already taken.`);
+      toast(tr("Branch changed to “{branch}” — “{previous}” was already taken.", { branch: after.branch, previous: branchBefore ?? "" }));
     }
   }, [refresh]);
 
@@ -2431,7 +2431,7 @@ function AppInner() {
     void confirm({
       title: tr("Stop this pipeline?"),
       description: tr("Live steps will be cancelled and the pending review dismissed. History is kept."),
-      confirmLabel: "Stop",
+      confirmLabel: tr("Stop"),
       variant: "destructive",
     }).then((ok) => {
       if (ok) void cancel(t);
@@ -2466,9 +2466,9 @@ function AppInner() {
     const active = t.column === "running" || t.column === "blocked";
     if (active) {
       const ok = await confirm({
-        title: `Archive "${t.title}"?`,
+        title: tr("Archive \"{title}\"?", { title: t.title }),
         description:
-          "An agent is still working on this task. Archiving will stop it.",
+          tr("An agent is still working on this task. Archiving will stop it."),
         confirmLabel: tr("Stop & archive"),
         variant: "destructive",
       });
@@ -2490,9 +2490,9 @@ function AppInner() {
         if (!(e instanceof ApiError && e.status === 409 && isArchiveUncommittedChanges(e.body))) throw e;
         setArchivedAt(t.archivedAt);
         const ok = await confirm({
-          title: `Discard uncommitted changes in "${t.title}"?`,
+          title: tr("Discard uncommitted changes in \"{title}\"?", { title: t.title }),
           description: describeArchiveUncommittedChanges(e.body.repositories),
-          confirmLabel: "Discard & archive",
+          confirmLabel: tr("Discard & archive"),
           variant: "destructive",
         });
         if (!ok) {
@@ -2536,13 +2536,13 @@ function AppInner() {
     // repository's own branch (and drifted checkout) instead of an empty `()`.
     const multiFallback = isMultiRepoTask(t) ? multiRepoDeleteFallback(t.repositories ?? []) : null;
     const ok = await confirm({
-      title: `Delete "${t.title}"?`,
+      title: tr("Delete \"{title}\"?", { title: t.title }),
       description: (
         <>
-          The task and its run history will be removed.
+          {tr("The task and its run history will be removed.")}
           {t.worktreePath && preview && preview.branches.length > 0 && (
             <>
-              {" "}Its git worktree and {preview.branches.length === 1 ? "branch" : "branches"}{" "}
+              {" "}{preview.branches.length === 1 ? tr("Its git worktree and branch") : tr("Its git worktree and branches")}{" "}
               <span data-testid="delete-confirm-branches">
                 {preview.branches.map((b, i) => (
                   <span key={b}>
@@ -2551,25 +2551,25 @@ function AppInner() {
                   </span>
                 ))}
               </span>{" "}
-              will be torn down.
+              {tr("will be torn down.")}
             </>
           )}
           {t.worktreePath && preview && preview.branches.length === 0 && (
-            <> Its git worktree will be torn down; no branches will be deleted.</>
+            <>{" "}{tr("Its git worktree will be torn down; no branches will be deleted.")}</>
           )}
           {t.worktreePath && !preview && multiFallback && (
             <>
-              {" "}Its git worktrees
+              {" "}{tr("Its git worktrees")}
               {multiFallback.branches && (
                 <>
                   {" "}(
                   <span data-testid="delete-confirm-repo-branches" className="font-mono text-foreground/80">{multiFallback.branches}</span>
                   )
                 </>
-              )}{" "}will also be torn down
+              )}{" "}{tr("will also be torn down")}
               {multiFallback.maybeDrifted ? (
                 <>
-                  , and possibly the branches they were last on (
+                  {tr(", and possibly the branches they were last on")} (
                   <span data-testid="delete-confirm-maybe-branch" className="font-mono text-foreground/80">{multiFallback.maybeDrifted}</span>
                   ).
                 </>
@@ -2578,12 +2578,12 @@ function AppInner() {
           )}
           {t.worktreePath && !preview && !multiFallback && (
             <>
-              {" "}Its git worktree (
+              {" "}{tr("Its git worktree")} (
               <span className="font-mono text-foreground/80">{t.branch}</span>
-              ) will also be torn down
+              ) {tr("will also be torn down")}
               {maybeDrifted ? (
                 <>
-                  , and possibly the branch it was last on (
+                  {tr(", and possibly the branch it was last on")} (
                   <span data-testid="delete-confirm-maybe-branch" className="font-mono text-foreground/80">{maybeDrifted}</span>
                   ).
                 </>
@@ -2636,7 +2636,7 @@ function AppInner() {
     }
     const multi = isMultiRepoTask(t);
     void api.openPath({ path: t.worktreePath ?? t.workdir, taskId: t.id }).catch((err: unknown) => {
-      if (multi) toast.error(err instanceof Error ? err.message : "Could not open the workspace folder");
+      if (multi) toast.error(err instanceof Error ? err.message : tr("Could not open the workspace folder"));
     });
   }, []);
 
@@ -2652,7 +2652,7 @@ function AppInner() {
       // fall back to the plain external link rather than silently doing
       // nothing.
       void api.openExternal(prUrl).catch((err: unknown) => {
-        toast.error(err instanceof Error ? err.message : "Could not open link");
+        toast.error(err instanceof Error ? err.message : tr("Could not open link"));
       });
       return;
     }
@@ -2669,7 +2669,7 @@ function AppInner() {
     const number = parseIssueUrl(issueUrl)?.number;
     if (number == null) {
       void api.openExternal(issueUrl).catch((err: unknown) => {
-        toast.error(err instanceof Error ? err.message : "Could not open link");
+        toast.error(err instanceof Error ? err.message : tr("Could not open link"));
       });
       return;
     }
@@ -2721,9 +2721,9 @@ function AppInner() {
   const copyToClipboard = useCallback(async (text: string, what: "branch name" | "worktree path") => {
     try {
       await navigator.clipboard.writeText(text);
-      toast.success(`Copied ${what}`);
+      toast.success(tr("Copied {what}", { what: tr(what) }));
     } catch {
-      toast.error("Couldn't copy to clipboard");
+      toast.error(tr("Couldn't copy to clipboard"));
     }
   }, []);
 
@@ -3046,7 +3046,7 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
               // same-name task already exists). Surface the final name rather
               // than let the user assume the one they saw.
               if (input.branch && created.branch && created.branch !== input.branch) {
-                toast(`Branch set to “${created.branch}” to keep it unique.`);
+                toast(tr("Branch set to “{branch}” to keep it unique.", { branch: created.branch }));
               }
               // nit8: keep the picker's per-pipeline `taskCount` fresh right
               // away rather than waiting on Settings/the editor's own

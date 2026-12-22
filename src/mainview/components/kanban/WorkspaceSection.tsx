@@ -67,7 +67,7 @@ function LiveWorkspaceSection({
     isolate: state.effectiveIsolate,
     branch: state.branchField.displayValue,
   });
-  const notes = invalid ? ["Branch name is invalid"] : state.effectiveIsolate && state.branchDirty ? ["Branch name edited"] : [];
+  const notes = invalid ? [t("Branch name is invalid")] : state.effectiveIsolate && state.branchDirty ? [t("Branch name edited")] : [];
 
   return (
     <LaunchSection

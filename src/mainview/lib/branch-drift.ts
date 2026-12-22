@@ -1,4 +1,5 @@
-/**
+
+import { t } from "./i18n";/**
  * Worktree branch drift, in one place for the webview. A task's worktree can
  * end up on a different branch than `task.branch` (the branch agetor created)
  * — an agent or a terminal ran `git checkout -b …`. agetor tolerates that
@@ -29,5 +30,5 @@ export function driftOf(taskBranch: string | null, observed: string | null | und
 
 /** Tooltip for a drift marker: names the branch agetor created for the task. */
 export function driftTitle(taskBranch: string | null): string {
-  return `task branch: ${taskBranch ?? "—"}`;
+  return t("task branch: {branch}", { branch: taskBranch ?? "—" });
 }

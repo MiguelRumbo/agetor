@@ -10,17 +10,18 @@
  * A message the agent already read leaves the queue, and a hidden one (Agetor's own continuation) is never shown.
  */
 import type { QueuedInputView } from "../../shared/types.ts";
+import { t } from "@/lib/i18n";
 
 /** The spec's words for an uncertain message. */
-export const UNCERTAIN_LABEL = "May not have been delivered";
-export const SEND_AGAIN_LABEL = "Send again";
-export const DISMISS_LABEL = "Dismiss";
-export const REMOVE_LABEL = "Remove";
-export const QUEUED_LABEL = "Waiting for the next turn";
-export const SENDING_LABEL = "Sending";
+export const UNCERTAIN_LABEL = t("May not have been delivered");
+export const SEND_AGAIN_LABEL = t("Send again");
+export const DISMISS_LABEL = t("Dismiss");
+export const REMOVE_LABEL = t("Remove");
+export const QUEUED_LABEL = t("Waiting for the next turn");
+export const SENDING_LABEL = t("Sending");
 /** Under a waiting or sending row while the host is being reconnected to. */
-export const WAITING_RECONNECT_LABEL = "Waiting for the agent host to reconnect";
-export const QUEUE_HEADING = "Queued messages";
+export const WAITING_RECONNECT_LABEL = t("Waiting for the agent host to reconnect");
+export const QUEUE_HEADING = t("Queued messages");
 
 /** The longest message preview a row shows; the full text is its tooltip. */
 export const QUEUE_TEXT_PREVIEW_MAX = 240;

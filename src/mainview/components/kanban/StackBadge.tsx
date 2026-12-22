@@ -3,6 +3,7 @@ import { CardChip } from "./CardChip";
 import { stackPositionFor } from "@/lib/stack-badge";
 import { modelDisplayName } from "../../../shared/model-display.ts";
 import type { HarnessStack } from "../../../shared/types.ts";
+import { t } from "@/lib/i18n";
 
 /**
  * The display slice of `TaskHarnessState` this chip needs. Kept structural so
@@ -78,44 +79,44 @@ export function StackBadge({
   const exhausted = ex != null && !retrying;
   const cooling = coolingUntilMs != null && coolingUntilMs > Date.now();
   if (single && !pending && !scheduled && ex == null && !cooling) return null;
-  const attempt = ex ? `attempt ${Math.min(ex.attempts + 1, ex.max)}/${ex.max}` : "";
-  const forModel = coolingModel ? ` for ${modelDisplayName(null, coolingModel)}` : "";
+  const attempt = ex ? t("attempt {n}/{max}", { n: Math.min(ex.attempts + 1, ex.max), max: ex.max }) : "";
+  const forModel = coolingModel ? ` ${t("for {model}", { model: modelDisplayName(null, coolingModel) })}` : "";
   const coolingDetail = cooling
     ? single
-      ? `Its account is cooling${forModel} until ${new Date(coolingUntilMs).toLocaleString()}`
-      : `Account ${position} of ${count} — its current account is cooling${forModel} until ${new Date(coolingUntilMs).toLocaleString()}`
+      ? t("Its account is cooling{forModel} until {date}", { forModel, date: new Date(coolingUntilMs).toLocaleString() })
+      : t("Account {position} of {count} — its current account is cooling{forModel} until {date}", { position, count, forModel, date: new Date(coolingUntilMs).toLocaleString() })
     : null;
   const title = liveRetry
     ? ex!.reason === "no-usable-member"
-      ? `Running (${attempt})`
-      : `Running after a quota reset (${attempt})`
+      ? t("Running ({attempt})", { attempt })
+      : t("Running after a quota reset ({attempt})", { attempt })
     : retrying
-      ? "Retrying on the next available account…"
+      ? t("Retrying on the next available account…")
       : noUsable
-        ? "No account in this stack can run this task — fix one in Settings → Harnesses"
+        ? t("No account in this stack can run this task — fix one in Settings → Harnesses")
         : exhausted
-          ? "Every account in this stack is out of quota"
+          ? t("Every account in this stack is out of quota")
           : pending
-            ? "Switching to the next account…"
+            ? t("Switching to the next account…")
             : scheduled
-              ? "Switch to the next account scheduled for the end of this turn"
-              : coolingDetail ?? `Account ${position} of ${count} — fails over to the next account at its limit`;
+              ? t("Switch to the next account scheduled for the end of this turn")
+              : coolingDetail ?? t("Account {position} of {count} — fails over to the next account at its limit", { position, count });
   // A one-account stack has no meaningful position: name the state instead.
   const label = !single
     ? `${position}/${count}`
     : liveRetry
-      ? "running"
+      ? t("running")
       : retrying
-        ? "retrying"
+        ? t("retrying")
         : noUsable
-          ? "no account"
+          ? t("no account")
           : exhausted
-            ? "out of quota"
+            ? t("out of quota")
             : pending
-              ? "switching"
+              ? t("switching")
               : scheduled
-                ? "switch scheduled"
-                : "cooling";
+                ? t("switch scheduled")
+                : t("cooling");
   return (
     <CardChip
       tone={exhausted || cooling ? "warning" : "info"}
@@ -153,7 +154,7 @@ export function StackPositionChip({
   return (
     <span
       data-testid="stack-position-chip"
-      title={`Account ${at.position} of ${at.count} in stack "${at.stack.label}" — fails over to the next account at its limit`}
+      title={t("Account {position} of {count} in stack \"{stack}\" — fails over to the next account at its limit", { position: at.position, count: at.count, stack: at.stack.label })}
       className={cn("ml-1 text-[10px] text-info", className)}
     >
       {at.position}/{at.count}

@@ -37,3 +37,18 @@ describe("i18n con idioma español guardado", () => {
     }
   });
 });
+
+describe("cobertura de las pantallas principales", () => {
+  test("los textos vistos en capturas tienen traducción", () => {
+    const vistos = [
+      "Waiting for you", "The agent asked you a question", "The agent needs your answer to continue",
+      "Conversation", "Changes", "Terminal", "Runs", "Details", "you", "All harnesses", "All repos",
+      "Tasks return here when a run needs another go", "Ideas you haven't queued yet", "Needs your attention",
+      "Getting started", "{done} of {total}", "Add a project", "Folder", "Files / Folders",
+      "Type your own answer", "Space to talk", "Trust these folders for Claude Code?", "Trust", "Don't trust",
+      "Answer", "Claude is asking — answer it in the card above (its text box takes a note with an option, or your own answer).",
+      "Turned on {names} because it's installed — turn it off in Settings",
+    ];
+    expect(vistos.filter((k) => !(k in es))).toEqual([]);
+  });
+});

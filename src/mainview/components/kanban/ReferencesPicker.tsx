@@ -32,14 +32,14 @@ export function dropHintMessage(
   { items, skipped, skippedFolders, error }: Pick<CaptureResult, "items" | "skipped" | "skippedFolders" | "error">,
   messages: { partialFolder: string; allFolder: string; nothingToAttach: string },
 ): string | null {
-  if (error) return `Couldn't attach: ${error}`;
+  if (error) return t("Couldn't attach: {error}", { error });
   if (skippedFolders > 0 && items.length > 0) return messages.partialFolder;
   if (skippedFolders > 0) return messages.allFolder;
   if (skipped > 0 && !items.length) return messages.nothingToAttach;
   return null;
 }
 
-const REFS_HELP = "Attach files or folders with the buttons or drag from Finder. Absolute paths are inlined into the prompt as text.";
+const REFS_HELP = t("Attach files or folders with the buttons or drag from Finder. Absolute paths are inlined into the prompt as text.");
 
 interface Props {
   refs: TaskReference[];
@@ -71,7 +71,7 @@ export function ReferencesPicker({
   refs,
   onChange,
   variant,
-  label = "Files / Folders",
+  label = t("Files / Folders"),
   startingFolder,
   className,
 }: Props) {
@@ -108,7 +108,7 @@ export function ReferencesPicker({
       const picked = await api.pickRefs(mode, startingFolder);
       if (picked.length) append(picked);
     } catch (e) {
-      setHint(`Couldn't open the picker: ${(e as Error).message}`);
+      setHint(t("Couldn't open the picker: {error}", { error: (e as Error).message }));
     } finally {
       setPicking(false);
     }
@@ -121,9 +121,9 @@ export function ReferencesPicker({
     setHint(null);
     const result = await captureDroppedOrPastedItems(e.dataTransfer, { kind: "drop" });
     setHint(dropHintMessage(result, {
-      partialFolder: "Attached the files — one folder couldn't be attached; use the folder picker above.",
-      allFolder: "Couldn't attach the folder — use the folder picker above instead.",
-      nothingToAttach: "Drag a file from Finder, or a screenshot from the macOS thumbnail.",
+      partialFolder: t("Attached the files — one folder couldn't be attached; use the folder picker above."),
+      allFolder: t("Couldn't attach the folder — use the folder picker above instead."),
+      nothingToAttach: t("Drag a file from Finder, or a screenshot from the macOS thumbnail."),
     }));
     append(result.items.map((i) => i.ref));
   };
@@ -194,7 +194,7 @@ export function ReferencesPicker({
         className="h-8 gap-1 px-2.5 text-xs"
         onClick={(e) => { e.stopPropagation(); void pick("folder"); }}
       >
-        <FolderPlus className="size-3.5" aria-hidden /> Folder
+        <FolderPlus className="size-3.5" aria-hidden />{" "}{t("Folder")}
       </Button>
     </div>
   );

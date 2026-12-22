@@ -41,7 +41,7 @@ export function TaskCardMeta({ task, homeDir }: { task: Task; homeDir: string })
   // poll) vs the branch agetor created. Drift is tolerated — just shown.
   const drift = driftOf(task.branch ?? null, task.checkoutBranch);
   const hasBranch = Boolean(task.branch || task.baseRef);
-  const branch = task.checkoutBranch ?? task.branch ?? "(not yet created)";
+  const branch = task.checkoutBranch ?? task.branch ?? t("(not yet created)");
   const tooltip = [
     abbreviateHome(task.workdir, homeDir),
     hasBranch ? branch : null,
