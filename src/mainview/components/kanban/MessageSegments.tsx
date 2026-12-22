@@ -23,11 +23,14 @@ import type React from "react";
 import { useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { ChevronRight, GitFork, Terminal } from "lucide-react";
+import { ChevronRight, GitFork, Settings2, Terminal } from "lucide-react";
+import { openClaudeExt } from "@/lib/claude-ext-store";
 import { cn } from "@/lib/utils";
 import {
   isMachineEmittedMessage,
+  normalizeDeliveredUserText,
   parseForkedSkillLaunch,
+  parseUserMessage,
   forkedSkillLabel,
   parseMessageSegments,
   stripAnsiSgr,
@@ -37,6 +40,7 @@ import {
   type TagSegment,
 } from "../../../shared/user-message.ts";
 import { AGENT_INSTRUCTIONS_TAG } from "../../../shared/agent-profile.ts";
+import { managerSlashTarget } from "../../../shared/claude-ext-parse.ts";
 import { USER_MD_COMPONENTS, MD_URL_TRANSFORM } from "./md-components";
 import { UserHandoffMarkdown } from "@/components/handoff/HandoffMessage";
 import { t } from "@/lib/i18n";
@@ -83,6 +87,73 @@ export function CommandOutputBody({ output }: { output: string }) {
   );
 }
 
+/** The command of a line (`/mcp` of `/mcp reconnect docs`): it ends at any blank, a tab or a second space included. */
+export function slashCommandWord(line: string): string {
+  return /^\S*/.exec(line.trim())![0];
+}
+
+/** Cheap look before a user turn is parsed: a typed or expanded slash command, or a local command's output. */
+const MAYBE_COMMAND = /^\s*(?:\/[a-z]|<command-(?:message|name|args)>|<local-command-stdout>)/;
+
+/**
+ * The manager commands (`/mcp`, `/plugin install x`, …) among a Claude task's
+ * user turns, by position: at the command itself and at the output that
+ * answered it. Such a turn went to Claude before the manager took these
+ * commands over, and Claude answered that they are not available. An output
+ * whose command is out of view is recognized by naming the command first.
+ * A sentence that starts with a command, and a command of the person's own
+ * with that name (`own`, which Claude ran), get nothing, nor does what
+ * answered them. `known` answers whether the task has a connector of a name
+ * (`managerSlashTarget`): a known one of several words gets the action, and
+ * a sentence after "claude.ai" does not.
+ */
+export function managerCommandLines(
+  events: readonly { stream: string; data: string }[],
+  own?: ReadonlySet<string>,
+  known?: (name: string) => boolean,
+): Map<number, string> {
+  const out = new Map<number, string>();
+  const isManager = (line: string): boolean => managerSlashTarget(line, known) !== null && !own?.has(slashCommandWord(line));
+  // The manager command of the last command turn; null after a command turn that was not one; undefined before any.
+  let last: string | null | undefined;
+  events.forEach((e, i) => {
+    if (e.stream !== "user") return;
+    const parsed = MAYBE_COMMAND.test(e.data) ? parseUserMessage(normalizeDeliveredUserText(e.data.replace(/\r\n?/g, "\n"))) : null;
+    if (parsed?.kind === "command" && parsed.command.references.length === 0) {
+      const line = `${parsed.command.name} ${parsed.command.args}`.trim();
+      last = isManager(line) ? line : null;
+      if (last !== null) out.set(i, last);
+    } else if (parsed?.kind === "command-output") {
+      const named = last === undefined ? (/^\/[a-z-]+(?= isn['’]t available)/.exec(parsed.output)?.[0] ?? null) : last;
+      if (named !== null && isManager(named)) out.set(i, named);
+      last = undefined;
+    } else {
+      last = undefined;
+    }
+  });
+  return out;
+}
+
+/** "Open" beside a manager command of an earlier turn: shows its tab and row, and starts nothing, not even a question. */
+export function OpenManagerButton({ taskId, command }: { taskId: string; command: string }) {
+  const open = () => {
+    // `managerCommandLines` decided the line, also a connector's name of several words, which a target without `known` drops.
+    const target = managerSlashTarget(command, () => true);
+    if (target) openClaudeExt({ scope: { task: taskId }, tab: target.tab, ...(target.focus === undefined ? {} : { focus: target.focus }) });
+  };
+  return (
+    <button
+      type="button"
+      data-testid="open-claude-ext"
+      onClick={open}
+      aria-label={t("Open the extensions manager for {command}", { command: slashCommandWord(command) })}
+      className="inline-flex items-center gap-1 rounded-md border border-border px-1.5 py-0.5 text-2xs font-medium text-foreground hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <Settings2 className="size-3" aria-hidden />{" "}{t("Open")}
+    </button>
+  );
+}
+
 /** A `<forked-skill-launch>` tag — a background-forkable skill kicked off
  *  from this turn. Renders as a compact card naming the skill (and, when
  *  present, the first 8 chars of the forked agent's id) rather than the raw
@@ -103,7 +174,7 @@ export function ForkedSkillCard({ launch }: { launch: ForkedSkillLaunch }) {
           className="font-mono text-[10px] text-muted-foreground"
           title={launch.agentId}
         >
-          agent {launch.agentId.slice(0, 8)}
+          {t("agent")}{" "}{launch.agentId.slice(0, 8)}
         </span>
       )}
     </div>
@@ -114,7 +185,7 @@ export function ForkedSkillCard({ launch }: { launch: ForkedSkillLaunch }) {
 export function ShellInputBlock({ command }: { command: string }) {
   return (
     <div data-testid="shell-input-block">
-      <MachineLabel>shell</MachineLabel>
+      <MachineLabel>{t("shell")}</MachineLabel>
       <div className="flex items-start gap-1">
         <Terminal className="mt-0.5 size-3 shrink-0 text-muted-foreground" />
         <span className="whitespace-pre-wrap font-mono text-[11px] text-foreground">
@@ -143,7 +214,7 @@ export function ShellOutputBlock({
   const isError = kind === "stderr";
   return (
     <div data-testid="shell-output-block" data-kind={kind}>
-      <MachineLabel>{isError ? "shell error" : "shell output"}</MachineLabel>
+      <MachineLabel>{isError ? t("shell error") : t("shell output")}</MachineLabel>
       <div
         className={cn(
           "whitespace-pre-wrap font-mono text-[11px]",
@@ -182,7 +253,7 @@ export function AgentInstructionsBlock({ body }: { body: string }) {
           className={cn("size-3 shrink-0 transition-transform", open && "rotate-90")}
           aria-hidden
         />
-        Agent instructions
+        {t("Agent instructions")}
       </button>
       {open && trimmed && (
         <div className="agetor-md px-2 pb-1.5 pt-0.5">
@@ -317,7 +388,7 @@ export function MessageSegments({
   if (segments.length > 0 && visibleSegments.length === 0) {
     return (
       <div data-testid="message-segments">
-        <MachineLabel>shell output</MachineLabel>
+        <MachineLabel>{t("shell output")}</MachineLabel>
         <CommandOutputBody output="" />
       </div>
     );
@@ -339,7 +410,7 @@ export function MessageSegments({
         if (seg.name === "local-command-stdout") {
           return (
             <div key={i}>
-              <MachineLabel>command output</MachineLabel>
+              <MachineLabel>{t("command output")}</MachineLabel>
               <CommandOutputBody output={stripAnsiSgr(seg.body).trim()} />
             </div>
           );

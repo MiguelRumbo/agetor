@@ -1,20 +1,26 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
 
 // Top-level: db.ts captures AGETOR_DATA_DIR at first import — mirrors
 // orchestrator.test.ts's own top-of-file setup.
 process.env.AGETOR_DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-at-refs-test-"));
-// Drive claude through the in-process fake instead of tmux + the real CLI.
+// Drive claude through the in-process fake instead of the real CLI.
 process.env.AGETOR_CLAUDE_DRIVER = "fake";
 process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
-process.env.AGETOR_TMUX_BIN = "/bin/echo"; // tmux probe in agent-status passes
 process.env.AGETOR_CLAUDE_ARGS = "";
 // Drive gemini through its own in-process fake (see orchestrator-gemini.test.ts).
 process.env.AGETOR_GEMINI_DRIVER = "fake";
 process.env.AGETOR_GEMINI_BIN = "/bin/echo";
+// Codex too, for the verbatim send on a second one-shot kind.
+process.env.AGETOR_CODEX_DRIVER = "fake";
+process.env.AGETOR_CODEX_BIN = "/bin/echo";
 
 // Standalone helper: run git in a directory (mirrors worktree.test.ts's /
 // orchestrator.test.ts's own local `git()` helper).
@@ -55,28 +61,6 @@ async function waitFor(check: () => boolean, timeoutMs = 5000, stepMs = 20): Pro
   }
 }
 
-/** A fresh, empty JSONL file to back a `claude-tmux.__forTest.installSession`
- *  call — mirrors orchestrator-paste-withheld.test.ts's own helper (this
- *  repo's "no cross-test-file imports" convention means each test file
- *  duplicates small fixtures like this rather than sharing them). */
-function freshJsonl(): string {
-  const dir = mkdtempSync(path.join(tmpdir(), "agetor-at-refs-session-"));
-  const jsonlPath = path.join(dir, `${randomUUID()}.jsonl`);
-  writeFileSync(jsonlPath, "");
-  return jsonlPath;
-}
-
-/** A numbered permission-style modal — recognised by `matchNumberedModal` and
- *  therefore `paneShowsBlockingPrompt`. Used to force `queuePaste`'s modal
- *  guard to withhold a follow-up send (mirrors orchestrator-paste-withheld
- *  .test.ts's own `BLOCKING_PANE`). */
-const BLOCKING_PANE = [
-  "Do you want to make this edit to foo.ts?",
-  "❯ 1. Yes",
-  "  2. Yes, allow all",
-  "  3. No",
-].join("\n");
-
 // Concatenate every "user"/"stdout" event persisted for a task — both the
 // echoed launch/follow-up "user" bubble (which carries whatever
 // startTask/sendInput actually handed the driver) and the fake driver's own
@@ -86,7 +70,7 @@ function transcriptText(events: Array<{ stream: string; data: string }>): string
   return events.filter((e) => e.stream === "user" || e.stream === "stdout").map((e) => e.data).join("\n");
 }
 
-test("startTask (claude, worktree isolation) expands @tokens to the worktree's absolute paths; unresolvable tokens stay verbatim; task.prompt keeps the raw @tokens", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("startTask (claude, worktree isolation) expands @tokens to the worktree's absolute paths; unresolvable tokens stay verbatim; task.prompt keeps the raw @tokens", async () => {
   const { createTask, startTask } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
   harnesses.setEnabled("claude-code", true);
@@ -131,7 +115,7 @@ test("startTask (claude, worktree isolation) expands @tokens to the worktree's a
   tasks.delete(taskId);
 });
 
-test("startTask (claude, isolation none) expands @tokens to <workdir>-rooted absolute paths", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("startTask (claude, isolation none) expands @tokens to <workdir>-rooted absolute paths", async () => {
   const { createTask, startTask } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
 
@@ -163,7 +147,7 @@ test("startTask (claude, isolation none) expands @tokens to <workdir>-rooted abs
   tasks.delete(taskId);
 });
 
-test("sendInput (claude follow-up) expands @tokens against the task's live cwd (worktree)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("sendInput (claude follow-up) expands @tokens against the task's live cwd (worktree)", async () => {
   const { createTask, startTask, sendInput } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
 
@@ -181,11 +165,11 @@ test("sendInput (claude follow-up) expands @tokens against the task's live cwd (
   const started = await startTask(taskId);
   if ("error" in started) throw new Error(started.error);
   await settle(600); // let the first turn resolve — the fake driver never registers
-  // real tmux session state (see agents.ts's AGETOR_CLAUDE_DRIVER=fake branch),
+  // a live claude session (see agents.ts's AGETOR_CLAUDE_DRIVER=fake branch),
   // so the follow-up below always takes sendClaudeTurn's "no live session"
   // (spawnResumedSession) path rather than the fold-while-busy paste path —
   // that path is exercised by orchestrator.test.ts's own fold-while-busy test
-  // via claude-tmux.ts's `__forTest.installSession` seam, not reachable here.
+  // via claude-tailer-test-util.ts's `installSession` seam, not reachable here.
 
   const updated = tasks.get(taskId);
   expect(updated?.worktreePath).toBeTruthy();
@@ -209,7 +193,7 @@ test("sendInput (claude follow-up) expands @tokens against the task's live cwd (
   tasks.delete(taskId);
 });
 
-test("startTask (gemini) rejects before any run row exists when @ expansion pushes the prompt over the argv budget, even though the raw prompt fits", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("startTask (gemini) rejects before any run row exists when @ expansion pushes the prompt over the argv budget, even though the raw prompt fits", async () => {
   const { createTask, startTask } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
   const { expandAtReferences } = await import("./project-files.ts");
@@ -258,7 +242,7 @@ test("startTask (gemini) rejects before any run row exists when @ expansion push
   tasks.delete(taskId);
 });
 
-test("sendInput (gemini follow-up) rejects a message that only exceeds the argv budget after @ expansion, even though the raw follow-up fits (R5)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("sendInput (gemini follow-up) rejects a message that only exceeds the argv budget after @ expansion, even though the raw follow-up fits (R5)", async () => {
   const { createTask, startTask, sendInput } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
   const { expandAtReferences } = await import("./project-files.ts");
@@ -306,67 +290,104 @@ test("sendInput (gemini follow-up) rejects a message that only exceeds the argv 
   tasks.delete(taskId);
 });
 
-test("sendInput (claude, withheld paste): re-stash keeps the RAW @token text, not the expanded absolute path, so it dedupes against a pre-existing raw tray item (R2)", async () => {
-  const { createTask, startTask, sendInput } = await import("./orchestrator.ts");
-  const { tasks, backlog } = await import("./db.ts");
-  const claudeTmux = await import("./claude-tmux.ts");
+/* `sendInput`'s `verbatim` option: the pipeline runner's helper results carry
+ * agent-written text, so no `@` token in them may be resolved, on any path. */
+
+/** An `@path` that would expand: the repo holds README.md. */
+const VERBATIM_MESSAGE = "Helper results.\n\nsee @README.md and @src/app.ts\n@README.md";
+
+if (!AGETOR_WINDOWS_SKIP) test.each(["claude-code", "codex", "gemini"] as const)(
+  "sendInput verbatim (%s) delivers the text byte for byte, with every @path unexpanded",
+  async (agent) => {
+    const { createTask, startTask, sendInput } = await import("./orchestrator.ts");
+    const { tasks, runs, harnesses } = await import("./db.ts");
+    const { snapshotHarnessState } = await import("./test-harness-state.ts");
+    const restoreHarnesses = snapshotHarnessState();
+    harnesses.setEnabled("codex", true);
+    harnesses.setEnabled("gemini", true);
+
+    const repo = await makeRepo();
+    const created = await createTask({ title: "verbatim", prompt: "hello", agent, workdir: repo, isolation: "none" });
+    if ("error" in created) throw new Error(created.error);
+    const taskId = created.task.id;
+    const started = await startTask(taskId);
+    if ("error" in started) throw new Error(started.error);
+    await waitFor(() => tasks.get(taskId)?.column !== "running");
+
+    const sent = await sendInput(started.runId, VERBATIM_MESSAGE, { verbatim: true });
+    if (!sent.delivered) throw new Error(sent.reason);
+    expect(sent.unresolvedRefs).toBeUndefined();
+    await waitFor(() => tasks.get(taskId)?.column !== "running");
+
+    const users = runs.eventsForTask(taskId).filter((e) => e.stream === "user" && e.runId === sent.runId);
+    expect(users.map((e) => e.data)).toEqual([VERBATIM_MESSAGE]);
+    // What the driver was handed, as the fake echoes it.
+    expect(transcriptText(runs.eventsForTask(taskId))).not.toContain(`${repo}/README.md`);
+
+    tasks.delete(taskId);
+    restoreHarnesses();
+  },
+);
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("sendInput verbatim is idle-only: a live turn refuses it with nothing queued or written", async () => {
+  const { createTask, startTask, sendInput, __testing } = await import("./orchestrator.ts");
+  const { tasks, runs, harnesses } = await import("./db.ts");
+  harnesses.setEnabled("gemini", true);
 
   const repo = await makeRepo();
-  const created = await createTask({
-    title: "at refs withheld paste",
-    prompt: "first message",
-    agent: "claude-code",
-    workdir: repo,
-    isolation: "none",
-  });
+  const created = await createTask({ title: "verbatim busy", prompt: "hello", agent: "gemini", workdir: repo, isolation: "none" });
   if ("error" in created) throw new Error(created.error);
   const taskId = created.task.id;
-
   const started = await startTask(taskId);
   if ("error" in started) throw new Error(started.error);
-  // Let the fake driver's initial turn resolve fully — the fake driver never
-  // registers real claude-tmux session state (see the follow-up test above),
-  // so this exercises the idle-send path once a real session is installed
-  // below, mirroring orchestrator-paste-withheld.test.ts's "withheld idle
-  // send" test.
   await waitFor(() => tasks.get(taskId)?.column !== "running");
 
-  const rawLine = "look at @README.md";
-  // A tray item already saved with the RAW @token text — the dedupe this
-  // test exercises must recognize a re-stash of the SAME raw text and not
-  // add a second (previously: expanded-path) duplicate entry.
-  backlog.add(taskId, { text: rawLine });
-  expect(tasks.get(taskId)?.backlog.length).toBe(1);
-
-  claudeTmux.__forTest.installSession(taskId, freshJsonl());
-  const prevGrace = claudeTmux.__forTest.setPasteModalGraceMs(20);
-  const prevPoll = claudeTmux.__forTest.setPasteModalPollMs(10);
-  const prevCapture = claudeTmux.__forTest.setCapturePastePane(async () => BLOCKING_PANE);
-
+  __testing.registerActiveRunForTest(started.runId, taskId);
   try {
-    const sent = await sendInput(started.runId, rawLine);
-    if (sent.delivered) throw new Error(`expected the withheld send to report delivered:false, got ${JSON.stringify(sent)}`);
-    expect(sent.withheld).toBe(true);
-    expect(sent.savedToBacklog).toBe(true);
-
-    await claudeTmux.__forTest.pasteChains.get(taskId);
-    await waitFor(() => (tasks.get(taskId)?.backlog.length ?? 0) >= 1);
-
-    const after = tasks.get(taskId);
-    // Still exactly 1 item — the re-stash matched the pre-existing RAW-text
-    // item instead of adding a second, expanded-path duplicate (the R2 bug:
-    // `restashPasteWithheldText`'s `item.text === text` dedupe scan never
-    // matches a stored raw `@token` draft against a re-stash of the EXPANDED
-    // absolute-path text).
-    expect(after?.backlog.length).toBe(1);
-    expect(after?.backlog[0]?.text).toBe(rawLine);
-    // The stashed text is the raw @token, never the expanded absolute path.
-    expect(after?.backlog[0]?.text).not.toContain(repo);
+    // No `onlyIfIdle`: `verbatim` alone must keep it out of the turn queue.
+    const sent = await sendInput(started.runId, VERBATIM_MESSAGE, { verbatim: true });
+    expect(sent).toMatchObject({ delivered: false, busy: true });
+    expect(runs.listForTask(taskId)).toHaveLength(1);
+    expect(runs.eventsForTask(taskId).some((e) => e.data.includes("Helper results."))).toBe(false);
   } finally {
-    claudeTmux.__forTest.setCapturePastePane(prevCapture);
-    claudeTmux.__forTest.setPasteModalGraceMs(prevGrace);
-    claudeTmux.__forTest.setPasteModalPollMs(prevPoll);
-    claudeTmux.__forTest.uninstallSession(taskId);
+    __testing.dropActiveRunForTest(started.runId);
     tasks.delete(taskId);
   }
-}, 10_000);
+});
+
+if (!AGETOR_WINDOWS_SKIP) test.each(["swap-window", "switch-now"] as const)(
+  "sendInput verbatim is refused, not held, under the %s hold an ordinary send waits in",
+  async (mark) => {
+    const { createTask, startTask, sendInput, __testing } = await import("./orchestrator.ts");
+    const { tasks, harnesses } = await import("./db.ts");
+    harnesses.setEnabled("gemini", true);
+
+    const repo = await makeRepo();
+    const created = await createTask({ title: "verbatim held", prompt: "hello", agent: "gemini", workdir: repo, isolation: "none" });
+    if ("error" in created) throw new Error(created.error);
+    const taskId = created.task.id;
+    const started = await startTask(taskId);
+    if ("error" in started) throw new Error(started.error);
+    await waitFor(() => tasks.get(taskId)?.column !== "running");
+
+    const release = __testing.holdSendsForTest(taskId, mark);
+    let held: Array<{ text: string }> = [];
+    try {
+      expect(await sendInput(started.runId, "typed", { onlyIfIdle: false })).toMatchObject({ delivered: true });
+      expect(await sendInput(started.runId, VERBATIM_MESSAGE, { verbatim: true })).toMatchObject({ delivered: false, busy: true });
+    } finally {
+      held = await release();
+      tasks.delete(taskId);
+    }
+    expect(held.map((h) => h.text)).toEqual(["typed"]);
+  },
+);
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("only the pipeline runner sets `verbatim`: no route, client or CLI can", () => {
+  const src = path.join(import.meta.dir, "..");
+  const setters = [...new Bun.Glob("**/*.{ts,tsx}").scanSync({ cwd: src })]
+    .filter((f) => !/\.test\.tsx?$/.test(f))
+    .filter((f) => /\bverbatim\s*:\s*true\b|\.verbatim\b/.test(readFileSync(path.join(src, f), "utf8")))
+    .sort();
+  expect(setters).toEqual(["bun/orchestrator.ts", "bun/pipeline-runner.ts"]);
+});

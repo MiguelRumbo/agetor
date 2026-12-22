@@ -1,10 +1,11 @@
-import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ComponentType } from "react";
+import { isImeKey } from "@/lib/ime-key";
+import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps, type ComponentType } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { toast } from "sonner";
 import {
-  AlertTriangle, Archive, ArchiveRestore, ArrowDown, ArrowUp, BookmarkPlus, Bot, Check, ChevronDown, ChevronRight, ChevronUp, CircleDot, ClipboardList, CornerDownRight, Eye, FolderOpen, FileText, FilePenLine, FilePlus, Folder,  GitCommit, GitCompare, GitMerge, GitPullRequest, Globe, HelpCircle, ListTodo, Loader2, Paperclip, Plug, Radar, RefreshCw, Search, Send, ShieldAlert, Slash, SquareSlash,
-  Play, Sparkles, Square, Terminal, Trash2, Workflow, Wrench, X,
+  AlertTriangle, Archive, ArchiveRestore, ArrowDown, ArrowUp, Blocks, BookmarkPlus, Bot, Check, ChevronDown, ChevronRight, ChevronUp, CircleDot, ClipboardList, CornerDownRight, Eye, FolderOpen, FileText, FilePenLine, FilePlus, Folder,  GitCommit, GitCompare, GitMerge, GitPullRequest, Globe, HelpCircle, Info, ListTodo, Loader2, Paperclip, Plug, Radar, RefreshCw, Search, Send, ShieldAlert, Slash, SquareSlash,
+  Play, Pencil, Sparkles, Square, Terminal, Trash2, Workflow, Wrench, X,
 } from "lucide-react";
 import { api, ApiError, commitPushPrompt, type AgentModelMap, type PendingInteraction } from "@/lib/api";
 import { resolveTaskProfileDisplay, type TaskProfileDisplay } from "@/lib/agent-profiles";
@@ -13,7 +14,7 @@ import { prHeadBranch, repositoryPrHead, shouldOfferCommitPushForTask, shouldOff
 import { driftOf, driftTitle } from "@/lib/branch-drift";
 import { IDENTIFIER_INPUT_PROPS } from "@/lib/identifier-input";
 import { findMatchingEventIds, resolveActiveMatchIndex, stepMatchIndex } from "@/lib/event-search";
-import { mergePendingInteraction, mergePendingInteractionSnapshot } from "@/lib/merge-pending-interaction";
+import { bootstrapPendingInteractions, mergePendingInteraction, mergePendingInteractionSnapshot } from "@/lib/merge-pending-interaction";
 import { EXPAND_EVENT } from "@/lib/expand-on-jump";
 import { publishHandoffSearchSession } from "@/lib/handoff-search-hint";
 import { contentSignature, reuseIfSameContent, type Signed } from "@/lib/pipeline-run-signature";
@@ -29,6 +30,8 @@ import {
 import { headerPr, livePr, taskPrsOf } from "../../../shared/task-prs.ts";
 import { ContextMenu } from "@/components/ui/context-menu";
 import { CreatePrsDialog } from "./CreatePrsDialog";
+import { EditTaskDialog } from "./EditTaskDialog";
+import { canEditTaskDetails } from "@/lib/task-card-actions";
 import {
   isPrBatchRunning,
   openFolderUnavailableReason,
@@ -44,7 +47,9 @@ import {
   repositoryProblem,
 } from "@/lib/repo-removal";
 import { isMultiRepoTask } from "../../../shared/multi-repo.ts";
+import { antigravityClassOf, antigravityStartMode } from "@/lib/antigravity-ui";
 import { useConfirm } from "@/components/ui/confirm";
+import { hasDialogKeyboard } from "@/components/ui/dialog";
 import { issueProjectPath } from "@/lib/repo-selection";
 import { parsePrUrl, parsePullNumber, canOfferResolveConflicts } from "@/lib/pr-url";
 import { buildResolveConflictsPrompt } from "@/lib/resolve-conflicts-prompt";
@@ -55,18 +60,14 @@ import { fileScopeForTask, multiRepoFileScopes } from "../../../shared/file-scop
 import {
   emptyOpencodeDrafts,
   opencodeAnswerBody,
-  opencodeAnswerSummary,
-  opencodeCanSubmit,
   opencodeOptionValue,
   OPENCODE_REASON_ALLOW_HINT,
   OPENCODE_REJECT_REASON_HELP,
   opencodePermissionBody,
   opencodePermissionOptionBlocked,
-  opencodeSetCustom,
-  opencodeTogglePick,
 } from "@/lib/opencode-interactions";
-import { cursorAskCanAdvance, cursorAskCardHeading, cursorAskFromToolUse, cursorAskOptionChoiceLabel, cursorAskOptionValue, cursorAskPicksFromValues, cursorAskToolFooter, cursorAskWireCustom } from "../../../shared/cursor-ask.ts";
-import { CURSOR_ASK_FREEFORM } from "../../../shared/cursor-ask-verdict.ts";
+import { cursorAskCardHeading, cursorAskFromToolUse, cursorAskOptionChoiceLabel, cursorAskOptionValue, cursorAskPicksFromValues, cursorAskToolFooter } from "../../../shared/cursor-ask.ts";
+import { askDraftAnswered, askTextPlaceholder, toggleAskPick, type AskDraft } from "../../../shared/ask-draft.ts";
 import { foldToolUseRevisions, supersededToolUseIndexes } from "../../../shared/tool-use-revisions.ts";
 import { isMacPlatform } from "@/lib/platform";
 import { FIND_SHORTCUT_BLOCKING_LAYERS, isFindShortcut } from "@/lib/find-shortcut";
@@ -77,6 +78,7 @@ import { fxUsageChipText, fxUsageTitle, mergeFxUsage, parseFxUsage } from "@/lib
 import { useCountdown, useNowTicker } from "@/lib/fx-auto-resume";
 import { renderLinkified } from "@/lib/linkify";
 import { subscribePipelineGlobalEvents } from "@/lib/pipeline-events";
+import { helperStripNames } from "@/lib/pipelines";
 import {
   FX_RESUME_UNSUPPORTED_TEXT,
   fxRecoveryNoticeText,
@@ -91,6 +93,19 @@ import { QuoteSelectionButton } from "./QuoteSelectionButton";
 import type { GitHubPullPrefill } from "./GitHubDialog";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
+import { Notice } from "@/components/ui/notice";
+import { TaskChangesPane } from "./TaskChangesPane";
+import {
+  TASK_PANEL_TABS,
+  TASK_PANEL_TAB_LABEL,
+  formatElapsed,
+  extensionAsk,
+  interactionAsk,
+  stepTaskPanelTab,
+  taskPanelStatus,
+  type TaskPanelStatus,
+  type TaskPanelTab,
+} from "@/lib/task-panel-view";
 import { Badge, badgeVariants } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
@@ -98,6 +113,18 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { abbreviateHome, cn } from "@/lib/utils";
 import { tmuxChoiceLabel } from "@/lib/tmux-prompt";
+import { SubagentStopButton } from "@/components/kanban/SubagentStopButton";
+import { TrustCard } from "@/components/kanban/TrustCard";
+import { RunNotes } from "@/components/kanban/RunNotes";
+import { BackgroundCommands } from "@/components/kanban/BackgroundCommands";
+import { QueuedMessages } from "@/components/kanban/QueuedMessages";
+import { shouldPollBackgroundCommands } from "@/lib/background-commands";
+import { runIsReconnecting } from "@/lib/run-notes";
+import { getClaudeExtState, openClaudeExt, useClaudeExtOverview, useClaudeExtVersion } from "@/lib/claude-ext-store";
+import { managerSigns } from "@/lib/claude-ext-view";
+import { ClaudeExtNotice, ClaudeLinkActions } from "@/components/kanban/ClaudeExtNotice";
+import { focusHomeRef } from "@/components/claude-ext/focus-home";
+import { trustCardView } from "@/lib/trust-card";
 import {
   formatHarnessSwapNotice,
   isHarnessStackContinuation,
@@ -128,6 +155,7 @@ import {
   type AgentKind,
   type AgentProfile,
   type AgentStatus,
+  type AvailableCommand,
   type Harness,
   type HarnessLimitState,
   type HarnessStack,
@@ -170,10 +198,17 @@ import {
 } from "../../../shared/model-catalog.ts";
 import { modelDisplayName } from "../../../shared/model-display.ts";
 import { parseIssueUrl } from "../../../shared/issue-task.ts";
+import { MANAGER_SLASH_COMMANDS, type ManagerSlashTarget, type ManagerTab } from "../../../shared/claude-ext.ts";
+import { managerSlashTarget } from "../../../shared/claude-ext-parse.ts";
+import { claudeLinkCardAddress } from "../../../shared/tmux-choice-class.ts";
+import { BOARD_DRAG_SELECTOR } from "@/lib/board-keyboard";
 import { draftsEqual, normalizeDraft } from "@/lib/draft";
+import { isDictationActive, registerSink, registerTaskSink, releaseDictation, startDictation, trackDraftWrite } from "@/lib/dictation/controller";
+import { trackSubmit, useSubmitScope } from "@/lib/dictation/submit-scope";
 import { createEventDeduper } from "@/lib/event-dedup";
 import { collapseRepeatedStatusChips } from "@/lib/status-collapse";
 import { isHiddenToolEvent } from "../../../shared/tool-visibility.ts";
+import { formatTranscript } from "../../../shared/dictation.ts";
 import { createEventBuffer } from "@/lib/event-buffer";
 import { createInteractionRefetchTracker, mergeRefetchedInteractions } from "@/lib/interaction-refetch";
 import {
@@ -181,7 +216,7 @@ import {
   classifyReplayMeta,
   createIdHighWater,
 } from "../../../shared/task-stream-resume.ts";
-import { invalidatesRebuiltSnapshot } from "@/lib/rebuilt-mask";
+import { arrivedPastRebuildBoundary, invalidatesRebuiltSnapshot } from "@/lib/rebuilt-mask";
 import { cleanPromptPane } from "@/lib/prompt-noise";
 import { parseUserMessage, splitReferences, parseMessageSegments, normalizeDeliveredUserText, type MessageSegment } from "../../../shared/user-message.ts";
 import { isHandoffReminderMarker, mapTextOutsideHandoffSpans } from "../../../shared/pipeline.ts";
@@ -195,21 +230,26 @@ import {
   ReferencesPicker,
   captureDroppedOrPastedItems,
 } from "./ReferencesPicker";
-import { PromptComposer, usePromptCapture, useAgentCapabilities, useSavedPrompts } from "./PromptComposer";
+import { PromptComposer, discoverAgentCapabilities, dictationProjectWords, projectNameOf, usePromptCapture, useAgentCapabilities, useSavedPrompts } from "./PromptComposer";
 import { MessageHistoryPicker } from "./MessageHistoryPicker";
 import { TerminalView } from "./TerminalView";
-import { deriveTodoProgress } from "@/lib/todo-progress";
+import { deriveTodoProgress, type TodoProgress } from "@/lib/todo-progress";
 import { TodoProgressCard } from "./TodoProgressCard";
 import { PlanDialog, PlanStatusBadge } from "./PlanDialog";
 import { ASSISTANT_MD_COMPONENTS, ExternalLink, MD_URL_TRANSFORM, MdImageScopeContext, EMPTY_MD_IMAGE_SCOPE, type MdImageScope } from "./md-components";
-import { MachineLabel, CommandOutputBody, MessageSegments, hasAuthoredContent, HandoffReminderBadge } from "./MessageSegments";
+import { MachineLabel, CommandOutputBody, MessageSegments, OpenManagerButton, hasAuthoredContent, HandoffReminderBadge, managerCommandLines } from "./MessageSegments";
 import { CompactionSummaryBlock } from "./CompactionSummaryBlock";
 import { HandoffViewContext, stepNameFor, useHandoffView, type HandoffViewValue } from "@/components/handoff/handoff-context";
 import { AssistantHandoffMessage, UserHandoffMarkdown } from "@/components/handoff/HandoffMessage";
 import { handoffCardsEnabled, handoffUsage, indexLastHandoffEventByRun } from "@/lib/handoff-view";
 import { SpeedPicker } from "./SpeedPicker";
+import { escapeCapped } from "../../../shared/terminal-text.ts";
 import { importedSessionOf } from "../../../shared/imported-session.ts";
-import { t } from "@/lib/i18n";
+import { t, t as tr } from "@/lib/i18n";
+
+/** Layers that own an Escape before the panel or its search bar do: a modal
+ *  dialog, an open popover, the floating quote pill. */
+const ESCAPE_HIGHER_LAYERS = '[role="dialog"][aria-modal="true"], [data-popover-open], [data-quote-open]';
 
 /**
  * Resolve a task's harness id to its underlying kind. Falls back to
@@ -219,6 +259,274 @@ import { t } from "@/lib/i18n";
  */
 function harnessKindOf(harnessId: string, harnesses: Harness[]): AgentKind {
   return harnesses.find((h) => h.id === harnessId)?.kind ?? "claude-code";
+}
+
+/**
+ * Whether an open card keeps the composer from sending. Claude's host holds a message typed while a question, permission or
+ * plan card is open in its queue and sends it once the card is answered (plan §7.4, owner decision 9), so Claude is never
+ * blocked; every other kind has nowhere to hold it (fx parks the turn on the card), so the draft can only be stashed.
+ */
+export function cardBlocksSend(kind: AgentKind, openCards: number): boolean {
+  return openCards > 0 && kind !== "claude-code";
+}
+
+/**
+ * Whether the extensions manager is for this task: a Claude Code task that runs an agent itself. A pipeline parent runs none,
+ * and an account the list does not have (a deleted one) is not known to be Claude, whatever `harnessKindOf` falls back to.
+ * A built-in harness has its kind as its id, so it is known before the list is in; any other account is `loading` until then
+ * (the list always has the built-in ones, so an empty list is one that was not read yet).
+ */
+export function claudeExtensionsOf(task: Pick<Task, "agent" | "pipelineId">, harnesses: readonly Pick<Harness, "id" | "kind">[]): "yes" | "no" | "loading" {
+  if (task.pipelineId) return "no";
+  const claude: AgentKind = "claude-code";
+  if (Object.hasOwn(AGENT_OPTIONS, task.agent)) return task.agent === claude ? "yes" : "no";
+  if (harnesses.length === 0) return "loading";
+  return harnesses.some((h) => h.id === task.agent && h.kind === claude) ? "yes" : "no";
+}
+
+/**
+ * The commands and skills of the person, the repository and the plugins, by their `/name`. Claude has no built-in `/mcp`,
+ * `/status`, `/login` and the like under the SDK, so one of these with such a name is what Claude runs.
+ */
+export function ownCommandNames(commands: readonly AvailableCommand[]): ReadonlySet<string> {
+  return new Set(commands.filter((c) => c.source !== "builtin").map((c) => c.name));
+}
+
+/**
+ * The manager tab a message opens instead of being sent: a Claude task's, with nothing but the command in it, or one of the
+ * argument forms `managerSlashTarget` understands. `wait` while it is not known whether the task is one: the same text is a
+ * message for another agent. A command of that name in `own` (`ownCommandNames`) is the person's, and goes to Claude; `own`
+ * null is a list that could not be read, and the manager takes the command as it did before there was a list. `known` answers
+ * whether the task's session has a server or connector of a name (`managerSlashTarget`).
+ */
+export function managerSlashOf(
+  extensions: "yes" | "no" | "loading",
+  text: string,
+  references: readonly TaskReference[],
+  own: ReadonlySet<string> | null,
+  known?: (name: string) => boolean,
+): ManagerSlashTarget | "wait" | null {
+  const target = extensions !== "no" && references.length === 0 ? managerSlashTarget(text, known) : null;
+  if (target !== null && own?.has(/^\S+/.exec(text.trim())![0])) return null;
+  return target !== null && extensions === "loading" ? "wait" : target;
+}
+
+/**
+ * The task the `/` list's discovery names (`api.listAgentCapabilities`): a Claude task with several repositories, whose session
+ * runs at the task's workspace root, which the core reads too. Any other task's list is its folders' alone.
+ */
+export function capabilitiesTaskOf(task: Pick<Task, "id" | "multiRepo" | "repositories">, kind: AgentKind): string | null {
+  return kind === "claude-code" && isMultiRepoTask(task) ? task.id : null;
+}
+
+/** Said when a manager command was kept in the box, see `managerSlashOf`. */
+export const ACCOUNTS_LOADING_HINT = tr("The accounts are still loading. Try again in a moment.");
+/** Said when the manager was opened and the message kept, because a list that decides could not be read, see `routeManagerSlash`. */
+export const LISTS_UNREAD_HINT = tr("Nothing was sent: this task's commands or servers could not be read. The message is still here to try again.");
+/** Shown while a manager command waits for the lists that decide, see `routeManagerSlash`. */
+export const LOOKING_UP_HINT = tr("Looking up this command…");
+/** Said when the lists came and what was pressed was not there any more as it was pressed. */
+export const NOT_DONE_HINT = tr("Nothing was sent or opened: something changed while the command was looked up. Try again.");
+
+/** What the manager would have shown for a command, in the words of the note that says it does not (`ownCommandRunNote`). */
+const MANAGER_SCREEN: Record<ManagerTab, string> = {
+  servers: tr("servers screen"),
+  plugins: tr("plugins screen"),
+  skills: tr("skills screen"),
+  permissions: tr("rules screen"),
+  hooks: tr("hooks screen"),
+  account: tr("account screen"),
+};
+
+/**
+ * What the message box says when a command of the task's own runs where a manager command of that name would have opened the
+ * manager (owner decision: any own command wins, and the box says so): "Runs this repository's /permissions command, not
+ * Agetor's rules screen."
+ */
+export function ownCommandRunNote(cmd: Pick<AvailableCommand, "name" | "source" | "kind">, target: ManagerSlashTarget): string {
+  const whose = cmd.source === "project" ? tr("this repository's") : cmd.source === "plugin" ? t("a plugin's") : tr("your own");
+  const screen = target.intent === "login" ? t("sign-in") : target.intent === "reload" ? tr("reload of plugins") : MANAGER_SCREEN[target.tab ?? "servers"];
+  return t("Runs {whose} {name} {kind}, not Agetor's {screen}.", { whose, name: cmd.name, kind: cmd.kind === "skill" ? t("skill") : t("command"), screen });
+}
+
+/** A message that runs a command of the task's own instead of opening the manager (`routeManagerSlash`), and what the box says. */
+export interface OwnCommandRun {
+  own: string;
+}
+
+export function isOwnCommandRun(r: SlashRoute): r is OwnCommandRun {
+  return typeof r === "object" && r !== null && "own" in r;
+}
+
+/** A message the manager opens for although a list that decides could not be read: it may be one for Claude, so it is kept. */
+export interface UnreadListRoute {
+  unread: ManagerSlashTarget;
+}
+
+/** Where `routeManagerSlash` sends a message: the manager, nowhere yet, an own command, the manager with the message kept, or Claude. */
+export type SlashRoute = ManagerSlashTarget | "wait" | OwnCommandRun | UnreadListRoute | null;
+
+function isUnreadList(r: SlashRoute): r is UnreadListRoute {
+  return typeof r === "object" && r !== null && "unread" in r;
+}
+
+/**
+ * The own command a message runs where the manager would have opened (`managerSlashOf` without `commands`), with the note the box
+ * shows; null when the message is no manager command, or none of `commands` takes its name.
+ */
+export function ownCommandRunOf(
+  extensions: "yes" | "no" | "loading",
+  text: string,
+  references: readonly TaskReference[],
+  commands: readonly AvailableCommand[] | null,
+  known?: (name: string) => boolean,
+): OwnCommandRun | null {
+  if (commands === null) return null;
+  const target = managerSlashOf(extensions, text, references, null, known);
+  if (target === null) return null;
+  const name = /^\S+/.exec(text.trim())![0];
+  const cmd = commands.find((c) => c.source !== "builtin" && c.name === name);
+  if (!cmd) return null;
+  // While the account is loading the target is "wait"; the command's own words still name the screen it would have opened.
+  const screen = target === "wait" ? managerSlashTarget(text, known) : target;
+  return screen === null ? null : { own: ownCommandRunNote(cmd, screen) };
+}
+
+/**
+ * The slash list of a Claude task: the manager's commands first, then what the agent has, without a second row of the same name.
+ * A command of the person's, the repository's or a plugin's own with a manager command's name is listed in its place, and its
+ * row says that it runs instead of the manager.
+ */
+export function withManagerCommands(commands: readonly AvailableCommand[]): AvailableCommand[] {
+  const own = ownCommandNames(commands);
+  const manager = MANAGER_SLASH_COMMANDS.filter((c) => !own.has(c.name));
+  const names = new Set(manager.map((c) => c.name));
+  const said = (c: AvailableCommand): AvailableCommand => {
+    const target = c.source === "builtin" ? null : managerSlashTarget(c.name);
+    if (target === null) return c;
+    const note = ownCommandRunNote(c, target);
+    return { ...c, description: c.description ? `${note} ${c.description}` : note };
+  };
+  return [...manager, ...commands.filter((c) => !names.has(c.name)).map(said)];
+}
+
+/**
+ * Every name may be a server of the task's session: what a press asks before it reads the list, so a connector's name the
+ * list has not been read for yet still reaches `routeManagerSlash`, which decides on the list read then.
+ */
+const anyServerName = (): boolean => true;
+
+/** `known` of `managerSlashOf` for the names of a server list (`ServerRow.name`). */
+function knownServerNames(names: readonly string[]): (name: string) => boolean {
+  const set = new Set(names);
+  return (name) => set.has(name);
+}
+
+/**
+ * The names the Send button, the saved messages and the earlier turns show a manager command with: the task's servers as last
+ * read for a message, or any name while none was read for this task, since a press reads the list then (`routeManagerSlash`).
+ */
+export function shownServerNames(read: { taskId: string; names: readonly string[] } | null, taskId: string): (name: string) => boolean {
+  return read !== null && read.taskId === taskId ? knownServerNames(read.names) : anyServerName;
+}
+
+/**
+ * What Enter takes for a manager command: any name may be a server, as `send()` asks, so a connector added since the last read
+ * still opens the manager where nothing can be sent. A press reads the list, and a name it does not have is a message then.
+ */
+export function enterManagerSlash(
+  extensions: "yes" | "no" | "loading",
+  text: string,
+  references: readonly TaskReference[],
+  own: ReadonlySet<string> | null,
+): ManagerSlashTarget | "wait" | null {
+  return managerSlashOf(extensions, text, references, own, anyServerName);
+}
+
+/**
+ * Holds the routing of a manager command for its task (`routeManagerSlash`): a second press of that task does not act twice,
+ * and another task's press is not held by it. Null when the task's routing is already under way; else what lets go of it.
+ */
+export function holdSlashRouting(held: Set<string>, taskId: string): (() => void) | null {
+  if (held.has(taskId)) return null;
+  held.add(taskId);
+  return () => void held.delete(taskId);
+}
+
+/**
+ * How long a press waits for each list `routeManagerSlash` reads. One that has not come by then is one that cannot be read: the
+ * manager opens, so nothing is sent on a guess, and the press never hangs.
+ */
+export const MANAGER_SLASH_READ_LIMIT_MS = 10_000;
+
+/** `read`'s answer, or null when it fails or has not come in `limitMs`: its signal then ends it, which gives its connection back. */
+function readWithin<T>(read: (signal: AbortSignal) => Promise<T | null>, limitMs: number): Promise<T | null> {
+  return new Promise<T | null>((resolve) => {
+    const late = new AbortController();
+    const timer = setTimeout(() => {
+      resolve(null);
+      late.abort();
+    }, limitMs);
+    Promise.resolve()
+      .then(() => read(late.signal))
+      .then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        () => {
+          clearTimeout(timer);
+          resolve(null);
+        },
+      );
+  });
+}
+
+/**
+ * Where a message that may be a manager command goes, asked right before it goes: the command list of the task's folders is
+ * read again then, so a command the person added a moment ago counts, and a list that was still loading or belongs to another
+ * task does not decide it. A list that cannot be read, or does not come within `limitMs`, says nothing of what it would have
+ * had: the answer is `{ unread }`, the manager opens at what the message names, nothing is sent, and the message stays.
+ *
+ * A command of the task's own with the name wins (owner decision), and the answer says which runs: `{ own }`, the note the box
+ * shows when it sends the message.
+ *
+ * When a connector's name decides it (`/mcp reconnect claude.ai Example Drive` and not `… claude.ai keeps failing`), the
+ * names of the task's servers are read then too (`readServers`). A name of one word after "claude.ai" is the manager's also
+ * when that list cannot be read.
+ */
+export async function routeManagerSlash(
+  extensions: "yes" | "no" | "loading",
+  text: string,
+  references: readonly TaskReference[],
+  readOwn: (signal: AbortSignal) => Promise<readonly AvailableCommand[] | null>,
+  readServers?: (signal: AbortSignal) => Promise<readonly string[] | null>,
+  limitMs: number = MANAGER_SLASH_READ_LIMIT_MS,
+): Promise<SlashRoute> {
+  const candidate = managerSlashOf(extensions, text, references, null, anyServerName);
+  if (candidate === null || candidate === "wait") return candidate;
+  const nameDecides = managerSlashOf(extensions, text, references, null, () => false) === null;
+  const [commands, servers] = await Promise.all([
+    readWithin(readOwn, limitMs),
+    nameDecides && readServers ? readWithin(readServers, limitMs) : Promise.resolve(null),
+  ]);
+  // Without the list, a name of several words may be a connector's.
+  const nameUnknown = nameDecides && servers === null && managerSlashOf(extensions, text, references, null) === null;
+  const known = servers !== null ? knownServerNames(servers) : nameUnknown ? anyServerName : undefined;
+  const target = managerSlashOf(extensions, text, references, commands === null ? null : ownCommandNames(commands), known);
+  if (target !== null && target !== "wait" && (commands === null || nameUnknown)) return { unread: target };
+  return target ?? ownCommandRunOf(extensions, text, references, commands, known);
+}
+
+/**
+ * What Enter does in the composer. A manager command opens the manager in every state, also before the first run and while a
+ * card is open, because nothing is sent, and waits in every state while the account is not known. Otherwise the draft is
+ * saved where it cannot be sent, and an archived task, whose saved messages are frozen, does nothing.
+ */
+export function composerEnterAction(s: { manager: ReturnType<typeof managerSlashOf>; canSend: boolean; modalPending: boolean; archived: boolean }): "manager" | "wait" | "send" | "save" | "nothing" {
+  if (s.manager !== null) return s.manager === "wait" ? "wait" : "manager";
+  if (s.canSend && !s.modalPending) return "send";
+  return s.archived ? "nothing" : "save";
 }
 
 /** Stable empty-array reference for `RunEventList`'s `plans` prop on a task
@@ -264,10 +572,11 @@ type StreamEvent = RunEvent & { id: number; dbId?: number };
 
 /**
  * Resolved display data for the pipeline strip (`run-panel-pipeline-strip`)
- * a step task's panel renders under its header — the pipeline's name plus
- * this step's name, fetched from the parent pipeline task via
- * `api.getPipelineRun`. See `RunPanelBody`'s `pipelineStripCacheRef` /
- * `pipelineStrip` state for how this is fetched and cached.
+ * a step or helper task's panel renders under its header, fetched from the
+ * parent pipeline task via `api.getPipelineRun`. See `RunPanelBody`'s
+ * `pipelineStripCacheRef` / `pipelineStrip` state for how this is fetched and
+ * cached. A helper names the step that asked for it and the persona it runs
+ * as ({@link helperStripNames}); it is not a step of the graph itself.
  *
  * `stepIndex`/`stepTotal` back the D7 "(k/N)" suffix (`docs/plans/
  * pipelines.md` line 209): `stepTotal` is the frozen graph's step count,
@@ -277,11 +586,43 @@ type StreamEvent = RunEvent & { id: number; dbId?: number };
  * like "(7/3)" for a step's 7th execution in a 3-step graph. `null` when the
  * step id can't be found in the graph (or there's no graph yet).
  */
-interface PipelineStripInfo {
-  pipelineName: string;
-  stepName: string;
-  stepIndex: number | null;
-  stepTotal: number;
+export type PipelineStripInfo =
+  | { kind: "step"; pipelineName: string; stepName: string; stepIndex: number | null; stepTotal: number }
+  | { kind: "helper"; stepName: string; personaName: string };
+
+/** The words of a step or helper task's pipeline strip, resolved or not. */
+export function PipelineStripText({
+  state,
+  helper,
+}: {
+  state: PipelineStripInfo | "loading" | "error" | "missing" | null;
+  /** Whether the open task is a helper — what the unresolved wordings say. */
+  helper: boolean;
+}) {
+  if (state === "missing") {
+    return <>{helper ? tr("Helper for a pipeline whose task no longer exists") : tr("Part of a pipeline whose task no longer exists")}</>;
+  }
+  // The second half: the panel is one instance and resets this state in an
+  // effect, so the first render after a task switch still holds the previous
+  // task's strip, which must not caption a helper as a step or the reverse.
+  if (!state || state === "loading" || state === "error" || (state.kind === "helper") !== helper) {
+    return <>{helper ? tr("Helper for a pipeline step") : tr("Part of a pipeline")}</>;
+  }
+  if (state.kind === "helper") {
+    return (
+      <>
+        {t("Helper for step")}{" "}<strong className="font-semibold">{state.stepName}</strong> · {t("persona")}{" "}
+        <strong className="font-semibold">{state.personaName}</strong>
+      </>
+    );
+  }
+  return (
+    <>
+      {t("Part of pipeline")}{" "}<strong className="font-semibold">{state.pipelineName}</strong> · {t("step")}{" "}
+      <strong className="font-semibold">{state.stepName}</strong>
+      {state.stepIndex !== null && state.stepTotal > 0 ? ` (${state.stepIndex}/${state.stepTotal})` : null}
+    </>
+  );
 }
 
 interface Props {
@@ -336,7 +677,7 @@ interface Props {
   homeDir: string;
   onClose: () => void;
   /** Open the git diff viewer for the given task. */
-  onShowDiff: (task: Task) => void;
+  onShowDiff: (task: Task, repo?: string | null) => void;
   onArchive: (t: Task) => void;
   onUnarchive: (t: Task) => void;
   /** Open GitHubDialog's New-PR composer prefilled for this task — see the
@@ -357,19 +698,6 @@ interface Props {
    *  `docs/plans/pipelines.md`). Defaults to a no-op so `RunPanel` compiles
    *  and renders standalone before `App.tsx` threads the real handler. */
   onOpenPipeline?: (parentTaskId: string) => void;
-  /** One-shot request to land on a specific subagent's tab once the panel
-   *  knows that subagent (the pipeline run view's "Open transcript" on a
-   *  satellite's helper). `nonce` makes each request distinct so the same
-   *  id can be re-requested; the panel honours a request exactly once and
-   *  never re-forces the tab on later polls. Also keeps the tab strip
-   *  visible for that helper even after everything has finished. */
-  focusSubagent?: { id: string; nonce: number; consumed?: boolean } | null;
-  /** Called with the request's `nonce` the moment the panel has actually
-   *  selected that helper's tab. App flips the request's `consumed` flag
-   *  in ITS state in response — the "already honoured" bookkeeping lives
-   *  there, not in a ref inside `RunPanelBody`, so a body remount can never
-   *  replay a nonce (M-A2). */
-  onFocusSubagentConsumed?: (nonce: number) => void;
 }
 
 /** No-op default for `Props.onOpenPipeline` — module-level so it's a stable
@@ -393,6 +721,9 @@ export const EXIT_DURATION_MS = 250;
 // parked just past one threshold but within the other would see the pin
 // fire inconsistently depending on which path last updated `nearBottomRef`.
 const NEAR_BOTTOM_PX = 80;
+/** How far above the bottom the transcript must be scrolled before the
+ *  "Jump to latest" button shows. */
+const JUMP_LATEST_PX = 600;
 
 // Upper bound on how long the git-status and PR-mergeability fetches (each
 // declared further down `RunPanelBody`) wait behind the SSE subscription's
@@ -430,12 +761,53 @@ function formatTime(ts: number): string {
 // React, shared with bun-side tests.
 
 /**
+ * The per-run usage / fx provider / title / recovery values folded from a
+ * task's status sentinels, each keyed by `runId` (see the memo in
+ * `RunPanelBody` for the merge rules). The usage sentinel is fed by fx,
+ * cursor, OpenCode, copilot and antigravity; the other three by fx alone, so
+ * the scan is skipped outright for every other kind.
+ */
+export function runStatusSentinels(events: readonly RunEvent[], kind: AgentKind) {
+  const usageByRunId = new Map<string, FxUsagePayload>();
+  const providerByRunId = new Map<string, string>();
+  const titleByRunId = new Map<string, string>();
+  const recoveryByRunId = new Map<string, FxRecoveryPayload>();
+  const maps = { usageByRunId, providerByRunId, titleByRunId, recoveryByRunId };
+  if (kind !== "fx" && kind !== "cursor" && kind !== "opencode" && kind !== "copilot" && kind !== "antigravity") {
+    return maps;
+  }
+  for (const e of events) {
+    if (e.stream !== "status") continue;
+    if (e.data.startsWith(FX_USAGE_STATUS_PREFIX)) {
+      const parsed = parseFxUsage(e.data.slice(FX_USAGE_STATUS_PREFIX.length));
+      if (!parsed) continue;
+      // `agy` reports `used: 0` right after opening a session, before any
+      // prompt: that is not a reading, so it draws no chip.
+      if (kind === "antigravity" && parsed.used === 0 && !parsed.turn) continue;
+      usageByRunId.set(e.runId, mergeFxUsage(usageByRunId.get(e.runId), parsed));
+    } else if (kind !== "fx") {
+      continue;
+    } else if (e.data.startsWith(FX_PROVIDER_STATUS_PREFIX)) {
+      const value = e.data.slice(FX_PROVIDER_STATUS_PREFIX.length).trim();
+      if (value) providerByRunId.set(e.runId, value);
+    } else if (e.data.startsWith(FX_SESSION_TITLE_STATUS_PREFIX)) {
+      const value = e.data.slice(FX_SESSION_TITLE_STATUS_PREFIX.length).trim();
+      if (value) titleByRunId.set(e.runId, value);
+    } else if (e.data.startsWith(FX_RECOVERY_STATUS_PREFIX)) {
+      const parsed = parseFxRecoveryPayload(e.data.slice(FX_RECOVERY_STATUS_PREFIX.length));
+      if (parsed) recoveryByRunId.set(e.runId, parsed);
+    }
+  }
+  return maps;
+}
+
+/**
  * Right-side overlay that shows a task's run history + the live log of the
  * selected run. Renders as a fixed-position panel with a blurred backdrop so
  * the kanban behind it stays visible but de-emphasized. The panel keeps the
  * last task mounted during the exit animation so the slide-out doesn't snap.
  */
-export function RunPanel({ task, stickyUserMessages, agents, harnesses, stacks = [], limitStates = [], onOpenSettingsHarnesses, profiles, onOpenSettingsAgents, onRunTask, agentModels, harnessModels, onRefreshModels, homeDir, onTaskFieldsChanged, onClose, onShowDiff, onArchive, onUnarchive, onOpenPullRequest, onViewPullRequest, onViewIssue, onOpenPipeline = noOpOpenPipeline, focusSubagent = null, onFocusSubagentConsumed }: Props) {
+export const RunPanel = memo(function RunPanel({ task, stickyUserMessages, agents, harnesses, stacks = [], limitStates = [], onOpenSettingsHarnesses, profiles, onOpenSettingsAgents, onRunTask, agentModels, harnessModels, onRefreshModels, homeDir, onTaskFieldsChanged, onClose, onShowDiff, onArchive, onUnarchive, onOpenPullRequest, onViewPullRequest, onViewIssue, onOpenPipeline = noOpOpenPipeline }: Props) {
   // `mountedTask` lags behind `task` so that when the parent sets task → null
   // we keep rendering the old contents while the exit animation plays.
   const [mountedTask, setMountedTask] = useState<Task | null>(task);
@@ -550,7 +922,7 @@ export function RunPanel({ task, stickyUserMessages, agents, harnesses, stacks =
   }, [open, mountedTask]);
 
   // Escape closes the panel — but only when no higher-priority dismissable
-  // layer is up: a modal Dialog (confirm, edit, settings, tmux-missing —
+  // layer is up: a modal Dialog (confirm, edit, settings —
   // each renders `[role="dialog"][aria-modal="true"]`), an open search-select
   // / multi-search-select popover (marked with `[data-popover-open]`), the
   // floating quote pill (marked with `[data-quote-open]` — see
@@ -581,7 +953,7 @@ export function RunPanel({ task, stickyUserMessages, agents, harnesses, stacks =
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (e.defaultPrevented) return;
-      if (document.querySelector('[role="dialog"][aria-modal="true"], [data-popover-open], [data-quote-open], [data-search-open]')) return;
+      if (document.querySelector(`${ESCAPE_HIGHER_LAYERS}, [data-search-open], ${BOARD_DRAG_SELECTOR}`)) return;
       e.preventDefault();
       onCloseRef.current();
     };
@@ -610,6 +982,9 @@ export function RunPanel({ task, stickyUserMessages, agents, harnesses, stacks =
       />
       <aside
         style={{ width }}
+        // Only while open: the aside stays mounted for the exit slide. Dictation reads it to tell that the panel is the layer
+        // above a field that is not inside it (an Escape then closes the panel, not the recording: lib/dictation/escape-layer.ts).
+        data-run-panel-open={open ? "" : undefined}
         className={cn(
           "fixed right-0 top-0 z-40 flex h-full max-w-[90vw] flex-col border-l border-border/60 bg-card shadow-2xl transition-transform duration-300 ease-out",
           open ? "translate-x-0" : "translate-x-full",
@@ -666,12 +1041,201 @@ export function RunPanel({ task, stickyUserMessages, agents, harnesses, stacks =
           onViewPullRequest={onViewPullRequest}
           onViewIssue={onViewIssue}
           onOpenPipeline={onOpenPipeline}
-          focusSubagent={focusSubagent}
-          onFocusSubagentConsumed={onFocusSubagentConsumed}
         />
       </aside>
     </>
   );
+});
+
+/**
+ * Voice dictation delivery into the send box (docs/plans/agetor-whisper.md
+ * §7.4). The pure rules live here so they can be exercised without rendering
+ * the panel.
+ *
+ * `joinDictatedText` is the server's `drafts.append` rule (`backlog-ops.ts`):
+ * a draft with text gets a blank line and the transcript after it, an empty
+ * one takes the transcript as it is.
+ */
+export function joinDictatedText(existing: string, text: string): string {
+  return existing.trim() ? `${existing}\n\n${text}` : text;
+}
+
+/** What `adoptDictatedDraft` decided for the composer. */
+export type DictationAdoption =
+  | { kind: "server"; draft: TaskDraft | null }
+  | { kind: "local"; text: string };
+
+/**
+ * The run panel opened a task while the server was appending a transcript to
+ * its draft (§7.4 rule 4). An untouched composer takes the server's draft; one
+ * the user has edited keeps its own text, with the transcript added unless it
+ * is already there.
+ */
+export function adoptDictatedDraft(
+  pristine: boolean,
+  currentText: string,
+  text: string,
+  serverDraft: TaskDraft | null,
+): DictationAdoption {
+  if (pristine) return { kind: "server", draft: serverDraft };
+  if (!text.trim() || draftEndsWithDictation(currentText, text)) return { kind: "local", text: currentText };
+  return { kind: "local", text: joinDictatedText(currentText, text) };
+}
+
+/**
+ * Is `text` already the last thing in the composer? The panel's own append and
+ * the server's `drafts.append` both join with a blank line, so the dictated
+ * words are the last paragraph (or the whole draft). A plain `includes` took
+ * a short transcript ("yes", "ok") for one the draft merely mentioned and
+ * dropped it (R-S5); a bare `endsWith` would do the same for "I said ok" +
+ * "ok", so the join is part of the test.
+ */
+function draftEndsWithDictation(currentText: string, text: string): boolean {
+  const cur = currentText.trimEnd();
+  const words = text.trim();
+  return cur === words || cur.endsWith(`\n\n${words}`);
+}
+
+/**
+ * Run a send or a save-for-later of the composer so a transcript that lands
+ * meanwhile is not wiped by its clear (R-M2). The WHOLE flow is registered
+ * under the task id and the composer's element from its first line: the
+ * send's own request, the `setInput("")` after it and the draft DELETE it
+ * starts (pushed onto `clears`, awaited here, never earlier than the send
+ * itself). `deliver()` holds the words until it settles, then places them in
+ * the emptied box, or behind the task's draft when the panel left the task. A
+ * failed send settles too (its handler catches), so the words join the text
+ * that is still there. Nothing is delayed: `run` starts at once and the
+ * caller gets its result as soon as the DELETE has answered.
+ */
+export function trackComposerSubmit(
+  taskId: string,
+  composer: Element | null,
+  run: (clears: Promise<unknown>[]) => Promise<void>,
+): Promise<void> {
+  return trackSubmit([taskId, composer], async () => {
+    const clears: Promise<unknown>[] = [];
+    try {
+      await run(clears);
+    } finally {
+      await Promise.allSettled(clears);
+    }
+  });
+}
+
+export type AutosaveVerdict = "seeding" | "unchanged" | "edited";
+
+/**
+ * What one pass of the composer's autosave effect sees. The effect runs in
+ * the same commit as the seed effect of a task switch, when `next` is still
+ * the OUTGOING task's text and `lastSaved` is already the new task's baseline:
+ * judging that as an edit flipped an untouched composer to "edited", so a
+ * dictated transcript the server had appended to the new task's draft was
+ * overwritten by the local copy (R-S5). A pass for a task the effect has not
+ * seen yet is a `seeding` pass: it judges nothing.
+ */
+export function autosaveVerdict(args: {
+  /** The task the previous pass ran for, or null before the first pass. */
+  passTaskId: string | null;
+  taskId: string;
+  next: TaskDraft | null;
+  lastSaved: TaskDraft | null;
+}): AutosaveVerdict {
+  if (args.passTaskId !== args.taskId) return "seeding";
+  return draftsEqual(args.next, args.lastSaved) ? "unchanged" : "edited";
+}
+
+/**
+ * May a finished draft write move the panel's baseline? Only when it is for
+ * the task on screen and no newer write superseded it. The generation counter
+ * is shared by every task, so the outgoing task's flush, answering after a
+ * switch, used to overwrite the new task's baseline with the old task's draft
+ * (R-S5).
+ */
+export function draftWriteStillCurrent(args: {
+  writeTaskId: string;
+  currentTaskId: string;
+  gen: number;
+  currentGen: number;
+}): boolean {
+  return args.writeTaskId === args.currentTaskId && args.gen === args.currentGen;
+}
+
+/** The refs the composer's draft baseline lives in (RunPanel's own refs; plain `{ current }` objects in a test). */
+export interface DraftBaselineRefs {
+  taskId: { current: string };
+  seededTaskId: { current: string | null };
+  lastSaved: { current: TaskDraft | null };
+  input: { current: string };
+  sendRefs: { current: TaskReference[] };
+  /** `TaskDraft.inserted` of the composer's text. */
+  inserted: { current: boolean };
+  /** The write generation `writeDraft` stamps its writes with. */
+  gen: { current: number };
+  pristine: { current: boolean };
+}
+
+/**
+ * The refs half of the seed effect: flush the OUTGOING task's unsaved draft, then make `nextTaskId` the task on screen
+ * with `seeded` as its baseline. The component's state setters (`setInput`, `setSendRefs`) stay in the effect.
+ *
+ * The write generation is bumped AFTER the flush (R2-S10): the counter is shared by every task and a write only moves
+ * the baseline while its generation is still the newest. Switching A -> B -> A while A's save was in flight left that
+ * save the newest, and it passed the "is this the task on screen" test again on the way back, so its answer moved the
+ * baseline of the reseeded composer to the text the composer no longer shows. The next autosave pass read the empty
+ * composer against that baseline as an edit and deleted the draft. A reseed is a new baseline: every write issued
+ * before it, the flush included, is stale.
+ */
+export function reseedDraftBaseline(args: {
+  nextTaskId: string;
+  seeded: TaskDraft | null;
+  refs: DraftBaselineRefs;
+  writeDraft: (taskId: string, draft: TaskDraft | null) => void;
+  cancelTimer: () => void;
+}): void {
+  const { refs, nextTaskId, seeded } = args;
+  const prevTaskId = refs.taskId.current;
+  if (refs.seededTaskId.current !== null && refs.seededTaskId.current !== nextTaskId) {
+    const pending = normalizeDraft(refs.input.current, refs.sendRefs.current, refs.inserted.current);
+    if (!draftsEqual(pending, refs.lastSaved.current)) {
+      args.writeDraft(prevTaskId, pending);
+    }
+  }
+  args.cancelTimer();
+  refs.gen.current++;
+  refs.taskId.current = nextTaskId;
+  refs.input.current = seeded?.text ?? "";
+  refs.sendRefs.current = seeded?.references ?? [];
+  refs.inserted.current = seeded?.inserted === true;
+  refs.lastSaved.current = seeded;
+  refs.seededTaskId.current = nextTaskId;
+  refs.pristine.current = true;
+}
+
+/**
+ * A worktree branch is `agetor/<short-id>-<slug>`: only the slug words are
+ * worth priming the speech model with. Any other branch name passes through.
+ */
+export function worktreeBranchSlug(branch: string | null | undefined): string | null | undefined {
+  if (!branch) return branch;
+  return /^agetor\/[0-9a-f]{4,}-(.+)$/i.exec(branch)?.[1] ?? branch;
+}
+
+/**
+ * The names the speech model is primed with for this task: its repository
+ * folder, branches and attached files. The composer adds the scope's own
+ * repository and branch and the `@` tokens in the text on top of these.
+ */
+export function runPanelProjectWords(
+  task: Pick<Task, "workdir" | "branch" | "baseBranch">,
+  refs: readonly TaskReference[],
+): string[] {
+  return dictationProjectWords([
+    projectNameOf(task.workdir),
+    worktreeBranchSlug(task.branch),
+    task.baseBranch,
+    ...refs.map((ref) => projectNameOf(ref.path)),
+  ]);
 }
 
 /**
@@ -704,8 +1268,6 @@ function RunPanelBody({
   onViewPullRequest,
   onViewIssue,
   onOpenPipeline,
-  focusSubagent,
-  onFocusSubagentConsumed,
 }: {
   task: Task;
   stickyUserMessages: boolean;
@@ -734,7 +1296,7 @@ function RunPanelBody({
    *  `selectedIdRef` is already null. */
   openRef: React.RefObject<boolean>;
   onClose: () => void;
-  onShowDiff: (task: Task) => void;
+  onShowDiff: (task: Task, repo?: string | null) => void;
   onArchive: (t: Task) => void;
   onUnarchive: (t: Task) => void;
   onOpenPullRequest: (prefill: GitHubPullPrefill) => void;
@@ -744,13 +1306,19 @@ function RunPanelBody({
    *  on the outer `RunPanel` component. Always a function by the time it
    *  reaches here (defaulted at the `RunPanel` call site). */
   onOpenPipeline: (parentTaskId: string) => void;
-  /** See `Props.focusSubagent` on the outer `RunPanel`. */
-  focusSubagent: { id: string; nonce: number; consumed?: boolean } | null;
-  /** See `Props.onFocusSubagentConsumed` on the outer `RunPanel`. */
-  onFocusSubagentConsumed: ((nonce: number) => void) | undefined;
 }) {
   const archived = task.archivedAt != null;
   const kind = harnessKindOf(task.agent, harnesses);
+  const extensions = claudeExtensionsOf(task, harnesses);
+  const claudeTask = extensions === "yes";
+  // Opens the manager. The window gives the focus back to what had it, so that must still be there then: the header's button
+  // always is, unlike a notice or a saved message that the visit used up.
+  const managerButtonRef = useRef<HTMLButtonElement>(null);
+  const openManager = (to: Partial<ManagerSlashTarget> = {}, returnTo: HTMLElement | null = managerButtonRef.current) => {
+    // Not out of a question that was asked while the command was looked up: the manager opens beneath it.
+    if (returnTo && hasDialogKeyboard(returnTo)) returnTo.focus({ preventScroll: true });
+    openClaudeExt({ scope: { task: task.id }, ...to });
+  };
   /** The task id this render's async handlers should be writing state for.
    *  RunPanelBody is NOT remounted on task switch (see `RunPanel`'s call
    *  site in App.tsx), so an async handler (`send`, `saveForLater`,
@@ -764,6 +1332,12 @@ function RunPanelBody({
    *  against `currentTaskIdRef.current` after every `await` before writing
    *  shared per-task state. */
   const currentTaskIdRef = useRef(task.id);
+  // Whether the panel is open: closing it takes this body away and leaves `currentTaskIdRef` as it was.
+  const mountedRef = useRef(false);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   // Agent-profile header chip: `resolveTaskProfileDisplay` gives the
   // deleted flag + summary (live profile until the task's first run — plan
   // D2 — else the frozen snapshot); `agentProfileForCard` resolves the
@@ -796,8 +1370,18 @@ function RunPanelBody({
    *  (see `rebuilt-mask.ts`). Null means "use the live streamed events
    *  as normal". */
   const [rebuilt, setRebuilt] = useState<
-    { sessionId: string; events: RunEvent[]; maxLiveEventIdAtSnapshot: number } | null
+    { sessionId: string; events: RunEvent[]; maxLiveEventIdAtSnapshot: number; throughDbId: number | null } | null
   >(null);
+  /** The snapshot's mask as the SSE batch flush reads it (see the effect
+   *  next to `rebuiltRunIds`). `owner` is the `rebuilt` value it was made for. */
+  const rebuiltMaskRef = useRef<
+    { maxLiveEventIdAtSnapshot: number; throughDbId: number | null; runIds: Set<string>; owner: object } | null
+  >(null);
+  /** Drop the snapshot, and its mask with it, at once. */
+  const clearRebuilt = () => {
+    rebuiltMaskRef.current = null;
+    setRebuilt(null);
+  };
   const [rebuildBusy, setRebuildBusy] = useState(false);
   const [rebuildNote, setRebuildNote] = useState<string | null>(null);
   /** Bumped when a snapshot reset replaces the whole stream window (see the
@@ -826,13 +1410,14 @@ function RunPanelBody({
   const [activeStream, setActiveStream] = useState<string>("main");
   /** Formatted handoff cards render (and search indexes handoff field values
    *  instead of the raw JSON — `docs/plans/formatted-handoff.md` D10) only on
-   *  a pipeline step task's Main stream, on a harness whose assistant events
-   *  carry whole messages (K2: gemini/antigravity delta streams stay raw).
+   *  a pipeline step task's Main stream (not a helper's: its handoff has no
+   *  next step and no history record), on a harness whose assistant events
+   *  carry whole messages (K2: gemini delta streams stay raw).
    *  Derived from primitives up here so the search memo below can read it;
    *  the full `handoffView` context value is built further down, next to the
    *  roots and the parent's run it also needs. */
   const handoffCardsOn = handoffCardsEnabled({
-    isStepTask: task.pipelineParentId != null,
+    isStepTask: task.pipelineParentId != null && task.helperOfTaskId == null,
     kind,
     mainStream: activeStream === "main",
   });
@@ -841,6 +1426,23 @@ function RunPanelBody({
    *  `activeStream === "main"` or archival state — it works identically on a
    *  subagent tab or an archived task's frozen log. */
   const [searchOpen, setSearchOpen] = useState(false);
+  // The panel's tab (Conversation, Changes, Terminal, Runs, Details) and the
+  // transcript's "Jump to latest" button. Both per task: reset lines in the
+  // `[task.id]` effect. The tab is also tagged with its task, so the first
+  // render after a switch is already on Conversation: a Changes tab left
+  // open must not mount (and read the diff) for the next task ahead of its
+  // event stream.
+  const panelTabTaskRef = useRef(task.id);
+  panelTabTaskRef.current = task.id;
+  const [panelTabState, setPanelTabState] = useState<{ taskId: string; tab: TaskPanelTab }>({ taskId: task.id, tab: "conversation" });
+  const panelTab: TaskPanelTab = panelTabState.taskId === task.id ? panelTabState.tab : "conversation";
+  const setPanelTab = useCallback((tab: TaskPanelTab) => {
+    setPanelTabState({ taskId: panelTabTaskRef.current, tab });
+  }, []);
+  const [showJumpLatest, setShowJumpLatest] = useState(false);
+  // Run pressed in the header: tagged with the task id it was pressed for,
+  // so a task switch mid-start leaves no other task's button disabled.
+  const [startingFor, setStartingFor] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   /** The live query, for the imperative highlight effect's `EXPAND_EVENT`
    *  detail (the handoff card's "in handoff" hint reads it) — a ref so the
@@ -1020,7 +1622,7 @@ function RunPanelBody({
     setHasMoreEarlier(false);
     historyGenRef.current++;
     setLoadingEarlier(false);
-    setRebuilt(null);
+    clearRebuilt();
     setRebuildNote(null);
     setStreamGapNotice(false);
     setInteractions([]);
@@ -1076,6 +1678,9 @@ function RunPanelBody({
     setSending(false);
     setSendHint(null);
     setBacklogBusy(false);
+    // The server names read for the task before are not this task's. A slash command still routed for a task is kept by its id
+    // (`routingSlashRef`): it holds that task's box, when it is shown again too, and no other.
+    setKnownServers(null);
     setRebuildBusy(false);
     // fx-only busy flags (Resume / Cancel auto-resume buttons) — same per-task
     // scope as `sending`: a click on task A must not leave B's button disabled.
@@ -1094,11 +1699,17 @@ function RunPanelBody({
     // module-level registry keyed by task id (`isPrBatchRunning`), so a
     // switch away and back still shows the walk that is running for it.
     setRepoTab(null);
+    // Every task opens on its conversation, scrolled to the latest message.
+    setPanelTab("conversation");
+    setShowJumpLatest(false);
     // The Create-PRs dialog, the single chip's planning flag and the header PR
     // menu belong to the task they were opened for.
     setCreatePrsOpen(false);
     setChipBusy(false);
     setPrMenu(null);
+    // The next task's overview of its Claude extensions is read once its own
+    // stream is ready.
+    setExtTaskId(null);
     // `editingId` (the backlog tray's inline-editor state) lives inside the
     // `BacklogTray` child component, not here — it's reset by keying that
     // component on `task.id` at its call site below instead (a fresh mount
@@ -1109,9 +1720,56 @@ function RunPanelBody({
     resolveConflictsSentTimerRef.current = null;
   }, [task.id]);
 
+  // Claude's MCP servers, plugins and skills: the header button's count and
+  // the notice, from the manager's store (its events come over the app stream,
+  // so this opens none). The first read waits for this task's stream like the
+  // other fetches of a switch; an archived task runs nothing that could need
+  // the user.
+  const [extTaskId, setExtTaskId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!claudeTask || archived) return;
+    let cancelled = false;
+    void awaitStreamReady(task.id).then(() => {
+      if (!cancelled) setExtTaskId(task.id);
+    });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `awaitStreamReady` is a new function every render and reads refs only.
+  }, [task.id, claudeTask, archived]);
+  const extOverview = useClaudeExtOverview(claudeTask && !archived && extTaskId === task.id ? task.id : null);
+  const extSigns = managerSigns(extOverview);
+  const extBadge = extSigns.badge;
+
   // Latest run for this task — drives the send button, indicator, and
   // JSONL rebuild target. Newest first in `runs`.
   const latestRun = runs[0] ?? null;
+  // Read when a rebuild answers, after the effect or handler that asked closed over `runs`.
+  const runsRef = useRef(runs);
+  runsRef.current = runs;
+
+  /** Install a rebuild's events as the snapshot, unless output it may not
+   *  cover was already received (`arrivedPastRebuildBoundary`). `boundary` is
+   *  the last event id received when the rebuild was asked for; `throughDbId`
+   *  the route's `throughEventId`, which covers the saved rows of a replay
+   *  still arriving (`rebuilt-mask.ts`). */
+  const installRebuild = (sessionId: string, rebuiltEvents: RunEvent[], boundary: number, throughDbId: number | undefined): boolean => {
+    const maskedRuns = runsRef.current.filter((r) => r.claudeSessionId === sessionId);
+    const masked = new Set(maskedRuns.map((r) => r.id));
+    // A running run can save a row (its user echo) before its line reaches the
+    // transcript, so `throughDbId` covers only a session with no run in flight
+    // (the auto-rebuild's case); a manual rebuild mid-run keeps the arrival rule.
+    const settled = maskedRuns.every((r) => r.status !== "running");
+    const snapshot = {
+      maxLiveEventIdAtSnapshot: boundary,
+      throughDbId: settled && typeof throughDbId === "number" ? throughDbId : null,
+    };
+    if (arrivedPastRebuildBoundary(snapshot, eventsRef.current, masked)) return false;
+    const next = { sessionId, events: rebuiltEvents, ...snapshot };
+    setRebuilt(next);
+    // Published now, not by an effect: a batch flushed before an effect runs
+    // must already clear this snapshot for a newer event.
+    rebuiltMaskRef.current = { ...snapshot, runIds: masked, owner: next };
+    return true;
+  };
 
   const rebuildFromJsonl = async () => {
     if (!latestRun || !latestRun.claudeSessionId || rebuildBusy) return;
@@ -1119,31 +1777,32 @@ function RunPanelBody({
     const sentTaskId = task.id;
     setRebuildBusy(true);
     setRebuildNote(null);
+    const sessionId = latestRun.claudeSessionId;
+    // The coverage boundary: everything received before the request is in the transcript the core reads.
+    const boundary = nextEventIdRef.current - 1;
     try {
       const res = await api.rebuildRunEvents(latestRun.id);
       if (currentTaskIdRef.current !== sentTaskId) return;
       if (res.events.length === 0) {
-        setRebuildNote(res.reason ?? "no events found in JSONL");
+        setRebuildNote(res.reason ?? tr("no events found in JSONL"));
         return;
       }
-      setRebuilt({
-        sessionId: latestRun.claudeSessionId,
-        events: res.events,
-        // "Everything observed so far" — see `nextEventIdRef`.
-        maxLiveEventIdAtSnapshot: nextEventIdRef.current - 1,
-      });
+      if (!installRebuild(sessionId, res.events, boundary, res.throughEventId)) {
+        setRebuildNote(tr("New output arrived during the rebuild, so the live stream is shown. Rebuild again once it is quiet."));
+        return;
+      }
       // The route byte-budgets the snapshot (newest events first); when it
       // had to cut older ones it says so, and "Load earlier" pages the rest
       // — same handling as the auto-rebuild effect below.
       if (res.hasMore) setHasMoreEarlier(true);
       setRebuildNote(
         res.hasMore
-          ? `Loaded the most recent ${res.events.length} events from session JSONL — older history is available via "Load earlier messages".`
-          : `Loaded ${res.events.length} events from session JSONL.`,
+          ? t("Loaded the most recent {count} events from session JSONL — older history is available via \"Load earlier messages\".", { count: res.events.length })
+          : t("Loaded {count} events from session JSONL.", { count: res.events.length }),
       );
     } catch (e) {
       if (currentTaskIdRef.current !== sentTaskId) return;
-      setRebuildNote(`rebuild failed: ${(e as Error).message}`);
+      setRebuildNote(t("rebuild failed: {error}", { error: (e as Error).message }));
     } finally {
       if (currentTaskIdRef.current === sentTaskId) setRebuildBusy(false);
     }
@@ -1206,8 +1865,8 @@ function RunPanelBody({
     // window is occluded / minimized / on another Space. If the user
     // backgrounds agetor mid-turn, the scheduled rAF never fires, buffered
     // events pile up, and the stream looks frozen until the window is
-    // re-activated (which is why "open the tmux session" — i.e. clicking back
-    // into agetor — appeared to "refresh" it). So the buffer races the rAF
+    // re-activated (which is why clicking back into agetor appeared to
+    // "refresh" it). So the buffer races the rAF
     // against a setTimeout fallback (for when the webview isn't painting), and
     // we also drain on visibility/focus the instant the window returns. The
     // arm/flush bookkeeping (and the re-arm-after-flush invariant that fixes
@@ -1248,6 +1907,7 @@ function RunPanelBody({
         subagentsPollKickRef.current();
       }, KICK_DEBOUNCE_MS - elapsed);
     };
+    let lastFlushAt = 0;
     const buffer = createEventBuffer<StreamEvent>(
       (batch) => {
         // Trim from the front once the live window exceeds EVENTS_WINDOW_MAX
@@ -1307,21 +1967,46 @@ function RunPanelBody({
         if (mask) {
           const invalidated = batch.some((e) =>
             invalidatesRebuiltSnapshot(
-              { maxLiveEventIdAtSnapshot: mask.maxLiveEventIdAtSnapshot },
+              { maxLiveEventIdAtSnapshot: mask.maxLiveEventIdAtSnapshot, throughDbId: mask.throughDbId },
               e,
               mask.runIds,
             ),
           );
           if (invalidated) {
-            setRebuilt(null);
+            clearRebuilt();
             setRebuildNote(null);
           }
         }
       },
       (flush) => {
-        const raf = requestAnimationFrame(flush);
-        const timer = setTimeout(flush, FLUSH_FALLBACK_MS);
-        return () => { cancelAnimationFrame(raf); clearTimeout(timer); };
+        // Coalesce streaming flushes to ~12.5 Hz (80 ms floor) while keeping
+        // the first flush after idle immediate on the next animation frame.
+        // Cuts React render & O(N) pass rate ~5× during fast multi-task
+        // streaming without adding noticeable latency; `flushNow` (focus /
+        // visibility) still drains immediately.
+        const FLUSH_MIN_INTERVAL_MS = 80;
+        const now = performance.now();
+        const elapsed = now - lastFlushAt;
+        const runFlush = () => {
+          lastFlushAt = performance.now();
+          flush();
+        };
+        if (elapsed >= FLUSH_MIN_INTERVAL_MS) {
+          const raf = requestAnimationFrame(runFlush);
+          const timer = setTimeout(runFlush, FLUSH_FALLBACK_MS);
+          return () => { cancelAnimationFrame(raf); clearTimeout(timer); };
+        }
+        let raf = 0;
+        const delay = Math.max(0, FLUSH_MIN_INTERVAL_MS - elapsed);
+        const gateTimer = setTimeout(() => {
+          raf = requestAnimationFrame(runFlush);
+        }, delay);
+        const fallbackTimer = setTimeout(runFlush, FLUSH_FALLBACK_MS);
+        return () => {
+          clearTimeout(gateTimer);
+          clearTimeout(fallbackTimer);
+          if (raf) cancelAnimationFrame(raf);
+        };
       },
     );
     // When the window comes back to the foreground, drain immediately rather
@@ -1449,7 +2134,7 @@ function RunPanelBody({
           setHasMoreEarlier(meta.hasMore);
           // The JSONL splice masked the old window; drop it and let the
           // auto-rebuild effect recompute it for the current latest run.
-          setRebuilt(null);
+          clearRebuilt();
           setRebuildNote(null);
           setRebuildEpoch((n) => n + 1);
           setActiveMatchId(null);
@@ -1509,15 +2194,17 @@ function RunPanelBody({
   // between claude tool calls and the panel mount). The SSE subscription
   // picks up new ones from here on. The fetch is in flight while that
   // stream can update a card or resolve one, so the snapshot is merged
-  // into the live list — replacing it would put the stale card back.
-  useEffect(() => {
-    let cancelled = false;
-    void api.listPendingInteractions(task.id).then((list) => {
-      if (cancelled) return;
-      setInteractions((cur) => mergePendingInteractionSnapshot(cur, list, resolvedInteractionIdsRef.current));
-    }).catch(() => { /* ignore — empty start is fine */ });
-    return () => { cancelled = true; };
-  }, [task.id]);
+  // into the live list — replacing it would put the stale card back. A failed
+  // fetch is retried (`bootstrapPendingInteractions`): the stream doesn't
+  // replay a card raised before it subscribed, so giving up would hide that
+  // card while its turn waits on it.
+  useEffect(
+    () => bootstrapPendingInteractions(
+      () => api.listPendingInteractions(task.id),
+      (list) => setInteractions((cur) => mergePendingInteractionSnapshot(cur, list, resolvedInteractionIdsRef.current)),
+    ),
+    [task.id],
+  );
 
   // Stable identity so RunEventList's memoized block tree isn't invalidated
   // on every parent re-render (e.g. the 2s runs poll). `setInteractions` is a
@@ -1545,6 +2232,10 @@ function RunPanelBody({
   const runActiveRef = useRef(false);
   const subagentActiveRef = useRef(false);
   const interactionPendingRef = useRef(false);
+  // A note that an earlier build's session holds the task sits on a finished run and goes when that session does, with no
+  // event of its own: the runs poll stays on while one shows (review M22).
+  const legacyNoted = runs.some((r) => !!r.legacyNote);
+  const legacyNotedRef = useRef(false);
   const runsPollKickRef = useRef<() => void>(() => {});
   const subagentsPollKickRef = useRef<() => void>(() => {});
   const runsPollEvaluateRef = useRef<() => void>(() => {});
@@ -1554,6 +2245,7 @@ function RunPanelBody({
     runActiveRef.current = latestRun?.status === "running";
     subagentActiveRef.current = subagentList.some((s) => s.status === "running");
     interactionPendingRef.current = interactions.length > 0;
+    legacyNotedRef.current = legacyNoted;
     // Re-arm (or re-suspend) both polls now that the activity picture changed
     // — e.g. the latest run just resolved (stop) or a subagent just finished
     // while the run was already idle (also stop; the reverse case, a run/
@@ -1561,7 +2253,7 @@ function RunPanelBody({
     // effects below, but this keeps both polls honest either way).
     runsPollEvaluateRef.current();
     subagentsPollEvaluateRef.current();
-  }, [latestRun?.status, subagentList, interactions.length]);
+  }, [latestRun?.status, subagentList, interactions.length, legacyNoted]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1616,7 +2308,7 @@ function RunPanelBody({
     // SSE event, so a change on the server side is never missed for long.
     const evaluate = () => {
       const shouldRun = !document.hidden
-        && (runActiveRef.current || subagentActiveRef.current || interactionPendingRef.current);
+        && (runActiveRef.current || subagentActiveRef.current || interactionPendingRef.current || legacyNotedRef.current);
       if (shouldRun === armed) return;
       armed = shouldRun;
       if (shouldRun) startTimer(); else stopTimer();
@@ -1747,6 +2439,9 @@ function RunPanelBody({
     // The task id alone isn't enough: a `snapshotRequired` reconnect
     // replaces the window under the same task — see `historyGenRef`.
     const sentGen = historyGenRef.current;
+    // Taken now as well: if another panel tab is shown when the page lands,
+    // the log is display:none and reads 0 for both.
+    const sentScroll = el ? { prevScrollHeight: el.scrollHeight, prevScrollTop: el.scrollTop } : null;
     setLoadingEarlier(true);
     void api.fetchTaskEventsPage(sentTaskId, earliestId)
       .then((page) => {
@@ -1772,11 +2467,21 @@ function RunPanelBody({
             return { ...ev, id: prevEventIdRef.current--, dbId: ev.id };
           });
           if (el) {
-            scrollRestoreRef.current = { prevScrollHeight: el.scrollHeight, prevScrollTop: el.scrollTop };
+            scrollRestoreRef.current = el.getClientRects().length > 0
+              ? { prevScrollHeight: el.scrollHeight, prevScrollTop: el.scrollTop }
+              : sentScroll;
           }
           const next = [...mapped, ...eventsRef.current];
           eventsRef.current = next;
           setEvents(next);
+          // A JSONL snapshot stands in for every main row of its runs but
+          // `status` (kept beside it), so it would hide the older rows just
+          // fetched: show the stored rows instead. A page of status rows only
+          // keeps the snapshot.
+          if (rebuiltMaskRef.current && mapped.some((ev) => !ev.subagentId && ev.stream !== "status" && rebuiltMaskRef.current!.runIds.has(ev.runId))) {
+            clearRebuilt();
+            setRebuildNote(null);
+          }
         }
         setEarliestId(page.earliestId);
         setHasMoreEarlier(page.hasMore);
@@ -1791,6 +2496,16 @@ function RunPanelBody({
       });
   }, [task.id, earliestId, hasMoreEarlier, loadingEarlier]);
 
+  // A restore still pending from another task (its page landed while another
+  // panel tab hid the log) must not move the next task's transcript.
+  // Declared before the restore effect so it runs first on the switch commit.
+  const scrollRestoreTaskRef = useRef(task.id);
+  useLayoutEffect(() => {
+    if (scrollRestoreTaskRef.current === task.id) return;
+    scrollRestoreTaskRef.current = task.id;
+    scrollRestoreRef.current = null;
+  }, [task.id]);
+
   // Restores scroll position after "Load earlier" prepends older events above
   // the current viewport — without this the browser leaves `scrollTop`
   // unchanged, which visually yanks the previously-visible content down by
@@ -1801,8 +2516,11 @@ function RunPanelBody({
   useLayoutEffect(() => {
     const pending = scrollRestoreRef.current;
     if (!pending) return;
-    scrollRestoreRef.current = null;
     const el = logRef.current;
+    // A hidden log (another panel tab shown) has no layout: keep the
+    // restore for the commit that shows the Conversation pane again.
+    if (el && el.getClientRects().length === 0) return;
+    scrollRestoreRef.current = null;
     if (!el) return;
     const delta = el.scrollHeight - pending.prevScrollHeight;
     el.scrollTop = pending.prevScrollTop + delta;
@@ -1943,13 +2661,15 @@ function RunPanelBody({
       // clearing them doesn't change `latestRun`, the only thing gating
       // re-runs, and is a no-op (bails to the same reference) once already
       // clear.
-      setRebuilt((prev) => (prev ? null : prev));
+      clearRebuilt();
       setRebuildNote((prev) => (prev ? null : prev));
       return;
     }
     if (!latestRun.claudeSessionId) return;
     const sessionId = latestRun.claudeSessionId;
     let cancelled = false;
+    // The coverage boundary: everything received before the request is in the transcript the core reads.
+    const boundary = nextEventIdRef.current - 1;
     // Bounded to EVENTS_WINDOW_MAX — the same cap the live stream itself is
     // held to (see the SSE batch-flush trim above). Without a limit here, the
     // auto-rebuild silently replaced the panel's bounded window with an
@@ -1958,13 +2678,9 @@ function RunPanelBody({
     void api.rebuildRunEvents(latestRun.id, EVENTS_WINDOW_MAX).then((res) => {
       if (cancelled) return;
       if (res.events.length > 0) {
-        setRebuilt({
-          sessionId,
-          events: res.events,
-          // "Everything observed so far" — see `nextEventIdRef`.
-          maxLiveEventIdAtSnapshot: nextEventIdRef.current - 1,
-        });
-        setRebuildNote(`Loaded ${res.events.length} events from session JSONL.`);
+        // Output received during the rebuild may be missing from it: stay on the live stream.
+        if (!installRebuild(sessionId, res.events, boundary, res.throughEventId)) return;
+        setRebuildNote(t("Loaded {count} events from session JSONL.", { count: res.events.length }));
         // The rebuild itself has no DB row ids to page from (JSONL events are
         // synthesized, not persisted `run_events` rows), so this only ever
         // grows the affordance's visibility — it never clobbers an
@@ -1978,7 +2694,7 @@ function RunPanelBody({
   }, [latestRun?.id, latestRun?.status, latestRun?.claudeSessionId, rebuildEpoch]);
 
   /** All run ids that share `rebuilt.sessionId`. A single claude session
-   *  spans every turn within one tmux session, and each turn is its own
+   *  spans every turn within one agent host session, and each turn is its own
    *  run row, so the rebuild's events stand in for events from any run
    *  with that sessionId — not just the latest one. */
   const rebuiltRunIds = useMemo(() => {
@@ -1997,11 +2713,15 @@ function RunPanelBody({
    *  effect-setup time — without this ref it would keep checking against a
    *  stale (or even already-cleared) snapshot instead of the current one.
    *  `null` (no active snapshot) short-circuits the check entirely. */
-  const rebuiltMaskRef = useRef<{ maxLiveEventIdAtSnapshot: number; runIds: Set<string> } | null>(null);
+  //  The ref is set and cleared where `rebuilt` is (`installRebuild`,
+  //  `clearRebuilt`), never by this effect: an effect still pending from an
+  //  earlier render would put back a mask a later install replaced. The effect
+  //  only follows the run ids of the snapshot the ref already holds.
   useEffect(() => {
-    rebuiltMaskRef.current = rebuilt && rebuiltRunIds
-      ? { maxLiveEventIdAtSnapshot: rebuilt.maxLiveEventIdAtSnapshot, runIds: rebuiltRunIds }
-      : null;
+    const mask = rebuiltMaskRef.current;
+    if (mask && rebuilt && rebuiltRunIds && mask.owner === rebuilt) {
+      rebuiltMaskRef.current = { ...mask, runIds: rebuiltRunIds };
+    }
   }, [rebuilt, rebuiltRunIds]);
 
   /** The task's own (main) agent events — everything not tagged to a subagent.
@@ -2026,13 +2746,11 @@ function RunPanelBody({
    *  `fx-provider:`/`fx-title:`/`fx-recovery:` — is already a complete
    *  value; for recovery specifically, the newest sentinel for a run is
    *  exactly the state that matters, since fx emits one per retry attempt
-   *  plus a final terminal one). The usage sentinel is fed by fx and by
-   *  cursor (whose `result.usage` the cursor mapper forwards on the same
-   *  `{turn}` shape), the other three by fx alone — so the scan is skipped
-   *  outright for every other agent kind, which never emits any of them
+   *  plus a final terminal one). Which kinds feed which sentinel is
+   *  `runStatusSentinels`' contract; kinds that emit none are skipped there
    *  (scanning the full, possibly windowed, event list on every render for
-   *  them would be pure waste) — and combined into a single pass over
-   *  `events` so a streamed fx task doesn't pay for four independent full
+   *  them would be pure waste), and the four maps come out of a single pass
+   *  over `events` so a streamed fx task doesn't pay for four independent full
    *  scans of the same (up to `EVENTS_WINDOW_MAX`-sized) array on every
    *  chunk. Note the same
    *  windowing applies here as everywhere else `events` is read: once an
@@ -2040,34 +2758,10 @@ function RunPanelBody({
    *  (`eventWindowKeepCount`/`EVENTS_WINDOW_MAX`), its chips (and any
    *  recovery notice derived from it) disappear too — intended, not a bug
    *  to chase. */
-  const { usageByRunId, providerByRunId, titleByRunId, recoveryByRunId } = useMemo(() => {
-    const usage = new Map<string, FxUsagePayload>();
-    const provider = new Map<string, string>();
-    const title = new Map<string, string>();
-    const recovery = new Map<string, FxRecoveryPayload>();
-    if (kind !== "fx" && kind !== "cursor" && kind !== "opencode" && kind !== "copilot") {
-      return { usageByRunId: usage, providerByRunId: provider, titleByRunId: title, recoveryByRunId: recovery };
-    }
-    for (const e of events) {
-      if (e.stream !== "status") continue;
-      if (e.data.startsWith(FX_USAGE_STATUS_PREFIX)) {
-        const parsed = parseFxUsage(e.data.slice(FX_USAGE_STATUS_PREFIX.length));
-        if (parsed) usage.set(e.runId, mergeFxUsage(usage.get(e.runId), parsed));
-      } else if (kind !== "fx") {
-        continue;
-      } else if (e.data.startsWith(FX_PROVIDER_STATUS_PREFIX)) {
-        const value = e.data.slice(FX_PROVIDER_STATUS_PREFIX.length).trim();
-        if (value) provider.set(e.runId, value);
-      } else if (e.data.startsWith(FX_SESSION_TITLE_STATUS_PREFIX)) {
-        const value = e.data.slice(FX_SESSION_TITLE_STATUS_PREFIX.length).trim();
-        if (value) title.set(e.runId, value);
-      } else if (e.data.startsWith(FX_RECOVERY_STATUS_PREFIX)) {
-        const parsed = parseFxRecoveryPayload(e.data.slice(FX_RECOVERY_STATUS_PREFIX.length));
-        if (parsed) recovery.set(e.runId, parsed);
-      }
-    }
-    return { usageByRunId: usage, providerByRunId: provider, titleByRunId: title, recoveryByRunId: recovery };
-  }, [events, kind]);
+  const { usageByRunId, providerByRunId, titleByRunId, recoveryByRunId } = useMemo(
+    () => runStatusSentinels(events, kind),
+    [events, kind],
+  );
 
   /** Background/sub-agent events bucketed by subagent id, in arrival order. */
   const subagentEventsById = useMemo(() => {
@@ -2288,9 +2982,14 @@ function RunPanelBody({
       if (document.querySelector(FIND_SHORTCUT_BLOCKING_LAYERS)) return;
       if ((e.target as Element | null)?.closest?.(".xterm")) return;
       e.preventDefault();
+      setPanelTab("conversation");
       if (searchOpen) {
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
+        // Another tab may be showing, so the Conversation pane (and the
+        // input in it) is display:none until the tab switch renders.
+        requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        });
         return;
       }
       setSearchOpen(true);
@@ -2319,7 +3018,8 @@ function RunPanelBody({
       if (e.key !== "Escape") return;
       // Already handled by a layer above (see the panel-close listener).
       if (e.defaultPrevented) return;
-      if (document.querySelector('[role="dialog"][aria-modal="true"], [data-popover-open], [data-quote-open]')) return;
+      // A held board card owns this Escape (dnd-kit puts it back).
+      if (document.querySelector(`${ESCAPE_HIGHER_LAYERS}, ${BOARD_DRAG_SELECTOR}`)) return;
       e.preventDefault();
       closeSearch();
     };
@@ -2368,16 +3068,16 @@ function RunPanelBody({
       if (s.parentKind === "monitor") monitors++;
       else if (s.parentKind === "bg_session") shells++;
       else if (s.parentKind === "workflow") workflows++;
-      // Task-tool subagents, workflow agents and OpenCode child sessions
-      // (`opencode_subagent`) all read as agents.
+      // Task-tool subagents, workflow agents, OpenCode child sessions and
+      // Copilot / Antigravity subagents all read as agents.
       else agents++;
     }
     const parts: string[] = [];
-    if (monitors > 0) parts.push(`${monitors} monitor${monitors > 1 ? "s" : ""}`);
-    if (shells > 0) parts.push(`${shells} shell${shells > 1 ? "s" : ""}`);
-    if (workflows > 0) parts.push(`${workflows} workflow${workflows > 1 ? "s" : ""}`);
-    if (agents > 0) parts.push(`${agents} agent${agents > 1 ? "s" : ""}`);
-    return parts.length > 0 ? `Holding in running — ${parts.join(" · ")} still active` : null;
+    if (monitors > 0) parts.push((monitors > 1 ? t("{count} monitors", { count: monitors }) : t("{count} monitor", { count: monitors })));
+    if (shells > 0) parts.push((shells > 1 ? t("{count} shells", { count: shells }) : t("{count} shell", { count: shells })));
+    if (workflows > 0) parts.push((workflows > 1 ? t("{count} workflows", { count: workflows }) : t("{count} workflow", { count: workflows })));
+    if (agents > 0) parts.push((agents > 1 ? t("{count} agents", { count: agents }) : t("{count} agent", { count: agents })));
+    return parts.length > 0 ? t("Holding in running — {parts} still active", { parts: parts.join(" · ") }) : null;
   }, [activeStream, task.column, interactions.length, runs, subagentList]);
 
   // The run-status RunEventList uses to gate its bottom heartbeat. On a
@@ -2397,17 +3097,9 @@ function RunPanelBody({
   // `shouldShowSubagentTabs`). Logic is extracted + unit-tested in
   // lib/subagent-tabs.ts (the repo has no DOM test harness).
   const parentRunRunning = useMemo(() => runs.some((r) => r.status === "running"), [runs]);
-  // A focus request for a helper this task actually has keeps the strip
-  // visible even once everything finished — otherwise a satellite's "Open
-  // transcript" on a done run would land on a collapsed strip and be forced
-  // straight back to Main by `resolveActiveStream`. Consumed or not, the
-  // request keeps the strip open for as long as App holds it — App clears it
-  // (→ `null`, and this stops force-showing the strip) the moment the panel
-  // closes or switches to another task (M-A2).
-  const focusedSubagentKnown = !!focusSubagent && subagentList.some((sub) => sub.id === focusSubagent.id);
   const showSubagentTabs = useMemo(
-    () => shouldShowSubagentTabs(subagentList, parentRunRunning) || focusedSubagentKnown,
-    [subagentList, parentRunRunning, focusedSubagentKnown],
+    () => shouldShowSubagentTabs(subagentList, parentRunRunning),
+    [subagentList, parentRunRunning],
   );
 
   // When the strip collapses (or the active subagent disappears), fall back to
@@ -2417,31 +3109,13 @@ function RunPanelBody({
     if (resolved !== activeStream) setActiveStream(resolved);
   }, [showSubagentTabs, subagentList, activeStream]);
 
-  // Honour a `focusSubagent` request exactly once — as soon as the polled
-  // list knows the id (a freshly-opened panel may not have it on the first
-  // render). The "already honoured" flag is the request's own `consumed`
-  // field, flipped by App via `onFocusSubagentConsumed` — NOT a ref in this
-  // body: `RunPanelBody` can remount (the panel's open/close animation, a
-  // stream re-issue) and a ref would reset with it and replay the nonce
-  // (M-A2). The local ref is only a belt-and-braces guard for a consumer
-  // that passes no callback, so a later poll (or the user switching back to
-  // Main) still never re-forces the tab.
-  const consumedFocusNonceRef = useRef<number | null>(null);
-  useEffect(() => {
-    if (!focusSubagent || focusSubagent.consumed || consumedFocusNonceRef.current === focusSubagent.nonce) return;
-    if (!subagentList.some((sub) => sub.id === focusSubagent.id)) return;
-    consumedFocusNonceRef.current = focusSubagent.nonce;
-    setActiveStream(focusSubagent.id);
-    onFocusSubagentConsumed?.(focusSubagent.nonce);
-  }, [focusSubagent, subagentList, onFocusSubagentConsumed]);
-
   // Two separate affordances:
   //   • `canControl` — Stop button is only meaningful when there's an in-flight
   //     turn (column running/blocked). Stopping a finished run is a no-op.
   //   • `canSend`   — once the task has ever been run, the user can keep
-  //     talking to it. When the tmux session is dead (orphan-reconciled, app
+  //     talking to it. When the session is dead (orphan-reconciled, app
   //     restarted, run cancelled, …), the backend's `spawnResumedSession`
-  //     spins up a fresh tmux + `claude --resume <claudeSessionId>` so the
+  //     starts a fresh agent host that resumes `<claudeSessionId>` so the
   //     conversation continues from the same JSONL transcript. `task.runId`
   //     is null in that orphan-reconciled state, so we fall back to the most
   //     recent run id to identify which task → which claude session to
@@ -2471,9 +3145,8 @@ function RunPanelBody({
   const resumableRunId = liveRunId
     ?? (kind === "claude-code" && runs.length > 0 ? runs[0]!.id : null);
   // Send is enabled whenever the task has ever been run. While a turn is
-  // in flight, the backend pastes the new prompt into the live tmux session —
-  // claude queues it in its TUI input buffer and replays it as part of the
-  // current response. The message folds into the active run (recorded in the
+  // in flight, the backend hands the new prompt to the live agent host, which
+  // queues it behind the running turn. The message folds into the active run (recorded in the
   // conversation stream, no new run row), so the task stays a single in-flight
   // run rather than stacking queued rows that could strand "running".
   // An imported session (Claude Code or OpenCode, `importedSessionOf`) can't
@@ -2482,19 +3155,41 @@ function RunPanelBody({
   const importedSession = importedSessionOf(task);
   const canSend = !!resumableRunId && (!importedSession || importedSession.status === "ready");
   // While a native modal (question / plan / permission prompt) is pending,
-  // the agent is blocked on it — a typed message would go astray instead of
-  // reaching the agent (and the run would hang "working"). This gate is
-  // kind-agnostic over the `interactions` array: for claude, a typed message
-  // would paste into the live tmux modal instead of reaching claude; for fx,
-  // the turn is parked awaiting the ACP permission reply, so a follow-up
-  // would only sit in `fxTurnQueue` behind an unanswered card. Either way the
-  // gate keeps the UX consistent across kinds: answer via the card above, or
-  // press Stop to cancel cleanly first. AskUserQuestion's own card carries a
-  // per-question "Custom answer" field, so custom input isn't lost.
-  const modalPending = interactions.length > 0;
+  // the agent is blocked on it. For fx the turn is parked awaiting the ACP
+  // permission reply, so a follow-up would only sit in `fxTurnQueue` behind an
+  // unanswered card; the other kinds have no queue for it either. The gate is
+  // kind-agnostic over the `interactions` array for them: answer via the card
+  // above, or press Stop to cancel cleanly first, and Enter stashes the draft.
+  // Claude is the exception (plan §7.4, owner decision 9): its host keeps a
+  // message typed while a card is open in the queue, shows it as queued and
+  // sends it once the card is answered (`sdkSendGate` → "card"), so Send stays
+  // open for it and `claudeCardOpen` only changes the placeholder.
+  const claudeCardOpen = interactions.length > 0 && kind === "claude-code";
+  const modalPending = cardBlocksSend(kind, interactions.length);
 
   const [input, setInput] = useState("");
   const [sendRefs, setSendRefs] = useState<TaskReference[]>([]);
+  // Whether a button put part of the composer's text there (a quote, a past
+  // message, a saved prompt): such a message is not sent as one the person
+  // typed (docs/architecture/agent-host.md, "Who typed a message"). Saved with
+  // the draft (`TaskDraft.inserted`), so reopening the task keeps it; over
+  // once the box is empty and holds no references (a draft saved before the
+  // flag may carry references alone, migration 104). A ref: nothing renders from it. Every place that
+  // sets `input` from a draft or clears it writes this too.
+  const insertedTextRef = useRef(false);
+  // Bumped when the marker turns on, so the debounced autosave below runs even
+  // when the text did not change (a past message identical to the composer's
+  // text): the saved draft must carry `inserted` before a crash can lose it.
+  const [insertedRev, setInsertedRev] = useState(0);
+  const noteTextInserted = useCallback(() => {
+    if (insertedTextRef.current) return;
+    insertedTextRef.current = true;
+    setInsertedRev((n) => n + 1);
+  }, []);
+  const onComposerChange = useCallback((next: string) => {
+    if (!next.trim() && sendRefsRef.current.length === 0) insertedTextRef.current = false;
+    setInput(next);
+  }, []);
 
   // ── Composer draft persistence ──────────────────────────────────────────
   // `RunPanelBody` is a single long-lived instance (no `key={task.id}` — see
@@ -2515,6 +3210,9 @@ function RunPanelBody({
   const lastSavedDraftRef = useRef<TaskDraft | null>(null);
   // Pending debounce timer for the autosave effect below.
   const draftSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The task the autosave effect last ran for (see `autosaveVerdict`): the
+  // pass for a task it has not seen yet is a seeding pass.
+  const autosavePassTaskIdRef = useRef<string | null>(null);
   // Ref mirrors of the latest composer state + task id, read by the mount-
   // scoped flush effect's cleanup (a cleanup closes over the values from the
   // render that registered it, not the latest ones) and by the seed effect
@@ -2557,26 +3255,43 @@ function RunPanelBody({
   const writeDraft = (targetTaskId: string, next: TaskDraft | null) => {
     const gen = ++draftGenRef.current;
     const p = next ? api.setTaskDraft(targetTaskId, next) : api.clearTaskDraft(targetTaskId);
+    // A dictated transcript for this task waits for the write (a late whole-
+    // draft PUT would overwrite the server append — §7.4 rule 3).
+    trackDraftWrite(targetTaskId, p);
     void p
       .then(() => {
-        if (gen === draftGenRef.current) lastSavedDraftRef.current = next;
+        // The generation counter is shared by every task, so a write for the
+        // task the panel just left (the flush on a switch) must not move the
+        // baseline of the task now on screen (R-S5).
+        if (
+          draftWriteStillCurrent({
+            writeTaskId: targetTaskId,
+            currentTaskId: taskIdRef.current,
+            gen,
+            currentGen: draftGenRef.current,
+          })
+        ) {
+          lastSavedDraftRef.current = next;
+        }
       })
       .catch(() => {});
+  };
+
+  // A draft clear (send / save for later) is a whole-draft write too: a
+  // dictated transcript for that task waits for it, like for `writeDraft`.
+  // Returns the write so `trackComposerSubmit` can keep the whole send open
+  // until the DELETE has answered.
+  const clearDraftTracked = (targetTaskId: string): Promise<unknown> => {
+    const p = api.clearTaskDraft(targetTaskId);
+    trackDraftWrite(targetTaskId, p);
+    void p.catch(() => {});
+    return p;
   };
 
   // Seed (or reseed on task switch) the composer from the server-persisted
   // draft. Flushes the OUTGOING task's unsaved draft first, using the id
   // still held in `taskIdRef` from before this run updates it.
   useEffect(() => {
-    const prevTaskId = taskIdRef.current;
-    if (seededTaskIdRef.current !== null && seededTaskIdRef.current !== task.id) {
-      const pending = normalizeDraft(inputRef.current, sendRefsRef.current);
-      if (!draftsEqual(pending, lastSavedDraftRef.current)) {
-        writeDraft(prevTaskId, pending);
-      }
-    }
-    cancelDraftSaveTimer();
-    taskIdRef.current = task.id;
     const seeded = task.draft ?? null;
     // StrictMode double-invoke lockstep (code review finding #1): the app
     // runs under <StrictMode>, which invokes effect setup → cleanup → setup
@@ -2591,11 +3306,22 @@ function RunPanelBody({
     // and the baseline, closes that window.
     setInput(seeded?.text ?? "");
     setSendRefs(seeded?.references ?? []);
-    inputRef.current = seeded?.text ?? "";
-    sendRefsRef.current = seeded?.references ?? [];
-    lastSavedDraftRef.current = seeded;
-    seededTaskIdRef.current = task.id;
-    draftPristineRef.current = true;
+    reseedDraftBaseline({
+      nextTaskId: task.id,
+      seeded,
+      refs: {
+        taskId: taskIdRef,
+        seededTaskId: seededTaskIdRef,
+        lastSaved: lastSavedDraftRef,
+        input: inputRef,
+        sendRefs: sendRefsRef,
+        inserted: insertedTextRef,
+        gen: draftGenRef,
+        pristine: draftPristineRef,
+      },
+      writeDraft,
+      cancelTimer: cancelDraftSaveTimer,
+    });
 
     // Stale-poll seed fix (code review finding #2): `task` here is whatever
     // the last 2s board poll handed us — reopening the panel within that
@@ -2617,6 +3343,7 @@ function RunPanelBody({
       setSendRefs(freshDraft?.references ?? []);
       inputRef.current = freshDraft?.text ?? "";
       sendRefsRef.current = freshDraft?.references ?? [];
+      insertedTextRef.current = freshDraft?.inserted === true;
       lastSavedDraftRef.current = freshDraft;
     }).catch(() => { /* polled seed stands */ });
     return () => { cancelled = true; };
@@ -2641,6 +3368,7 @@ function RunPanelBody({
     setSendRefs(polled?.references ?? []);
     inputRef.current = polled?.text ?? "";
     sendRefsRef.current = polled?.references ?? [];
+    insertedTextRef.current = polled?.inserted === true;
     lastSavedDraftRef.current = polled;
   }, [task.draft, task.id]);
 
@@ -2650,13 +3378,29 @@ function RunPanelBody({
   // the unmount flush) naturally retries (see `writeDraft`).
   useEffect(() => {
     if (seededTaskIdRef.current !== task.id) return; // not seeded for this task yet
-    const next = normalizeDraft(input, sendRefs);
+    const next = normalizeDraft(input, sendRefs, insertedTextRef.current);
+    // The pass that runs in the render of a task switch sees the OUTGOING
+    // task's `input` against the new task's baseline: it is not an edit and
+    // must not flip an untouched composer to "edited" (R-S5), or a transcript
+    // the server appended to this draft is overwritten by the local copy. The
+    // seed effect's own state updates re-run this effect with the real values.
+    const verdict = autosaveVerdict({
+      passTaskId: autosavePassTaskIdRef.current,
+      taskId: task.id,
+      next,
+      lastSaved: lastSavedDraftRef.current,
+    });
+    autosavePassTaskIdRef.current = task.id;
+    if (verdict === "seeding") {
+      cancelDraftSaveTimer();
+      return;
+    }
     // The composer has diverged from the last known-saved/seeded baseline —
     // this is a genuine user edit (typing, or a ref attached/removed), not
     // an effect re-run caused by our own seed/adopt paths (those set
     // `lastSavedDraftRef` in lockstep, so `next` already matches there).
     // Once tripped, stays false until the next task switch reseeds it.
-    if (!draftsEqual(next, lastSavedDraftRef.current)) {
+    if (verdict === "edited") {
       draftPristineRef.current = false;
     }
     cancelDraftSaveTimer();
@@ -2666,7 +3410,7 @@ function RunPanelBody({
       writeDraft(task.id, next);
     }, 600);
     return cancelDraftSaveTimer;
-  }, [input, sendRefs, task.id]);
+  }, [input, sendRefs, insertedRev, task.id]);
 
   // Flush on unmount (close of the details modal, after the 250ms exit
   // animation drops `mountedTask`) — a crash or an abrupt close shouldn't
@@ -2679,7 +3423,7 @@ function RunPanelBody({
   useEffect(() => {
     const flush = () => {
       cancelDraftSaveTimer();
-      const next = normalizeDraft(inputRef.current, sendRefsRef.current);
+      const next = normalizeDraft(inputRef.current, sendRefsRef.current, insertedTextRef.current);
       if (draftsEqual(next, lastSavedDraftRef.current)) return;
       writeDraft(taskIdRef.current, next);
     };
@@ -2690,6 +3434,76 @@ function RunPanelBody({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // ── Voice dictation into the send box (docs/plans/agetor-whisper.md §7.4) ─
+  // While this body shows a task it is that task's dictation sink (even with
+  // the composer hidden): a transcript that finishes after the user left the
+  // field (a task switch, the composer swapped for a read-only footer) lands
+  // here when this task is showing, and otherwise goes through the
+  // server's atomic draft append, which waits for the draft writes tracked in
+  // `writeDraft` / `clearDraftTracked`. Both functions below are refreshed
+  // every render and read through refs, so the registered sink never holds a
+  // stale closure. Nothing here is per-task state: the sink is re-registered
+  // for every `task.id`, and the refs it reads are re-seeded by the effect
+  // above.
+  const dictationAppendRef = useRef<(text: string) => void>(() => {});
+  const dictationAdoptRef = useRef<(fresh: Task, text: string) => void>(() => {});
+  dictationAppendRef.current = (text: string) => {
+    if (!text.trim()) return;
+    const next = joinDictatedText(inputRef.current, text);
+    // Written synchronously, like typing: a poll that lands before the next
+    // render must not see an untouched composer and overwrite the text.
+    draftPristineRef.current = false;
+    inputRef.current = next;
+    setInput(next);
+  };
+  dictationAdoptRef.current = (fresh: Task, text: string) => {
+    const outcome = adoptDictatedDraft(
+      draftPristineRef.current,
+      inputRef.current,
+      text,
+      fresh.draft ?? null,
+    );
+    if (outcome.kind === "server") {
+      // The seed path: an untouched composer takes the server's draft and
+      // treats it as saved, so nothing is written back.
+      const draft = outcome.draft;
+      setInput(draft?.text ?? "");
+      setSendRefs(draft?.references ?? []);
+      inputRef.current = draft?.text ?? "";
+      sendRefsRef.current = draft?.references ?? [];
+      insertedTextRef.current = draft?.inserted === true;
+      lastSavedDraftRef.current = draft;
+      return;
+    }
+    if (outcome.text === inputRef.current) return;
+    draftPristineRef.current = false;
+    inputRef.current = outcome.text;
+    setInput(outcome.text);
+  };
+  // Registered for the whole life of the body, not only while the composer is
+  // mounted: with it hidden (a background-agent tab, an archived task, a
+  // pipeline footer) the body still owns `input` and the debounced autosave
+  // below, so an append through the server would be overwritten by that
+  // autosave. `append` touches only refs and state, never the field's DOM node.
+  useEffect(() => {
+    return registerTaskSink(task.id, {
+      append: (text) => dictationAppendRef.current(text),
+      adopt: (fresh, text) => dictationAdoptRef.current(fresh, text),
+    });
+  }, [task.id]);
+  const dictationTaskTitleRef = useRef(task.title);
+  dictationTaskTitleRef.current = task.title;
+  const dictationTaskTitle = useCallback(() => dictationTaskTitleRef.current, []);
+  const sendProjectWords = useMemo(
+    () => runPanelProjectWords(task, sendRefs),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [task.workdir, task.branch, task.baseBranch, sendRefs],
+  );
+  const sendDictation = useMemo(
+    () => ({ taskId: task.id, taskTitle: dictationTaskTitle, projectWords: sendProjectWords }),
+    [task.id, dictationTaskTitle, sendProjectWords],
+  );
 
   const [sending, setSending] = useState(false);
   const [sendHint, setSendHint] = useState<string | null>(null);
@@ -2912,9 +3726,21 @@ function RunPanelBody({
   // each mutation also updates this optimistically from the endpoint's returned
   // Task so the tray reacts immediately instead of waiting for the next poll.
   const [backlogItems, setBacklogItems] = useState<BacklogMessage[]>(task.backlog);
+  const backlogItemsRef = useRef(backlogItems);
+  backlogItemsRef.current = backlogItems;
   // Guards concurrent backlog mutations (and shares the send lock so a
   // "Send now" from the tray can't race a composer send).
   const [backlogBusy, setBacklogBusy] = useState(false);
+  // Read by the ask card's unsaved-answer recovery, which runs after an await: a
+  // send or Save for later in flight clears the composer when it lands, and an
+  // unmounted body has no composer at all.
+  const composerBusyRef = useRef(false);
+  composerBusyRef.current = sending || backlogBusy;
+  const bodyMountedRef = useRef(true);
+  useEffect(() => {
+    bodyMountedRef.current = true;
+    return () => { bodyMountedRef.current = false; };
+  }, []);
   useEffect(() => { setBacklogItems(task.backlog); }, [task.backlog]);
   // Cursor plans — same local-mirror-resynced-from-prop pattern as
   // `backlogItems` above: seeded from `task.plans`, kept in sync as the 2s
@@ -2960,6 +3786,7 @@ function RunPanelBody({
   // `isMultiRepoTask`, never a count: a multi task left with one repository
   // (after a removal) keeps its tab, per-repo status/PR and workspace root.
   const multiRepo = isMultiRepoTask(task);
+  const discoveryTask = capabilitiesTaskOf(task, kind);
   const activeRepoName = selectedRepositoryName(task, repoTab);
   const activeRepo = multiRepo
     ? ((task.repositories ?? []).find((r) => r.name === activeRepoName) ?? null)
@@ -3035,9 +3862,10 @@ function RunPanelBody({
   // its tracked caret on the native `focus` event, so focusing first would
   // read the stale pre-insert offset (same fix as ExtensionPicker's `insert`,
   // commit bcf0d07).
-  const handleQuote = useCallback(
-    (quoted: string) => {
+  const insertQuote = useCallback(
+    (quoted: string, then?: (el: HTMLTextAreaElement) => void) => {
       const { text, caret } = appendQuote(input, quoted);
+      noteTextInserted();
       setInput(text);
       requestAnimationFrame(() => {
         const el = sendRef.current;
@@ -3050,9 +3878,32 @@ function RunPanelBody({
         // the fold until the user scrolls. Bottom IS the caret here, so
         // pinning scrollTop to scrollHeight is exact, not approximate.
         el.scrollTop = el.scrollHeight;
+        then?.(el);
       });
     },
-    [input],
+    [input, noteTextInserted],
+  );
+  const handleQuote = useCallback((quoted: string) => insertQuote(quoted), [insertQuote]);
+  // "Quote with voice": the quote lands exactly as above, then a recording
+  // starts on the send box, as if its mic had been tapped (the press and the
+  // release carry the click's own time stamp, so the controller reads a tap:
+  // it records until the next tap, Enter or Escape). It starts after the
+  // caret is placed at the end of the quote, where the transcript is inserted.
+  // A box that can't take dictation right now (disabled, read-only, no mic
+  // mark) or a recording already running starts nothing; the quote stays.
+  const handleQuoteWithVoice = useCallback(
+    (quoted: string, eventTime: number) => {
+      insertQuote(quoted, (el) => {
+        if (el.disabled || el.readOnly || !el.hasAttribute("data-dictation-kind") || isDictationActive()) return;
+        startDictation(
+          { el, kind: "prose", taskId: sendDictation.taskId, taskTitle: sendDictation.taskTitle, projectWords: sendDictation.projectWords },
+          "button",
+          eventTime,
+        );
+        releaseDictation(eventTime);
+      });
+    },
+    [insertQuote, sendDictation],
   );
 
   // Poll the task's git status every 5s for as long as the panel is
@@ -3099,7 +3950,9 @@ function RunPanelBody({
 
   // Pipeline strip (T9, docs/plans/pipelines.md D7) — resolves a step
   // task's pipeline name + step name (+ "(k/N)" progress) for the "Part of
-  // pipeline …" strip rendered directly under the header. A step task
+  // pipeline …" strip rendered directly under the header, or a helper task's
+  // step + persona (never painted from the cache: which step asked is only in
+  // the run's history). A step task
   // (`pipelineParentId` set) doesn't carry its own pipeline name, so this
   // fetches the PARENT pipeline task via `api.getPipelineRun` and reads
   // `pipelineRun.pipelineName` plus `stepNameById`/history against the
@@ -3162,19 +4015,20 @@ function RunPanelBody({
     const parentId = task.pipelineParentId;
     if (!parentId) return;
     const stepId = task.pipelineStepId;
+    const isHelper = task.helperOfTaskId != null;
     const buildInfo = (pipelineName: string, graph: PipelineGraph | null): PipelineStripInfo => {
-      const stepName = graph && stepId ? stepNameById(graph, stepId) : (stepId ?? "this step");
+      const stepName = graph && stepId ? stepNameById(graph, stepId) : (stepId ?? tr("this step"));
       const stepTotal = graph?.steps.length ?? 0;
       let stepIndex: number | null = null;
       if (graph && stepId) {
         const pos = graph.steps.findIndex((s) => s.id === stepId);
         if (pos >= 0) stepIndex = pos + 1;
       }
-      return { pipelineName, stepName, stepIndex, stepTotal };
+      return { kind: "step", pipelineName, stepName, stepIndex, stepTotal };
     };
 
     const cached = pipelineStripCacheRef.current.get(parentId);
-    if (cached) {
+    if (cached && !isHelper) {
       // Immediate first paint from the cache — identical shape to the
       // background refetch below since `stepIndex` is derived purely from
       // the (frozen, cacheable) graph, not the ever-changing history.
@@ -3193,7 +4047,7 @@ function RunPanelBody({
         const pipelineName = run?.pipelineName || parentTask.title || "pipeline";
         pipelineStripCacheRef.current.set(parentId, { pipelineName, graph });
         if (cancelled) return;
-        setPipelineStrip(buildInfo(pipelineName, graph));
+        setPipelineStrip(isHelper ? { kind: "helper", ...helperStripNames(task, run) } : buildInfo(pipelineName, graph));
         applyStepPipelineRun(runSeq, stripTaskId, run);
       } catch (e) {
         if (cancelled) return;
@@ -3204,11 +4058,11 @@ function RunPanelBody({
           applyStepPipelineRun(runSeq, stripTaskId, null);
           return;
         }
-        if (!cached) setPipelineStrip("error");
+        if (isHelper || !cached) setPipelineStrip("error");
       }
     })();
     return () => { cancelled = true; };
-  }, [task.id, task.pipelineParentId, task.pipelineStepId]);
+  }, [task.id, task.pipelineParentId, task.pipelineStepId, task.helperOfTaskId]);
 
   // Keep `stepPipelineRun` live while a step task is open (K7): every
   // `pipeline` global event for this step's parent (the runner persisted —
@@ -3392,13 +4246,146 @@ function RunPanelBody({
     fetchPrStatus(prStatusPath, parsedPrUrl.number);
   };
 
-  const send = async () => {
+  // The whole send, from the request to the draft DELETE, is one tracked
+  // submit: a transcript that lands meanwhile waits for it and is placed after
+  // the clear instead of being wiped by it (R-M2). With nothing dictated this
+  // costs nothing: `sendNow` starts at once.
+  // Every send of the box is this one tracked submit; a possible manager command is routed first (`interceptManagerSlash`).
+  const sendTyped = (): Promise<void> => trackComposerSubmit(task.id, sendRef.current, sendNow);
+  const send = (): Promise<void> => (managerSlashOf(extensions, input, sendRefs, null, anyServerName) === null ? sendTyped() : interceptManagerSlash());
+  /** What Enter does with the text once it is known to be a message: the latest render's state decides. */
+  const deliverTypedRef = useRef<(ownRun: OwnCommandRun | null) => void>(() => {});
+  deliverTypedRef.current = (ownRun) => {
+    const action = composerEnterAction({ manager: null, canSend, modalPending, archived });
+    if (action === "send") {
+      // A command of the task's own runs where the manager would have opened: said, not asked (owner decision).
+      if (ownRun) toast.info(ownRun.own);
+      void sendTyped();
+    } else if (action === "save") void saveForLater();
+  };
+  // Held while the command list is read for one message, so a second press does not act twice. Kept by task
+  // (`holdSlashRouting`): a read still under way for the task shown before holds nothing of this one, and still holds its own
+  // when that one is shown again.
+  const routingSlashRef = useRef(new Set<string>());
+  const [, redrawRouting] = useReducer((n: number) => n + 1, 0);
+  const routingSlash = routingSlashRef.current.has(task.id);
+  /** Holds the box and the saved messages of the task shown, which say so meanwhile. Null when they are held already. */
+  const holdRouting = (): (() => void) | null => {
+    const release = holdSlashRouting(routingSlashRef.current, task.id);
+    if (release === null) return null;
+    redrawRouting();
+    return () => {
+      release();
+      redrawRouting();
+    };
+  };
+  // Whether the panel is still open on a task: what was read for a press of that task has nowhere to land otherwise.
+  const showsTask = (taskId: string): boolean => mountedRef.current && currentTaskIdRef.current === taskId;
+  // A message on its way, or being saved: the latest render's, for what lands after a read.
+  const busyRef = useRef(false);
+  busyRef.current = sending || backlogBusy;
+  /**
+   * The task's own commands, read now for the message `text` (`routeManagerSlash`). Null also when the commands of one of the
+   * task's repositories could not be read and no other one has the message's command: it may be that one's.
+   */
+  const readOwnCommands = (text: string) => async (signal: AbortSignal): Promise<readonly AvailableCommand[] | null> => {
+    const targets = (multiScopesOrNull(multiRepoScopes) ?? [fileScope]).filter((sc) => !!sc.dir?.trim());
+    const read = await discoverAgentCapabilities(task.agent, targets, { task: discoveryTask, isCurrent: () => !signal.aborted, signal });
+    if (read === null || (read.partial && !ownCommandNames(read.commands).has(/^\S*/.exec(text.trim())![0]))) return null;
+    return read.commands;
+  };
+  // The names of the task's servers, as last read for a message (`readServerNames`): what the Send button, the saved messages
+  // and the earlier turns show they would do with a connector's name. Kept with the task it was read for, so another task's
+  // list is never used (`shownServerNames`), and with the extensions' version it was asked at: once they change it is as if none
+  // was read, and the next press reads the list again.
+  const [knownServers, setKnownServers] = useState<{ taskId: string; names: readonly string[]; version: number } | null>(null);
+  const extVersion = useClaudeExtVersion();
+  const shownKnownServers = useMemo(
+    () => shownServerNames(knownServers?.version === extVersion ? knownServers : null, task.id),
+    [knownServers, extVersion, task.id],
+  );
+  /** The names of the task's servers and connectors, read now (`routeManagerSlash`). Null for a session started without MCP servers: its list has no connector to name. */
+  const readServerNames = async (signal: AbortSignal): Promise<readonly string[] | null> => {
+    const taskId = task.id;
+    const { version } = getClaudeExtState();
+    const { servers, strict } = await api.listClaudeExtServers({ task: taskId }, { signal });
+    if (strict !== null) return null;
+    const names = servers.map((s) => s.name);
+    // A list that comes after a switch, or after the press gave it up, would take the place of the shown task's.
+    if (showsTask(taskId) && !signal.aborted) setKnownServers({ taskId, names, version });
+    return names;
+  };
+
+  // `/mcp`, `/plugin` and the like open the extensions manager on a Claude
+  // task: Claude itself answers that they are not available here. Nothing is
+  // sent and nothing is saved, so none of the gates of a send apply; the box is
+  // emptied the way a delivered send empties it, saved draft included. A
+  // command of the person's own with that name is sent instead, and the text
+  // stays in the box until it is known which it is.
+  const interceptManagerSlash = async (): Promise<void> => {
+    if (sending || backlogBusy) return;
+    const text = input;
+    const refs = sendRefs;
+    const taskId = task.id;
+    const release = holdRouting();
+    if (release === null) return;
+    let target: SlashRoute;
+    try {
+      target = await routeManagerSlash(extensions, text, refs, readOwnCommands(text), readServerNames);
+    } finally {
+      release();
+    }
+    if (!showsTask(taskId)) return;
+    // Only what was pressed is acted on: the same text, still without a file (a line with a file is a message), and not a text
+    // that is being sent or saved by now.
+    if (inputRef.current !== text || sendRefsRef.current.length > 0 || busyRef.current) {
+      // An emptied box went somewhere by another button: there is nothing to try again.
+      if (inputRef.current.trim() || sendRefsRef.current.length > 0) setSendHint(NOT_DONE_HINT);
+      return;
+    }
+    if (target === "wait") {
+      setSendHint(ACCOUNTS_LOADING_HINT);
+      return;
+    }
+    if (target === null || isOwnCommandRun(target)) {
+      deliverTypedRef.current(target);
+      return;
+    }
+    if (isUnreadList(target)) {
+      openManager(target.unread, sendRef.current);
+      setSendHint(LISTS_UNREAD_HINT);
+      return;
+    }
+    // Back to the box, not to the Send button, which is disabled once the box is empty.
+    openManager(target, sendRef.current);
+    void trackComposerSubmit(taskId, sendRef.current, async (clears) => {
+      onComposerChange("");
+      setSendHint(null);
+      cancelDraftSaveTimer();
+      draftGenRef.current++;
+      lastSavedDraftRef.current = null;
+      draftPristineRef.current = false;
+      clears.push(clearDraftTracked(taskId));
+    });
+  };
+  useEffect(() => {
+    if (extensions !== "loading") setSendHint((hint) => (hint === ACCOUNTS_LOADING_HINT ? null : hint));
+  }, [extensions]);
+  /** Empties the box of a message that went. A file attached while it was on its way did not go with it, and stays. */
+  const emptyComposer = (sent: readonly TaskReference[]): void => {
+    const gone = new Set(sent.map((r) => r.path));
+    const kept = sendRefsRef.current.filter((r) => !gone.has(r.path));
+    sendRefsRef.current = kept;
+    onComposerChange("");
+    setSendRefs(kept);
+  };
+  const sendNow = async (clears: Promise<unknown>[]) => {
     const line = input.trim();
     if (!line && !sendRefs.length) return;
     if (!resumableRunId) return;
-    // Never deliver while a native modal is up: claude is blocked on it inside
-    // the tmux REPL, so the keystrokes would paste into the modal instead of
-    // reaching the agent (and the run would hang "working"). The Send button is
+    // Never deliver while a native modal is up: claude is blocked on it, so
+    // the message would not reach the agent until the modal is answered (and
+    // the run would hang "working"). The Send button is
     // already disabled here, but the textarea now stays typable while a prompt
     // is pending — so you can stash a draft — which means Enter can reach this
     // function. Guard it at the source rather than relying on the field.
@@ -3417,11 +4404,10 @@ function RunPanelBody({
     setSendHint(null);
     const body = appendReferences(line, sendRefs);
     try {
-      const res = await api.sendRunInput(resumableRunId, body);
+      const res = await api.sendRunInput(resumableRunId, body, { typed: !insertedTextRef.current });
       if (res.delivered) {
         if (currentTaskIdRef.current === sentTaskId) {
-          setInput("");
-          setSendRefs([]);
+          emptyComposer(sendRefs);
         }
         // The composer is now empty — clear the persisted draft so it can't
         // resurrect on next open. Cancel any pending autosave first, then
@@ -3443,14 +4429,14 @@ function RunPanelBody({
         // has since switched away — the message was sent, so A's stashed
         // draft should go either way. `sentTaskId` (not the possibly-stale
         // `task.id` closure) is what was actually sent to.
-        void api.clearTaskDraft(sentTaskId).catch(() => {});
+        clears.push(clearDraftTracked(sentTaskId));
         // Drop the frozen JSONL snapshot — the auto-rebuild effect set
         // it from the last finished run, and the live SSE stream now
         // carries the new turn's events. Without this, the display
         // stays pinned on the pre-send transcript and the user's own
         // message never appears.
         if (currentTaskIdRef.current === sentTaskId) {
-          setRebuilt(null);
+          clearRebuilt();
           setRebuildNote(null);
         }
         // Refresh the runs list right away so the new run row appears
@@ -3472,32 +4458,6 @@ function RunPanelBody({
             logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
           });
         }
-      } else if (res.withheld && res.savedToBacklog) {
-        // Claude is showing a modal — the paste was withheld and the server
-        // already re-stashed this exact message into the task's backlog tray
-        // rather than lose it (orchestrator's `sendInput` / `handlePasteWithheld`).
-        // Clear the composer + persisted draft exactly like the delivered
-        // branch above: the text now lives in the tray, so leaving it here
-        // too would duplicate it on next send. Refresh the tray right away
-        // instead of waiting for the next 2s task poll, and toast the
-        // outcome — there's no run/turn here to carry a status line the way
-        // a mid-turn withhold would.
-        if (currentTaskIdRef.current === sentTaskId) {
-          setInput("");
-          setSendRefs([]);
-          cancelDraftSaveTimer();
-          draftGenRef.current++;
-          lastSavedDraftRef.current = null;
-          draftPristineRef.current = false;
-        }
-        void api.clearTaskDraft(sentTaskId).catch(() => {});
-        void api.getTask(sentTaskId).then((fresh) => {
-          if (currentTaskIdRef.current !== sentTaskId) return;
-          setBacklogItems(fresh.backlog);
-        }).catch(() => {});
-        // Not per-task display state — surface regardless of which task the
-        // panel is showing now, same as any other toast.
-        toast(res.reason);
       } else if (currentTaskIdRef.current === sentTaskId) {
         setSendHint(res.reason);
       }
@@ -3525,7 +4485,10 @@ function RunPanelBody({
   // the task's first run and while a prompt is pending. Those are exactly the
   // moments you can't send but most want to jot something down, so the textarea
   // stays typable there and only *sending* is gated (see `send()`).
-  const saveForLater = async () => {
+  // Tracked like `send` (R-M2): the stash, the clear and the draft DELETE are
+  // one submit a dictated transcript waits for.
+  const saveForLater = (): Promise<void> => trackComposerSubmit(task.id, sendRef.current, saveForLaterNow);
+  const saveForLaterNow = async (clears: Promise<unknown>[]) => {
     const text = input.trim();
     if (!text && !sendRefs.length) return;
     // Captured before the first await — see `currentTaskIdRef`'s doc comment.
@@ -3536,8 +4499,7 @@ function RunPanelBody({
       const updated = await api.addBacklogItem(sentTaskId, { text, references: sendRefs });
       if (currentTaskIdRef.current === sentTaskId) {
         setBacklogItems(updated.backlog);
-        setInput("");
-        setSendRefs([]);
+        emptyComposer(sendRefs);
         // Stashed into the backlog — clear the draft slot so it doesn't also
         // resurrect in the composer on next open. Cancel any pending autosave
         // first, then bump the write generation before firing the clear so an
@@ -3549,7 +4511,7 @@ function RunPanelBody({
         lastSavedDraftRef.current = null;
         draftPristineRef.current = false;
       }
-      void api.clearTaskDraft(sentTaskId).catch(() => {});
+      clears.push(clearDraftTracked(sentTaskId));
     } catch (e) {
       if (currentTaskIdRef.current === sentTaskId) {
         setSendHint(e instanceof Error ? e.message : String(e));
@@ -3564,8 +4526,46 @@ function RunPanelBody({
   // composer's `send()` so a backlog send is indistinguishable from a typed
   // one — same run row, streamed events, scroll-to-bottom. Only removes the
   // item once the send is actually accepted.
-  const sendBacklogItem = async (item: BacklogMessage) => {
+  const sendBacklogItem = async (item: BacklogMessage, routed = false, ownRun: OwnCommandRun | null = null): Promise<void> => {
+    // A saved manager command is not for Claude either: it opens the manager and is used up. One of the person's own commands
+    // with that name is sent like any other message; the item stays until it is known which it is.
+    const candidate = routed ? null : managerSlashOf(extensions, item.text, item.references, null, anyServerName);
+    if (candidate === "wait") {
+      setSendHint(ACCOUNTS_LOADING_HINT);
+      return;
+    }
+    if (candidate && !sending && !backlogBusy) {
+      const routedTaskId = task.id;
+      const release = holdRouting();
+      if (release === null) return;
+      let manager: SlashRoute;
+      try {
+        manager = await routeManagerSlash(extensions, item.text, item.references, readOwnCommands(item.text), readServerNames);
+      } finally {
+        release();
+      }
+      if (!showsTask(routedTaskId)) return;
+      // Only the message that was pressed, as it was: one changed or deleted meanwhile (here, or by the CLI) is not used up.
+      const now = backlogItemsRef.current.find((m) => m.id === item.id);
+      if (now === undefined || appendReferences(now.text, now.references) !== appendReferences(item.text, item.references) || busyRef.current) {
+        setSendHint(NOT_DONE_HINT);
+        return;
+      }
+      if (isUnreadList(manager)) {
+        openManager(manager.unread);
+        setSendHint(LISTS_UNREAD_HINT);
+        return;
+      }
+      if (manager !== null && manager !== "wait" && !isOwnCommandRun(manager)) {
+        openManager(manager);
+        await removeBacklogItem(item.id);
+        return;
+      }
+      // Sent as a message: the latest state decides whether it can be, as a press after the read would.
+      return sendBacklogItemRef.current(item, true, isOwnCommandRun(manager) ? manager : null);
+    }
     if (!resumableRunId || sending || backlogBusy || modalPending) return;
+    if (ownRun) toast.info(ownRun.own);
     // Captured before the first await — see `currentTaskIdRef`'s doc comment.
     const sentTaskId = task.id;
     setSending(true);
@@ -3586,7 +4586,7 @@ function RunPanelBody({
           }
         }
         if (currentTaskIdRef.current === sentTaskId) {
-          setRebuilt(null);
+          clearRebuilt();
           setRebuildNote(null);
         }
         // No optimistic git-status touch here (main's #94 dropped that): the
@@ -3602,20 +4602,6 @@ function RunPanelBody({
             logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
           });
         }
-      } else if (res.withheld && res.savedToBacklog) {
-        // `item` was never deleted above (delivery failed), so it's still
-        // sitting in `backlogItems` — do NOT delete it here. The server's
-        // re-stash (`restashPasteWithheldText`, orchestrator.ts) now dedupes
-        // against the WHOLE backlog rather than just its most-recent item
-        // (finding #3, §10 re-review), so it recognizes `item`'s own text is
-        // already present and does NOT write a duplicate entry — no local
-        // filtering needed here any more. Just refetch and adopt whatever the
-        // server has.
-        void api.getTask(sentTaskId).then((fresh) => {
-          if (currentTaskIdRef.current !== sentTaskId) return;
-          setBacklogItems(fresh.backlog);
-        }).catch(() => {});
-        toast(res.reason);
       } else if (currentTaskIdRef.current === sentTaskId) {
         setSendHint(res.reason);
       }
@@ -3630,6 +4616,9 @@ function RunPanelBody({
       }
     }
   };
+
+  const sendBacklogItemRef = useRef(sendBacklogItem);
+  sendBacklogItemRef.current = sendBacklogItem;
 
   const editBacklogItem = async (
     itemId: string,
@@ -3656,7 +4645,7 @@ function RunPanelBody({
     const sentTaskId = task.id;
     setBacklogBusy(true);
     setSendHint(null);
-    const prev = backlogItems;
+    const prev = backlogItemsRef.current;
     setBacklogItems((p) => p.filter((m) => m.id !== itemId)); // optimistic
     try {
       const updated = await api.deleteBacklogItem(sentTaskId, itemId);
@@ -3718,7 +4707,7 @@ function RunPanelBody({
       const res = await api.sendRunInput(resumableRunId, message);
       if (res.delivered) {
         if (currentTaskIdRef.current === sentTaskId) {
-          setRebuilt(null);
+          clearRebuilt();
           setRebuildNote(null);
         }
         void api.listRuns(sentTaskId).then((list) => {
@@ -3732,17 +4721,6 @@ function RunPanelBody({
             logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
           });
         }
-      } else if (res.withheld && res.savedToBacklog) {
-        // Claude is showing a modal — the canned commit/push message was
-        // withheld and stashed into the backlog tray instead of being lost.
-        // Refresh the tray right away and toast the outcome; there's no
-        // run/turn here to carry a status line the way a mid-turn withhold
-        // would.
-        void api.getTask(sentTaskId).then((fresh) => {
-          if (currentTaskIdRef.current !== sentTaskId) return;
-          setBacklogItems(fresh.backlog);
-        }).catch(() => {});
-        toast(res.reason);
       } else if (currentTaskIdRef.current === sentTaskId) {
         setSendHint(res.reason);
       }
@@ -3857,7 +4835,7 @@ function RunPanelBody({
     () =>
       scopePrs.map((p, n) => ({
         id: `pr-${n}`,
-        label: p.head ? `View PR: ${p.head}${p.base ? ` → ${p.base}` : ""}` : "View pull request",
+        label: p.head ? `${t("View PR")}: ${p.head}${p.base ? ` → ${p.base}` : ""}` : t("View pull request"),
         icon: GitPullRequest,
         onSelect: () => viewPrRef.current(p.url),
       })),
@@ -3964,7 +4942,7 @@ function RunPanelBody({
       }
     } catch (err) {
       if (currentTaskIdRef.current !== taskId) return;
-      setImportedBranchError(err instanceof ApiError ? err.message : "Couldn't switch branch");
+      setImportedBranchError(err instanceof ApiError ? err.message : tr("Couldn't switch branch"));
     } finally {
       if (currentTaskIdRef.current === taskId) setImportedBranchBusy(false);
     }
@@ -3980,7 +4958,7 @@ function RunPanelBody({
       if (currentTaskIdRef.current === taskId) setImportRetryOk(true);
     } catch (err) {
       if (currentTaskIdRef.current !== taskId) return;
-      setImportRetryError(err instanceof ApiError ? err.message : "Couldn't retry the import");
+      setImportRetryError(err instanceof ApiError ? err.message : tr("Couldn't retry the import"));
     } finally {
       if (currentTaskIdRef.current === taskId) setImportRetryBusy(false);
     }
@@ -3989,7 +4967,7 @@ function RunPanelBody({
     // `resolveConflictsSent` in the guard turns the 5s "Sent to agent"
     // confirmation window into a lockout, not just a label — otherwise the
     // button re-enables the instant `resolvingConflicts` resets in `finally`
-    // and a second click pastes a duplicate merge prompt into the live tmux
+    // and a second click sends a duplicate merge prompt to the live
     // session (`sendRunInput` is deliberately retry:false).
     if (!resumableRunId || modalPending || sending || backlogBusy || resolvingConflicts || resolveConflictsSent) return;
     // Belt-and-braces against the stale-`prStatus` case: even though the
@@ -4021,7 +4999,7 @@ function RunPanelBody({
       const res = await api.sendRunInput(resumableRunId, prompt);
       if (res.delivered) {
         if (currentTaskIdRef.current === sentTaskId) {
-          setRebuilt(null);
+          clearRebuilt();
           setRebuildNote(null);
         }
         void api.listRuns(sentTaskId).then((list) => {
@@ -4038,17 +5016,6 @@ function RunPanelBody({
           setResolveConflictsSentKey(sentKey);
           resolveConflictsSentTimerRef.current = setTimeout(() => setResolveConflictsSentKey(null), 5_000);
         }
-      } else if (res.withheld && res.savedToBacklog) {
-        // Claude is showing a modal — the merge/resolve-conflicts prompt was
-        // withheld and stashed into the backlog tray instead of being lost.
-        // Refresh the tray right away; toast (not toast.error — nothing
-        // failed, the message just landed somewhere other than the agent)
-        // since the button can be hidden by the time this resolves.
-        void api.getTask(sentTaskId).then((fresh) => {
-          if (currentTaskIdRef.current !== sentTaskId) return;
-          setBacklogItems(fresh.backlog);
-        }).catch(() => {});
-        toast(res.reason);
       } else {
         if (currentTaskIdRef.current === sentTaskId) setSendHint(res.reason);
         // The button can be hidden by the time this resolves — archived,
@@ -4086,7 +5053,14 @@ function RunPanelBody({
     setPrompt: setInput,
     setReferences: setSendRefs,
     onReport: setSendHint,
+    mayLand: (items) => showsTask(task.id) || notAttached(items.map((i) => i.ref)),
   });
+  /** Says that files whose upload or picker ended after a switch were not attached: the box shown then is another task's. */
+  const notAttached = (refs: readonly TaskReference[]): false => {
+    const names = refs.map((r) => escapeCapped(refBasename(r.path), 80)).join(", ");
+    if (names) toast.warning(refs.length === 1 ? t("{names} was not attached: its task was closed or left in the meantime. Open the task and attach the file again.", { names }) : t("{names} were not attached: its task was closed or left in the meantime. Open the task and attach the files again.", { names }));
+    return false;
+  };
   // Which tree the `@` file popover lists/validates against — derived via
   // the shared `fileScopeForTask` (src/shared/file-scope.ts), the single
   // source of truth for this rule across the webview, TUI and CLI. Declared
@@ -4124,7 +5098,24 @@ function RunPanelBody({
   const capabilities = useAgentCapabilities(
     task.agent,
     multiScopesOrNull(multiRepoScopes) ?? fileScope,
-    { awaitReady: () => awaitStreamReady(task.id) },
+    { awaitReady: () => awaitStreamReady(task.id), task: discoveryTask },
+  );
+  // The manager's slash commands are offered where `interceptManagerSlash`
+  // takes them: in a Claude task's message box, not in New Task.
+  const composerCapabilities = useMemo(
+    () => (claudeTask ? { ...capabilities, commands: withManagerCommands(capabilities.commands) } : capabilities),
+    // `capabilities` is a new object every render; its lists are not.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [claudeTask, capabilities.commands, capabilities.extensions],
+  );
+  // What the Send button and the saved messages show they would do; Enter takes any connector's name (`enterManagerSlash`). The
+  // lists may still be loading, be another folder's or be old, so a press asks again before anything is done (`routeManagerSlash`).
+  const shownOwnCommands = useMemo(() => ownCommandNames(capabilities.commands), [capabilities.commands]);
+  const managerSlash = managerSlashOf(extensions, input, sendRefs, shownOwnCommands, shownKnownServers);
+  // A command of the task's own that runs instead of the manager, as the lists shown say: the Send button names it before Enter.
+  const shownOwnRun = useMemo(
+    () => (managerSlash === null ? ownCommandRunOf(extensions, input, sendRefs, capabilities.commands, shownKnownServers) : null),
+    [managerSlash, extensions, input, sendRefs, capabilities.commands, shownKnownServers],
   );
   const savedPromptsState = useSavedPrompts();
   // Stable identity for RunEventList/UserMessageBlock's display-only path
@@ -4224,28 +5215,89 @@ function RunPanelBody({
     setSendDragging(false);
     if (!canSend) return;
     setSendHint(null);
-    // Captured before the first await — see `currentTaskIdRef`'s doc comment.
-    // `capture.handleResult` writes into this composer's `setInput`/
-    // `setSendRefs`/`setSendHint`, which belong to whichever task is
-    // currently displayed — not necessarily the one the drop happened on.
-    const sentTaskId = task.id;
-    const result = await captureDroppedOrPastedItems(e.dataTransfer, { kind: "drop" });
-    if (currentTaskIdRef.current !== sentTaskId) return;
-    capture.handleResult(result);
+    // This render's `capture` asks whether this render's task is still shown (`mayLand`).
+    capture.handleResult(await captureDroppedOrPastedItems(e.dataTransfer, { kind: "drop" }));
   };
 
   // Captured as a local const (not read inline) so its narrowing to non-null
   // survives into the onClick closure below — TS drops narrowing on a mutable
   // property access once it's referenced inside a nested function expression.
   const prUrl = headerPrUrl;
+
+  // Header status pill: one plain answer to "what is this task doing?".
+  const panelStatus = taskPanelStatus({
+    column: task.column,
+    archived,
+    pendingInteractions: interactions.length,
+    canControl,
+    latestRun,
+  });
+  // A task that has never run can be started from the panel (it had no Run
+  // button before; only the board card did). Pipeline parents and steps are
+  // run by their pipeline, and an imported session continues by message.
+  const canStartFromPanel = !!onRunTask
+    && !archived
+    && !active
+    && runsLoaded
+    && runs.length === 0
+    && !task.pipelineId
+    && !task.pipelineParentId
+    && !importedSession;
+  // What an MCP server asks between turns has no card: the extensions' notice
+  // shows it, on the Conversation tab like the cards.
+  const extAsks = extOverview?.asks ?? [];
+  const waitingAsk = interactionAsk(interactions, (t) => CLAUDE_PLAN_PROMPT_RE.test(t))
+    || extensionAsk(extAsks.map((a) => a.server));
+  // Scroll to the first open card (question, permission, plan), else to the
+  // request of an MCP server, from the "Waiting for you" bar.
+  const jumpToInteraction = () => {
+    setPanelTab("conversation");
+    if (interactions.length === 0) {
+      requestAnimationFrame(() => {
+        logRef.current?.closest('[role="tabpanel"]')?.querySelector<HTMLElement>('[data-testid="claude-ext-notice-ask"]')
+          ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      });
+      return;
+    }
+    if (activeStream !== "main") setActiveStream("main");
+    requestAnimationFrame(() => {
+      const el = logRef.current?.querySelector<HTMLElement>("[data-interaction-id]");
+      el?.scrollIntoView({ block: "center", behavior: "smooth" });
+    });
+  };
+  const jumpToLatest = () => {
+    const el = logRef.current;
+    if (!el) return;
+    nearBottomRef.current = true;
+    setShowJumpLatest(false);
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  };
   // Same capture rationale as `prUrl` above, for the "View issue" header
   // affordance.
   const issueUrl = task.issueUrl;
 
   return (
     <>
-      <header className="border-b border-border/60 p-3">
-        <div className="flex flex-wrap items-center justify-end gap-2">
+      <header className="border-b border-border/60 px-4 pb-2.5 pt-3" data-testid="task-panel-header">
+        <div className="flex items-start gap-2">
+          <TaskStatusPill status={panelStatus} todo={panelStatus.kind === "running" ? todoProgress : null} />
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
+          {canStartFromPanel && (
+            <Button
+              size="sm"
+              className="h-8 gap-1.5"
+              data-testid="task-panel-run"
+              disabled={startingFor === task.id}
+              onClick={() => {
+                if (!onRunTask) return;
+                const id = task.id;
+                setStartingFor(id);
+                void Promise.resolve(onRunTask(task)).finally(() => setStartingFor((cur) => (cur === id ? null : cur)));
+              }}
+            >
+              <Play className="size-3.5" /> {startingFor === task.id ? t("Starting…") : t("Run")}
+            </Button>
+          )}
           {/* Lives in the header (not the composer chip row) so the link stays
               reachable on archived tasks and after orphan reconciliation
               clears the resumable run — pr_url is durable, the link must be
@@ -4253,11 +5305,11 @@ function RunPanelBody({
               subpage directly; otherwise (an unrecognized provider URL
               shape) fall back to the plain external link, as before. */}
           {prUrl && scopePrs.length > 1 && (
-            <Tooltip align="end" label={`Open one of the ${scopePrs.length} pull requests created for this task`}>
+            <Tooltip align="end" label={t("Open one of the {count} pull requests created for this task", { count: scopePrs.length })}>
               <Button
                 size="icon"
                 variant="outline"
-                aria-label="View PR"
+                aria-label={t("View PR")}
                 aria-haspopup="menu"
                 data-testid="view-pr-menu-button"
                 onClick={(e) => {
@@ -4327,13 +5379,13 @@ function RunPanelBody({
           {/* Manual re-check — only once a first fetch has settled, so it
               doesn't appear (and immediately duplicate) the initial load. */}
           {parsedPrUrl && (prStatus != null || prStatusError != null) && (
-            <Tooltip align="end" label={prStatusError ?? "Re-check PR mergeability"}>
+            <Tooltip align="end" label={prStatusError ?? tr("Re-check PR mergeability")}>
               <Button
                 size="icon"
                 variant="ghost"
                 onClick={refreshPrStatus}
                 disabled={prStatusLoading}
-                aria-label={prStatusError ? `Re-check PR status — ${prStatusError}` : "Re-check PR status"}
+                aria-label={prStatusError ? `${t("Re-check PR status")} — ${prStatusError}` : tr("Re-check PR status")}
               >
                 <RefreshCw className="size-4" />
               </Button>
@@ -4354,8 +5406,8 @@ function RunPanelBody({
             label={
               openFolderUnavailable
                 ?? (task.worktreePath
-                  ? `Open the worktree in your file manager: ${task.worktreePath}`
-                  : `Open the project workdir in your file manager: ${task.workdir}`)
+                  ? t("Open the worktree in your file manager: {path}", { path: task.worktreePath })
+                  : t("Open the project workdir in your file manager: {path}", { path: task.workdir }))
             }
           >
             <Button
@@ -4377,7 +5429,7 @@ function RunPanelBody({
                 }).catch((err: unknown) => {
                   // Single tasks stay best-effort and silent; a multi task's
                   // workspace failing to open is worth saying out loud.
-                  if (multiRepo) toast.error(err instanceof Error ? err.message : "Could not open the workspace folder");
+                  if (multiRepo) toast.error(err instanceof Error ? err.message : tr("Could not open the workspace folder"));
                 });
               }}
               aria-label={t("Open working folder")}
@@ -4385,13 +5437,44 @@ function RunPanelBody({
               <FolderOpen className="size-4" />
             </Button>
           </Tooltip>
+          {/* The manager of Claude's MCP servers, plugins and skills. The
+              count is what waits for the user, or, muted, the servers that are
+              just not connected; the tooltip says it in words. */}
+          {claudeTask && (
+            <Tooltip align="end" label={extSigns.title}>
+              <Button
+                ref={managerButtonRef}
+                size="icon"
+                variant="outline"
+                className="relative"
+                onClick={() => openManager()}
+                aria-label={t("Manage extensions")}
+                data-testid="claude-ext-button"
+              >
+                <Blocks className="size-4" />
+                {extBadge && (
+                  <span
+                    aria-hidden
+                    data-testid="claude-ext-badge"
+                    data-tone={extBadge.tone}
+                    className={cn(
+                      "absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-3xs font-semibold leading-none",
+                      extBadge.tone === "warning" ? "bg-warning text-warning-foreground" : "border border-border bg-muted text-muted-foreground",
+                    )}
+                  >
+                    {extBadge.count > 99 ? "99+" : extBadge.count}
+                  </span>
+                )}
+              </Button>
+            </Tooltip>
+          )}
           {/* Stop targets the main run. Hide it while viewing a read-only
               background-agent tab so the control doesn't read as "stop this
               agent" — switch back to Main to stop the task. */}
           {!archived && canControl && activeStream === "main" && (
-            <Tooltip align="end" label={t("Stop")}>
-              <Button size="icon" variant="destructive" onClick={stop} aria-label={t("Stop")}>
-                <Square className="size-4" />
+            <Tooltip align="end" label={t("Stop the agent's current turn")}>
+              <Button size="sm" variant="destructive" className="h-8 gap-1.5" onClick={stop} aria-label={t("Stop")} data-testid="task-panel-stop">
+                <Square className="size-3.5" />{" "}{t("Stop")}
               </Button>
             </Tooltip>
           )}
@@ -4400,12 +5483,12 @@ function RunPanelBody({
               docs/plans/pipelines.md). Gated out here rather than left to
               fail on click. */}
           {!task.pipelineParentId && !archived && (task.column === "done" || active) && (
-            <Tooltip align="end" label={active ? "Stop the running agent and archive task" : "Archive task"}>
+            <Tooltip align="end" label={active ? t("Stop the running agent and archive task") : t("Archive task")}>
               <Button
                 size="icon"
                 variant="outline"
                 onClick={() => onArchive(task)}
-                aria-label={active ? "Stop the running agent and archive task" : "Archive task"}
+                aria-label={active ? t("Stop the running agent and archive task") : t("Archive task")}
               >
                 <Archive className="size-4" />
               </Button>
@@ -4429,6 +5512,7 @@ function RunPanelBody({
                   closeSearch();
                   return;
                 }
+                setPanelTab("conversation");
                 setSearchOpen(true);
                 // The input isn't mounted yet on the render this triggers (the
                 // bar renders conditionally on `searchOpen`) — focus after the
@@ -4444,12 +5528,13 @@ function RunPanelBody({
               <X className="size-4" />
             </Button>
           </Tooltip>
+          </div>
         </div>
-        <div className="mt-2 truncate text-sm font-semibold">{task.title}</div>
+        <h2 className="mt-2 line-clamp-2 break-words text-base font-semibold leading-snug" title={task.title} data-testid="task-panel-title">{task.title}</h2>
         {multiRepo && (
           // Per-repository selector (issue #291): the diff tabs' sibling for
           // status, PR head/path and new terminal cwd.
-          <div className="mt-1 flex flex-wrap gap-1" role="tablist" aria-label="Repositories">
+          <div className="mt-1 flex flex-wrap gap-1" role="tablist" aria-label={tr("Repositories")}>
             {(task.repositories ?? []).map((r) => {
               // A repository whose checkout or source can't be read (deleted,
               // no longer a git repository) is marked so the user can find
@@ -4493,7 +5578,7 @@ function RunPanelBody({
           >
             {importedSession.kind === "claude-code" && importedBranchMismatch && (
               <p className="text-warning" data-testid="imported-claude-branch">
-                This session was on <span className="font-mono">{importedGitBranch}</span>, folder is on{" "}
+                {t("This session was on")}{" "}<span className="font-mono">{importedGitBranch}</span>, {t("folder is on")}{" "}
                 <span className="font-mono">{folderBranch}</span>.
                 <button
                   type="button"
@@ -4502,7 +5587,7 @@ function RunPanelBody({
                   disabled={importedBranchBusy}
                   onClick={() => { void switchImportedBranch(); }}
                 >
-                  Switch to {importedGitBranch}
+                  {t("Switch to")}{" "}{importedGitBranch}
                 </button>
               </p>
             )}
@@ -4511,14 +5596,14 @@ function RunPanelBody({
             )}
             {importedSession.status === "importing" && (
               <p className="text-muted-foreground">
-                {importedSession.kind === "opencode" ? "OpenCode history is still importing…" : "Importing history…"}
+                {importedSession.kind === "opencode" ? tr("OpenCode history is still importing…") : tr("Importing history…")}
               </p>
             )}
             {importedSession.status === "failed" && !importRetryOk && (
               <p className="text-destructive">
                 {importRetryBusy
-                  ? "Retrying…"
-                  : (importRetryError ?? importedSession.error ?? "Import failed")}
+                  ? tr("Retrying…")
+                  : (importRetryError ?? importedSession.error ?? tr("Import failed"))}
                 <button
                   type="button"
                   className="ml-2 underline disabled:opacity-50"
@@ -4549,7 +5634,7 @@ function RunPanelBody({
               if (!at) return null;
               return <span className="text-info"> · {at.text}</span>;
             })()}
-            {" · "}{task.column}
+            {(task.model ?? DEFAULT_MODEL[kind]) && <> · {modelDisplayName(kind, task.model ?? DEFAULT_MODEL[kind] ?? "")}</>}
             {activeTaskBranch && !branchDrift.drifted && <> · <span className="font-mono">{activeTaskBranch}</span></>}
             {branchDrift.drifted && (
               <>
@@ -4563,12 +5648,12 @@ function RunPanelBody({
                     activeBranchSource === "existing" ? "bg-warning/15 text-warning" : "bg-info/15 text-info",
                   )}
                 >
-                  {activeBranchSource === "existing" ? "not on PR head" : "drifted"}
+                  {activeBranchSource === "existing" ? t("not on PR head") : "drifted"}
                 </span>
               </>
             )}
             {(multiRepo ? activeRepo?.baseRef : task.baseRef) && (
-              <> · <span className="font-mono opacity-70">base {(multiRepo ? activeRepo?.baseRef : task.baseRef)!.slice(0, 7)}</span></>
+              <> · <span className="font-mono opacity-70">{tr("base")}{" "}{(multiRepo ? activeRepo?.baseRef : task.baseRef)!.slice(0, 7)}</span></>
             )}
           </span>
           <SwitchAccountControl
@@ -4577,6 +5662,18 @@ function RunPanelBody({
             harnesses={harnesses}
             onTaskFieldsChanged={onTaskFieldsChanged}
           />
+          {/* The latest run's origin (imported, started by the agent, automatic)
+              and its usage, provider and session title (the harnesses that
+              report them), at a glance; every run's are on the Runs tab, so
+              the origin badge steps aside while that tab shows (one test id). */}
+          {latestRun && (latestRun.origin === "imported" || latestRun.origin === "agent" || latestRun.origin === "continuation" || usageByRunId.get(latestRun.id) || providerByRunId.get(latestRun.id) || titleByRunId.get(latestRun.id)) && (
+            <span className="flex min-w-0 items-center gap-1.5 font-mono text-[10px]" data-testid="task-panel-run-chips">
+              {panelTab !== "runs" && <RunOriginBadges run={latestRun} />}
+              {usageByRunId.get(latestRun.id) && <UsageChip usage={usageByRunId.get(latestRun.id)!} />}
+              {providerByRunId.get(latestRun.id) && <ProviderChip provider={providerByRunId.get(latestRun.id)!} />}
+              {titleByRunId.get(latestRun.id) && <SessionTitleChip title={titleByRunId.get(latestRun.id)!} />}
+            </span>
+          )}
           {agentProfileDisplay && agentProfileForCard && (
             <span data-testid="task-agent-profile-chip" title={agentProfileDisplay.summary} className="shrink-0">
               <AgentProfileCard
@@ -4596,29 +5693,18 @@ function RunPanelBody({
           task (normally never opened here — App routes those straight to
           the run view — but reachable e.g. via the Worktrees dialog) gets
           the same banner pointed at itself instead. The two are mutually
-          exclusive: a task is either a step (`pipelineParentId` set) or a
-          parent (`pipelineId` set), never both. */}
+          exclusive: a task is either a step or helper (`pipelineParentId`
+          set) or a parent (`pipelineId` set), never both. */}
       {task.pipelineParentId ? (
         <div
           data-testid="run-panel-pipeline-strip"
+          data-strip-kind={task.helperOfTaskId != null ? "helper" : "step"}
           className="flex items-center justify-between gap-2 border-b border-border/60 bg-info/10 px-3 py-1.5 text-xs text-info"
         >
           <span className="flex min-w-0 items-center gap-1.5">
             <Workflow className="size-3.5 shrink-0" aria-hidden />
-            <span className="truncate">
-              {pipelineStrip && pipelineStrip !== "loading" && pipelineStrip !== "error" && pipelineStrip !== "missing" ? (
-                <>
-                  Part of pipeline <strong className="font-semibold">{pipelineStrip.pipelineName}</strong> · step{" "}
-                  <strong className="font-semibold">{pipelineStrip.stepName}</strong>
-                  {pipelineStrip.stepIndex !== null && pipelineStrip.stepTotal > 0
-                    ? ` (${pipelineStrip.stepIndex}/${pipelineStrip.stepTotal})`
-                    : null}
-                </>
-              ) : pipelineStrip === "missing" ? (
-                "Part of a pipeline whose task no longer exists"
-              ) : (
-                "Part of a pipeline"
-              )}
+            <span className="truncate" data-testid="run-panel-pipeline-strip-text">
+              <PipelineStripText state={pipelineStrip} helper={task.helperOfTaskId != null} />
             </span>
           </span>
           <Button
@@ -4629,7 +5715,7 @@ function RunPanelBody({
             // The parent 404'd (L-A10) — there's no run view to open, and
             // App's own vanished-row sync would bounce it straight back.
             disabled={pipelineStrip === "missing"}
-            title={pipelineStrip === "missing" ? "The pipeline task was deleted" : undefined}
+            title={pipelineStrip === "missing" ? tr("The pipeline task was deleted") : undefined}
             onClick={() => {
               // Close first — otherwise the run view opens behind this
               // non-portaled `fixed` <aside> (z-40 > the page views' < 30)
@@ -4666,6 +5752,46 @@ function RunPanelBody({
         </div>
       ) : null}
 
+      {/* "Waiting for you": a card (question, permission, plan) is open and
+          the turn is parked on the person, or an MCP server asks for
+          something between turns. Shown on every tab, so a person reading the
+          diff or a terminal still sees it. */}
+      {waitingAsk !== "" && !archived && (
+        <div
+          data-testid="task-panel-waiting"
+          className="flex items-center gap-2 border-b border-warning/30 bg-warning/10 px-4 py-2 text-xs text-warning"
+        >
+          <HelpCircle className="size-3.5 shrink-0" aria-hidden />
+          <span className="min-w-0 flex-1 truncate font-medium">{waitingAsk}</span>
+          <Button size="sm" variant="outline" className="h-6 shrink-0 px-2 text-[11px]" onClick={jumpToInteraction} data-testid="task-panel-waiting-jump">
+            {t("Jump to it")}
+          </Button>
+        </div>
+      )}
+
+      <TaskPanelTabs
+        tab={panelTab}
+        onSelect={setPanelTab}
+        counts={{
+          terminal: task.openTerminalCount,
+          runs: runs.length,
+        }}
+        changesDot={!!activeGitStatus && !activeGitStatus.ignored && (activeGitStatus.hasChanges || activeGitStatus.ahead > 0)}
+        waiting={interactions.length > 0 || extSigns.waiting > 0}
+        // On the Conversation tab the extensions' notice is in view and says it itself.
+        waitingSaid={interactions.length === 0 && panelTab === "conversation"}
+      />
+
+      <div className="relative flex min-h-0 flex-1 flex-col">
+      {/* The Conversation tab. Kept mounted (display: none) while another tab
+          shows, so the stream, the scroll pin and the search keep their state. */}
+      <div
+        role="tabpanel"
+        id="task-panel-tabpanel-conversation"
+        aria-labelledby="task-panel-tab-conversation"
+        data-testid="conversation-pane"
+        className={cn("min-h-0 flex-1 flex-col", panelTab === "conversation" ? "flex" : "hidden")}
+      >
       {searchOpen && (
         <div data-search-open="" className="flex items-center gap-2 border-b border-border/60 px-3 py-2">
           <div className="relative flex-1">
@@ -4678,6 +5804,7 @@ function RunPanelBody({
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
+                  if (isImeKey(e)) return;
                   e.preventDefault();
                   stepSearch(e.shiftKey ? -1 : 1);
                 } else if (e.key === "Escape") {
@@ -4688,6 +5815,7 @@ function RunPanelBody({
               }}
               placeholder={t("Search messages…")}
               className="h-8 pl-8 text-xs"
+              dictate="search"
             />
           </div>
           <span aria-live="polite" className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
@@ -4725,73 +5853,9 @@ function RunPanelBody({
         </div>
       )}
 
-      {/* Task details. Editable inline when the task is idle — agent / mode /
-          model / effort each PATCH the task on change, and if a live claude
-          tmux session exists the backend mirrors the change via slash commands
-          so the conversation context survives the edit. */}
-      <TaskDetails
-        task={task}
-        agents={agents}
-        harnesses={harnesses}
-        stacks={stacks}
-        limitStates={limitStates}
-        agentProfileDisplay={agentProfileDisplay}
-        agentProfileForCard={agentProfileForCard}
-        onOpenSettingsAgents={onOpenSettingsAgents}
-        agentModels={agentModels}
-        harnessModels={harnessModels}
-        onRefreshModels={onRefreshModels}
-        homeDir={homeDir}
-        onTaskFieldsChanged={onTaskFieldsChanged}
-        liveBranch={activeGitStatus?.branch ?? null}
-        repoStatusFor={gitStatusForRepo}
-        onViewPullRequest={onViewPullRequest}
-        tmuxSession={latestRun?.tmuxSession ?? null}
-        // "Has this task ever run" for the Agent-details dialog's status
-        // line — the union of every signal in scope, since each is
-        // individually incomplete: `runs` (this component's own polled
-        // `GET /tasks/:id/runs` history) is the most truthful match for the
-        // orchestrator's own freeze gate (`runs.countForTask(task.id) === 0`,
-        // docs/architecture/agent-profiles.md) because it counts a run regardless of outcome,
-        // but reads empty for one brief tick after a task remount before its
-        // first poll lands; `task.hasOpenableRun` is available immediately
-        // from the task row itself (no fetch race) but excludes
-        // failed/cancelled runs, so a task whose only run failed would read
-        // as "never run" even though the profile is already frozen;
-        // `task.runId` only reflects a currently in-flight run and reverts
-        // to null once it settles. ORing all three means any one of them
-        // proving a run happened is enough.
-        hasRun={runs.length > 0 || task.hasOpenableRun || task.runId != null}
-      />
-
-      <RunsList runs={runs} runsLoaded={runsLoaded} usageByRun={usageByRunId} providerByRun={providerByRunId} titleByRun={titleByRunId} />
-
-      {/* Keyed on task id: RunPanelBody itself isn't remounted on a task
-          switch (see the `[task.id]` reset effect above), so without this key
-          `TerminalsSection` — and the `TerminalView` it mounts — would keep
-          the previous task's open/closed state and sockets. Keying forces a
-          fresh mount per task, which both re-seeds the open/closed toggle
-          from the new task's `openTerminalCount` and, via `TerminalView`'s
-          own unmount, closes the previous task's terminal sockets instead of
-          leaking them across the switch.
-
-          The key is NAMESPACED (`terminals-…`), never a bare `task.id`:
-          `BacklogTray` below is a sibling in this same children list and is
-          keyed per task too. Sibling keys share one namespace, and React's
-          keyed reconciliation keeps a single old fiber per key — with two
-          `key={task.id}` siblings the tray's fiber shadowed this one, so
-          every re-render on the reconciler's map-based slow path while the
-          tray was mounted — in practice all of them, since the normally
-          `false` `{searchOpen && …}` child above breaks the fast path —
-          mounted a NEW section and never deleted the old one (a growing
-          stack of TERMINAL rows, each holding a live `TerminalView`). The
-          rule for this fragment: every keyed child carries its component's
-          name in the key (`PlanDialog` below is the third one). See
-          docs/plans/terminal-section-duplication.md. */}
-      <TerminalsSection key={`terminals-${task.id}`} task={task} awaitReady={awaitStreamReady} activeRepo={multiRepo ? repoTab : null} />
-
       {showSubagentTabs && (
         <SubagentTabs
+          taskId={task.id}
           subagents={subagentList}
           active={activeStream}
           onSelect={(id) => {
@@ -4800,6 +5864,49 @@ function RunPanelBody({
           }}
         />
       )}
+
+      {/* Notes about the run itself (legacy start, reconnecting, sign in) and the
+          background commands the host still runs, each with its own Stop. Both
+          render nothing when there is nothing to say. */}
+      <RunNotes runs={runs} events={events} />
+      {/* What this task's MCP servers need from the user. Keyed per task: a half-filled form of a server's request belongs to
+          the task it was opened for. */}
+      {claudeTask && (
+        // Always there for a Claude task, and without a size of its own: the focus of a button that took its own block away
+        // (an answer, Apply now, Restart) goes here instead of to the top of the page. In a short window it gives up height
+        // before the message box does, but with something to say it never becomes an empty strip.
+        <div ref={focusHomeRef} tabIndex={-1} role="group" aria-label={t("What the extensions need")} className="flex min-h-0 shrink-[1000] flex-col focus-visible:outline-none [&:not(:empty)]:min-h-14">
+          <ClaudeExtNotice key={`claude-ext-notice-${task.id}`} taskId={task.id} overview={extOverview} turnOpen={active} onOpenManager={openManager} />
+        </div>
+      )}
+      {/* A session an earlier build left still holds the task and no run of it is live: the header has no Stop then,
+          and messages wait for the session (review M22). A followed run keeps its note in RunNotes and its own Stop. */}
+      {(() => {
+        const held = runs.find((r) => r.taskId === task.id && r.status !== "running" && r.legacyNote);
+        if (!held) return null;
+        return (
+          <div className="shrink-0 border-b border-border/60 px-3 py-2">
+            <Notice
+              tone="warning"
+              data-testid="run-legacy-held"
+              action={
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  data-testid="run-legacy-stop"
+                  onClick={() => void api.cancelRun(held.id).catch((e: unknown) => toast.error(e instanceof Error ? e.message : t("Could not stop the earlier session.")))}
+                >
+                  {t("Stop earlier session")}
+                </Button>
+              }
+            >
+              {held.legacyNote}
+            </Notice>
+          </div>
+        );
+      })()}
+      <BackgroundCommands key={`background-commands-${task.id}`} taskId={task.id} enabled={shouldPollBackgroundCommands(task, kind)} />
 
       {/* Full-bleed section with inner padding, matching RunsList /
           TerminalsSection above — the card itself is rounded, so it needs the
@@ -4810,11 +5917,18 @@ function RunPanelBody({
         </div>
       )}
 
+      {/* The transcript takes what is left, and starts from 6rem: in a short window the extensions' notice above it shrinks too,
+          not only this. Both shrink long before the blocks with a size of their own (a todo card) give up any of theirs. */}
+      <div className="relative flex min-h-0 flex-[1_1000_6rem] flex-col">
       <div
         ref={logRef}
         onScroll={(e) => {
           const el = e.currentTarget;
-          nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
+          const fromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+          nearBottomRef.current = fromBottom < NEAR_BOTTOM_PX;
+          // Only a change re-renders: scroll events fire per frame.
+          const farUp = fromBottom > JUMP_LATEST_PX;
+          setShowJumpLatest((cur) => (cur === farUp ? cur : farUp));
         }}
         // Capture-phase so it fires before any in-log click handler (a
         // collapsible's "Show more" toggle, a card's own setOpen, etc.).
@@ -4866,7 +5980,7 @@ function RunPanelBody({
                 disabled={loadingEarlier}
                 className="h-6 px-2 text-[10px] uppercase tracking-wide text-muted-foreground"
               >
-                {loadingEarlier ? "Loading…" : "Load earlier messages"}
+                {loadingEarlier ? t("Loading…") : tr("Load earlier messages")}
               </Button>
             </div>
           )}
@@ -4890,11 +6004,12 @@ function RunPanelBody({
             // behind "Loading messages…" until `listRuns` finally resolves.
             <div className="text-muted-foreground" data-testid="transcript-loading">{t("Loading messages…")}</div>
           ) : runsLoaded && runs.length === 0 ? (
-            <div className="text-muted-foreground">(no runs yet — press Run to start the agent)</div>
-          ) : runsLoaded && displayedEvents.length === 0 ? (
-            <div className="text-muted-foreground">{t("Waiting for the first event…")}</div>
+            <div className="text-muted-foreground">{t("This task hasn't run yet. Press Run to start the agent.")}</div>
           ) : (
-            <>
+            <TranscriptContent
+              subagent={activeStream === "main" ? undefined : subagentList.find((x) => x.id === activeStream)}
+              empty={displayedEvents.length === 0}
+            >
               <div className="mb-2 flex items-center justify-between gap-2">
                 {activeStream === "main" && latestRun?.claudeSessionId ? (
                   <button
@@ -4905,10 +6020,10 @@ function RunPanelBody({
                     title={t("Re-parse the latest run's events from claude's on-disk session JSONL. Useful when the stored events were truncated by an older agetor version.")}
                   >
                     {rebuildBusy
-                      ? "Reloading…"
+                      ? tr("Reloading…")
                       : rebuilt
-                        ? `Reload from JSONL (${rebuilt.events.length} events)`
-                        : "Load from session JSONL"}
+                        ? t("Reload from JSONL ({count} events)", { count: rebuilt.events.length })
+                        : tr("Load from session JSONL")}
                   </button>
                 ) : <span />}
                 {rebuildNote && (
@@ -4931,29 +6046,108 @@ function RunPanelBody({
                   plans={kind === "cursor" || kind === "copilot" || kind === "claude-code" ? plans : NO_PLANS}
                   onOpenPlan={onOpenPlan}
                   agentKind={kind}
-                  onAskAnswerWithheld={(reason) => {
-                    // Same informational framing as `send()`'s withheld branch
-                    // above: claude was showing some OTHER blocking modal when
-                    // the free-text ask-card answer tried to land as a
-                    // follow-up turn, so the server re-stashed it into the
-                    // backlog tray instead of losing it. Refresh the tray right
-                    // away and toast (not toast.error — nothing failed).
-                    toast(reason);
-                    // Captured before the async gap — see `currentTaskIdRef`'s
-                    // doc comment: this panel may have switched to a different
-                    // task by the time `getTask` resolves.
-                    const sentTaskId = task.id;
-                    void api.getTask(sentTaskId).then((fresh) => {
-                      if (currentTaskIdRef.current !== sentTaskId) return;
-                      setBacklogItems(fresh.backlog);
-                    }).catch(() => {});
-                  }}
+                  claudeExt={claudeTask}
+                  ownCommands={shownOwnCommands}
+                  knownServers={shownKnownServers}
                 />
               </HandoffViewContext.Provider>
-            </>
+            </TranscriptContent>
           )}
         </div>
       </div>
+      {showJumpLatest && (
+        <Button
+          size="sm"
+          variant="secondary"
+          data-testid="transcript-jump-latest"
+          onClick={jumpToLatest}
+          className="absolute bottom-3 left-1/2 h-7 -translate-x-1/2 gap-1 rounded-full border border-border/60 px-3 text-[11px] shadow-md"
+        >
+          <ArrowDown className="size-3.5" />{" "}{t("Jump to latest")}
+        </Button>
+      )}
+      </div>
+      </div>
+
+      {panelTab === "changes" && (
+        <TaskChangesPane
+          key={`changes-${task.id}`}
+          task={task}
+          repo={multiRepo ? (activeRepo?.name ?? null) : null}
+          gitStatus={activeGitStatus ?? null}
+          onShowDiff={onShowDiff}
+        />
+      )}
+
+      {panelTab === "runs" && (
+        <RunsPane runs={runs} runsLoaded={runsLoaded} usageByRun={usageByRunId} providerByRun={providerByRunId} titleByRun={titleByRunId} />
+      )}
+      {/* The Details tab. Editable inline when the task is idle — agent /
+          mode / model / effort each PATCH the task on change, and if a live
+          claude session exists the backend applies the change to it so the
+          conversation context survives the edit. */}
+      {panelTab === "details" && (
+      <TaskDetails
+        task={task}
+        agents={agents}
+        harnesses={harnesses}
+        stacks={stacks}
+        limitStates={limitStates}
+        agentProfileDisplay={agentProfileDisplay}
+        agentProfileForCard={agentProfileForCard}
+        onOpenSettingsAgents={onOpenSettingsAgents}
+        agentModels={agentModels}
+        harnessModels={harnessModels}
+        onRefreshModels={onRefreshModels}
+        homeDir={homeDir}
+        onTaskFieldsChanged={onTaskFieldsChanged}
+        liveBranch={activeGitStatus?.branch ?? null}
+        repoStatusFor={gitStatusForRepo}
+        onViewPullRequest={onViewPullRequest}
+        // "Has this task ever run" for the Agent-details dialog's status
+        // line — the union of every signal in scope, since each is
+        // individually incomplete: `runs` (this component's own polled
+        // `GET /tasks/:id/runs` history) is the most truthful match for the
+        // orchestrator's own freeze gate (`runs.countForTask(task.id) === 0`,
+        // docs/architecture/agent-profiles.md) because it counts a run regardless of outcome,
+        // but reads empty for one brief tick after a task remount before its
+        // first poll lands; `task.hasOpenableRun` is available immediately
+        // from the task row itself (no fetch race) but excludes
+        // failed/cancelled runs, so a task whose only run failed would read
+        // as "never run" even though the profile is already frozen;
+        // `task.runId` only reflects a currently in-flight run and reverts
+        // to null once it settles. ORing all three means any one of them
+        // proving a run happened is enough.
+        hasRun={runs.length > 0 || task.hasOpenableRun || task.runId != null}
+      />
+      )}
+
+      {/* The Terminal tab. Keyed on task id: RunPanelBody itself isn't
+          remounted on a task switch (see the `[task.id]` reset effect above),
+          so without this key `TerminalsSection`, and the `TerminalView` it
+          mounts, would keep the previous task's state and sockets. Keying
+          forces a fresh mount per task, and `TerminalView`'s own unmount
+          closes the previous task's terminal sockets.
+
+          The key is NAMESPACED (`terminals-…`), never a bare `task.id`: a
+          bare key once collided with `BacklogTray`'s when both were siblings,
+          and React's keyed reconciliation keeps a single old fiber per key, so
+          every re-render mounted a NEW section and never deleted the old one.
+          The rule for keyed children here: the key carries the component's
+          name. See docs/plans/terminal-section-duplication.md. */}
+      <TerminalsSection key={`terminals-${task.id}`} task={task} awaitReady={awaitStreamReady} activeRepo={multiRepo ? repoTab : null} visible={panelTab === "terminal"} />
+      </div>
+
+      {/* The task's message queue: what was typed that no turn has read yet, and
+          what may not have been delivered (Send again / Dismiss). Main stream only. */}
+      {activeStream === "main" && !task.pipelineId && (
+        <QueuedMessages
+          key={`queued-messages-${task.id}`}
+          taskId={task.id}
+          enabled={!archived}
+          reconnecting={runIsReconnecting(events, latestRun)}
+        />
+      )}
 
       {/* Messages backlog — saved drafts to send later. Sits just above the
           composer so the "stash a thought / send it when ready" loop is one
@@ -4977,9 +6171,13 @@ function RunPanelBody({
           fileScopes={multiRepoScopes}
           items={backlogItems}
           canSend={canSend && !modalPending}
-          busy={sending || backlogBusy}
+          busy={sending || backlogBusy || routingSlash}
           readOnly={archived}
           startingFolder={task.worktreePath ?? task.workdir}
+          opensManager={(item) => {
+            const manager = managerSlashOf(extensions, item.text, item.references, shownOwnCommands, shownKnownServers);
+            return manager !== null && manager !== "wait";
+          }}
           onSend={sendBacklogItem}
           onEdit={editBacklogItem}
           onDelete={removeBacklogItem}
@@ -4988,7 +6186,7 @@ function RunPanelBody({
       )}
 
       {/* Bottom-fixed input. Enabled the moment the task has had at least one
-          run — the backend reattaches to the live tmux session if there is one,
+          run — the backend reattaches to the live session if there is one,
           or spawns a fresh one seeded with the previous turn's last response
           when the original session is gone. The button is given the same fixed
           height as the textarea so they baseline together. The whole dock is
@@ -5004,29 +6202,32 @@ function RunPanelBody({
           docs/plans/pipelines.md), so there's nothing for a composer to
           talk to regardless of column/archived state. */}
       {task.pipelineId ? (
-        <div className="shrink-0 border-t border-border/60 p-3 text-[11px] text-muted-foreground">
-          {t("This is a pipeline task — open the pipeline view to talk to its steps.")}
+        <div className="shrink-0 border-t border-border/60 p-2">
+          <Notice tone="muted" icon={<Info className="size-3.5" />}>
+            {t("This is a pipeline task — open the pipeline view to talk to its steps.")}
+          </Notice>
         </div>
       ) : archived && !canSend ? (
-        <div className="shrink-0 border-t border-border/60 p-3 text-[11px] text-muted-foreground">
-          {t("This task is archived. Unarchive it to interact.")}
+        <div className="shrink-0 border-t border-border/60 p-2">
+          <Notice tone="muted" icon={<Info className="size-3.5" />}>
+            {t("This task is archived. Unarchive it to interact.")}
+          </Notice>
         </div>
       ) : activeStream !== "main" ? (
         // Background-agent streams are read-only — you can watch them but not
         // talk to them. Switch back to Main to send a message.
-        <div className="flex shrink-0 items-center gap-2 border-t border-border/60 p-3 text-[11px] text-muted-foreground">
-          <Eye className="size-3 shrink-0" />
-          <span>
-            Viewing a background agent — read-only.{" "}
-            <button
-              type="button"
-              onClick={() => setActiveStream("main")}
-              className="text-foreground underline underline-offset-2 hover:no-underline"
-            >
-              {t("Back to Main")}
-            </button>{" "}
-            to send a message.
-          </span>
+        <div className="shrink-0 border-t border-border/60 p-2">
+          <Notice
+            tone="muted"
+            icon={<Eye className="size-3.5" />}
+            action={
+              <Button type="button" variant="secondary" size="sm" onClick={() => setActiveStream("main")}>
+                {t("Back to Main")}
+              </Button>
+            }
+          >
+            {tr("Viewing a background agent — read-only. Switch back to Main to send a message.")}
+          </Notice>
         </div>
       ) : (
         <div
@@ -5040,10 +6241,11 @@ function RunPanelBody({
         >
           <PromptComposer
             value={input}
-            onChange={setInput}
+            onChange={onComposerChange}
+            onTextInserted={noteTextInserted}
             agent={task.agent}
             references={sendRefs}
-            onReferencesChange={setSendRefs}
+            onReferencesChange={(refs) => (showsTask(task.id) ? setSendRefs(refs) : void notAttached(refs.filter((r) => !sendRefsRef.current.includes(r))))}
             setReferences={setSendRefs}
             textareaRef={sendRef}
             capture={capture}
@@ -5065,8 +6267,10 @@ function RunPanelBody({
             // Pass the hoisted results down (see the comment above
             // `capabilities`'s declaration) so this dock's remounts don't
             // refire the composer's own internal fetches.
-            capabilities={capabilities}
+            capabilities={composerCapabilities}
             savedPrompts={savedPromptsState}
+            // The picker gave the focus to its own button, which stays.
+            onManageExtensions={claudeTask ? () => openClaudeExt({ scope: { task: task.id } }) : undefined}
             // The dock's own wrapper above already gives every child
             // `space-y-1.5` (it used to be one flat list of siblings); both
             // spacing props here flatten the composer's default two-tier
@@ -5077,12 +6281,9 @@ function RunPanelBody({
             innerClassName="space-y-1.5"
             placement="above"
             label={null}
-            // Shown once the task is sendable, OR as soon as there's
-            // something to stash — that's what lets "Save for later" work
-            // pre-run. Also shown whenever Resolve Conflicts is offerable
-            // (even disabled), so an offerable-but-not-yet-sendable task
-            // doesn't have the button pop in and out as the draft is typed.
-            toolbar={Boolean(canSend || input.trim() || sendRefs.length > 0 || showResolveConflicts)}
+            // The toolbar row (Extensions picker, the actions, and Send at its
+            // end) is always rendered: Send moved into it, and "Save for
+            // later" / Resolve Conflicts keep appearing in it as before.
             actions={
               <>
                 {/* Backlog mutations are frozen server-side while archived
@@ -5096,7 +6297,7 @@ function RunPanelBody({
                     disabled={sending || backlogBusy}
                     title={t("Save this message to the backlog to send later — without sending it now.")}
                   >
-                    <BookmarkPlus className="mr-1 size-3" /> Save for later
+                    <BookmarkPlus className="mr-1 size-3.5" aria-hidden />{" "}{tr("Save for later")}
                   </Button>
                 )}
                 {/* Commit & push keys on live git state (uncommitted changes or
@@ -5112,9 +6313,9 @@ function RunPanelBody({
                     size="sm"
                     variant="secondary"
                     onClick={() => void sendCommitPush()}
-                    title="Ask the agent to commit the working-tree changes, push the current branch to origin, and reply with the base branch, a link that opens the PR against it, and a PR title and description in copyable code blocks."
+                    title={tr("Ask the agent to commit the working-tree changes, push the current branch to origin, and reply with the base branch, a link that opens the PR against it, and a PR title and description in copyable code blocks.")}
                   >
-                    <GitCommit className="mr-1 size-3" /> Commit &amp; push
+                    <GitCommit className="mr-1 size-3.5" aria-hidden />{" "}{tr("Commit & push")}
                   </Button>
                 )}
                 {/* Offered once the branch is pushed and synced with its
@@ -5134,10 +6335,10 @@ function RunPanelBody({
                     variant="secondary"
                     onClick={() => setCreatePrsOpen(true)}
                     disabled={allPrsBusy}
-                    title="Open one pull request per branch that doesn't have one yet. You review each title, description and base branch before anything is created."
+                    title={tr("Open one pull request per branch that doesn't have one yet. You review each title, description and base branch before anything is created.")}
                     data-testid="create-all-prs"
                   >
-                    <GitPullRequest className="mr-1 size-3" /> {allPrsBusy ? "Creating PRs…" : "Create all PRs"}
+                    <GitPullRequest className="mr-1 size-3.5" aria-hidden /> {allPrsBusy ? tr("Creating PRs…") : tr("Create all PRs")}
                   </Button>
                 )}
                 {prHead != null && !livePr(scopePrs, [prHead]) && shouldOfferOpenPr(activeGitStatus) && !sending && (
@@ -5146,9 +6347,9 @@ function RunPanelBody({
                     variant="secondary"
                     disabled={chipBusy}
                     onClick={() => void openCreatePrChip()}
-                    title="Create a pull request for this task's branch — prefilled from the agent's proposal and targeting the branch the task started from"
+                    title={tr("Create a pull request for this task's branch — prefilled from the agent's proposal and targeting the branch the task started from")}
                   >
-                    {chipBusy ? <Loader2 className="mr-1 size-3 animate-spin" /> : <GitPullRequest className="mr-1 size-3" />} Create PR
+                    {chipBusy ? <Loader2 className="mr-1 size-3.5 animate-spin" aria-hidden /> : <GitPullRequest className="mr-1 size-3.5" aria-hidden />}{" "}{tr("Create PR")}
                   </Button>
                 )}
                 {/* Post-PR counterpart to "Open PR" above: offered once the
@@ -5170,17 +6371,17 @@ function RunPanelBody({
                     disabled={!canSend || modalPending || sending || backlogBusy || resolvingConflicts || resolveConflictsSent}
                     title={
                       !canSend
-                        ? "Start the task before asking the agent to resolve conflicts"
+                        ? tr("Start the task before asking the agent to resolve conflicts")
                         : modalPending
-                          ? "Answer the pending prompt before sending another message"
+                          ? tr("Answer the pending prompt before sending another message")
                           : resolveConflictsSent
-                            ? "Already sent — waiting for the agent to pick it up"
+                            ? tr("Already sent — waiting for the agent to pick it up")
                             : sending || backlogBusy || resolvingConflicts
-                              ? "A message is already being sent"
-                              : "Ask the agent to merge the base branch and resolve the reported conflicts"
+                              ? tr("A message is already being sent")
+                              : tr("Ask the agent to merge the base branch and resolve the reported conflicts")
                     }
                   >
-                    <GitMerge className="mr-1 size-3" /> {resolveConflictsSent ? "Sent to agent" : "Resolve Conflicts"}
+                    <GitMerge className="mr-1 size-3.5" aria-hidden /> {resolveConflictsSent ? tr("Sent to agent") : tr("Resolve Conflicts")}
                   </Button>
                 )}
               </>
@@ -5191,7 +6392,7 @@ function RunPanelBody({
             // task doesn't have, so call it out inline rather than silently.
             notice={
               archived && (
-                <p className="text-[10px] text-muted-foreground">
+                <p className="text-3xs text-muted-foreground">
                   {t("Sending will unarchive this task and restore its worktree.")}
                 </p>
               )
@@ -5210,6 +6411,7 @@ function RunPanelBody({
                 // the first run and while a native prompt is pending.
                 disabled={sending || backlogBusy}
                 onPick={(text) => {
+                  noteTextInserted();
                   setInput(text);
                   requestAnimationFrame(() => {
                     const el = sendRef.current;
@@ -5228,10 +6430,14 @@ function RunPanelBody({
                 className="absolute right-1.5 top-1.5 z-10"
               />
             }
-            trailing={
+            // The Send button lives at the END of the toolbar row, beside the
+            // actions (it used to be a tall side button). The toolbar row is
+            // therefore always rendered. Enter, Shift+Enter and Cmd/Ctrl+Enter
+            // keep their meaning: see `onKeyDown` below, which is unchanged.
+            toolbarEnd={
               // Distinguish "live session exists" from "needs resume" — not
               // "turn in flight". `liveRunId` (task.runId) stays set while the
-              // tmux session is alive (including between turns) and is only
+              // session is alive (including between turns) and is only
               // null once the session is gone (orphan-reconciled), which is the
               // resume path. Keying off `canControl` here would mislabel the
               // common "session alive, no turn in flight" state as a resume.
@@ -5239,48 +6445,61 @@ function RunPanelBody({
                 align="end"
                 side="top"
                 className="shrink-0"
-                label={liveRunId ? "Send to the live agent" : "Resume the conversation with this message"}
+                label={managerSlash === "wait"
+                  ? ACCOUNTS_LOADING_HINT
+                  : managerSlash
+                  ? t("Open the extensions manager — Enter")
+                  : shownOwnRun
+                  ? `${shownOwnRun.own} — Enter`
+                  : `${liveRunId ? tr("Send to the live agent") : tr("Resume the conversation with this message")} — ${t("Enter · Shift+Enter for a new line")}`}
               >
                 <Button
-                  size="icon"
                   onClick={() => void send()}
-                  disabled={!canSend || sending || backlogBusy || modalPending || (!input.trim() && sendRefs.length === 0)}
+                  disabled={sending || backlogBusy || routingSlash || (!managerSlash && (!canSend || modalPending || (!input.trim() && sendRefs.length === 0)))}
                   aria-label={t("Send")}
-                  className="h-16 w-12 shrink-0"
+                  className="shrink-0 gap-1.5 px-3"
                 >
-                  <Send className="size-4" />
+                  <Send className="size-4" aria-hidden />
+                  <span>{t("Send")}</span>
                 </Button>
               </Tooltip>
             }
+            textareaAriaLabel={tr("Message")}
+            // The mic sits bottom-right of the box and the history trigger top-
+            // right (`inputAdornment`): a 64 px box fits both, and the
+            // dictated textarea's own `pr-10` clears them for the text.
+            dictation={sendDictation}
             rows={2}
-            textareaClassName="h-16 min-h-0 w-full resize-none text-xs pr-8"
+            textareaClassName="h-16 min-h-0 w-full resize-none pr-8 text-sm"
             textareaTestId="send-textarea"
             placeholder={
               modalPending
-                ? "Answer the prompt above — or type a message and Save it for later."
+                ? tr("Answer the prompt above — or type a message and Save it for later.")
+                : claudeCardOpen
+                ? t("Answer the prompt above — a message you send now waits in the queue until you do.")
                 : importedSession?.kind === "opencode" && importedSession.status === "importing"
-                ? "OpenCode history is still importing — type a message and Save it for later."
+                ? tr("OpenCode history is still importing — type a message and Save it for later.")
                 : importedSession?.kind === "opencode" && importedSession.status === "failed"
-                ? "OpenCode history didn't import — retry it above, or type a message and Save it for later."
+                ? tr("OpenCode history didn't import — retry it above, or type a message and Save it for later.")
                 : canSend
                 ? task.column === "running"
-                  ? "Agent is working — your message will be added to the current turn. Type / for commands, @ for files."
+                  ? tr("Agent is working — your message will be added to the current turn. Type / for commands, @ for files.")
                   : task.column === "blocked"
-                    ? "Answer the question, or send any follow-up. Type / for commands, @ for files."
-                    : "Send a message — resumes the conversation in a fresh session. Type / for commands, @ for files."
+                    ? tr("Answer the question, or send any follow-up. Type / for commands, @ for files.")
+                    : tr("Send a message — resumes the conversation in a fresh session. Type / for commands, @ for files.")
                 // `!canSend` covers two states: never run, and "ran but has
                 // no resumable session" (a codex task whose run_id was
                 // cleared — claude falls back to its newest run). Don't
                 // claim "not running yet" in the latter.
                 : runs.length > 0
-                  ? "No live session to send to — save this message for later, or re-run the task."
-                  : "Not running yet — type a message and Save it for later, ready to send once the task runs."
+                  ? tr("No live session to send to — save this message for later, or re-run the task.")
+                  : tr("Not running yet — type a message and Save it for later, ready to send once the task runs.")
             }
             // Typing is allowed in every state the composer renders, even
             // when we can't send: that's the point of "Save for later".
             // Sending is gated separately — the Send button below plus the
             // `canSend` / `modalPending` guards inside `send()` — so a
-            // keystroke can never leak into a live tmux modal. Note: the
+            // message can never be delivered behind a live modal. Note: the
             // composer internally also disables its Extensions picker on
             // `!workdir.trim()`, a condition this dock's old inline JSX
             // never checked (`task.workdir` is required at task-create
@@ -5295,23 +6514,23 @@ function RunPanelBody({
               // synthetic handler even when the native default was
               // prevented; `defaultPrevented` is the discriminator.
               if (e.defaultPrevented) return;
-              if (e.key === "Enter" && !e.shiftKey) {
+              // The Enter that confirms an input-method word is the method's: it must not send the words held at its compositionend (R7-S4).
+              if (e.key === "Enter" && !e.shiftKey && !isImeKey(e)) {
                 e.preventDefault();
                 // The field is typable in states we can't send from (before
                 // the first run, or while a prompt is pending). Swallowing
                 // Enter there would be a dead key, so it does the thing the
                 // user means: stash the draft. `send()` guards both states
-                // too, so this is the only place that decides.
-                if (!canSend || modalPending) {
-                  // Archived tasks can't stash drafts (server freezes the
-                  // backlog) — swallow Enter instead of surfacing a 400.
-                  if (!archived) void saveForLater();
-                  return;
-                }
-                void send();
+                // too, so this is the only place that decides. Archived
+                // tasks can't stash drafts (server freezes the backlog) —
+                // swallow Enter instead of surfacing a 400. A manager
+                // command goes first: `send()` opens the manager with it.
+                const action = composerEnterAction({ manager: enterManagerSlash(extensions, input, sendRefs, shownOwnCommands), canSend, modalPending, archived });
+                if (action === "save") void saveForLater();
+                else if (action !== "nothing") void send();
               }
             }}
-            hint={sendHint}
+            hint={routingSlash ? LOOKING_UP_HINT : sendHint}
             // Keeps this dock's hint paragraph's rendered class list
             // byte-identical to before `hintClassName` existed on
             // `PromptComposer` (see that prop's doc).
@@ -5329,7 +6548,12 @@ function RunPanelBody({
           is in flight would otherwise get wiped by the resolving
           `setInput("")` + `clearTaskDraft`. */}
       {!(archived && !canSend) && activeStream === "main" && (
-        <QuoteSelectionButton containerRef={logRef} disabled={sending || backlogBusy} onQuote={handleQuote} />
+        <QuoteSelectionButton
+          containerRef={logRef}
+          disabled={sending || backlogBusy}
+          onQuote={handleQuote}
+          onQuoteWithVoice={handleQuoteWithVoice}
+        />
       )}
       {/* Keyed by plan id (stable across in-place status/edit updates as
           `plans` refreshes from the poll or a mutation's returned Task) so
@@ -5368,7 +6592,7 @@ function RunPanelBody({
         open={prMenu !== null}
         x={prMenu?.x ?? 0}
         y={prMenu?.y ?? 0}
-        label="Pull requests"
+        label={tr("Pull requests")}
         testId="run-panel-pr-menu"
         onClose={() => setPrMenu(null)}
         items={prMenuItems}
@@ -5396,7 +6620,7 @@ const BACKLOG_ICON_BTN =
  * house collapse idiom (`CompactionSummaryBlock`). Collapse is blocked while a
  * row is inline-editing so an unsaved edit can never be discarded.
  */
-function BacklogTray({
+export function BacklogTray({
   fileScope,
   fileScopes,
   items,
@@ -5404,6 +6628,7 @@ function BacklogTray({
   busy,
   readOnly,
   startingFolder,
+  opensManager,
   onSend,
   onEdit,
   onDelete,
@@ -5427,6 +6652,8 @@ function BacklogTray({
    *  tasks. The drafts stay visible so they aren't silently hidden. */
   readOnly: boolean;
   startingFolder: string;
+  /** Whether "sending" a message opens the extensions manager, which needs no session to send to. */
+  opensManager: (item: BacklogMessage) => boolean;
   onSend: (item: BacklogMessage) => void;
   onEdit: (
     itemId: string,
@@ -5480,7 +6707,7 @@ function BacklogTray({
         // make every role-based "Cancel" lookup in the panel ambiguous. The
         // hint stays exposed as the description below, and the count is part
         // of the name so screen readers still hear how many drafts are saved.
-        aria-label={`${collapsed ? "Expand" : "Collapse"} backlog, ${items.length} ${items.length === 1 ? "saved message" : "saved messages"}`}
+        aria-label={`${collapsed ? t("Expand backlog") : t("Collapse backlog")}, ${items.length === 1 ? t("{count} saved message", { count: items.length }) : t("{count} saved messages", { count: items.length })}`}
         aria-describedby={hintId}
         // Only when the list is actually rendered: an `aria-controls` pointing
         // at an unmounted id is a dangling reference (same rule as
@@ -5488,7 +6715,7 @@ function BacklogTray({
         // collapsed anyway — the list is unmounted, not hidden.
         aria-controls={collapsed ? undefined : listId}
         aria-disabled={collapseBlocked || undefined}
-        title={collapseBlocked ? "Save or cancel your edit first" : collapsed ? "Expand backlog" : "Collapse backlog"}
+        title={collapseBlocked ? tr("Save or cancel your edit first") : collapsed ? tr("Expand backlog") : tr("Collapse backlog")}
         className={cn(
           "flex w-full items-center gap-1.5 px-3 pb-1 pt-2 text-left text-[11px] font-medium text-muted-foreground transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
           // No hover affordance while blocked: the header is intentionally
@@ -5507,12 +6734,12 @@ function BacklogTray({
         <span className="shrink-0 rounded bg-muted px-1 text-[10px]">{items.length}</span>
         <span id={hintId} className="ml-1 min-w-0 truncate font-normal text-muted-foreground/70">
           {collapseBlocked
-            ? "save or cancel your edit first"
+            ? tr("save or cancel your edit first")
             : collapsed
-              ? "saved messages — expand to review"
+              ? tr("saved messages — expand to review")
               : readOnly
-                ? "saved messages — unarchive the task to edit or send"
-                : "saved messages — send when you're ready"}
+                ? tr("saved messages — unarchive the task to edit or send")
+                : tr("saved messages — send when you're ready")}
         </span>
       </button>
       {!collapsed && (
@@ -5547,6 +6774,7 @@ function BacklogTray({
                 await onEdit(item.id, patch);
                 setEditingId(null);
               }}
+              opensManager={opensManager(item)}
               onSend={() => onSend(item)}
               onDelete={() => onDelete(item.id)}
               onMove={(dir) => onMove(item.id, dir)}
@@ -5574,6 +6802,7 @@ function BacklogItemRow({
   onStartEdit,
   onCancelEdit,
   onSaveEdit,
+  opensManager,
   onSend,
   onDelete,
   onMove,
@@ -5590,7 +6819,8 @@ function BacklogItemRow({
   startingFolder: string;
   onStartEdit: () => void;
   onCancelEdit: () => void;
-  onSaveEdit: (patch: { text: string; references: TaskReference[] }) => void;
+  onSaveEdit: (patch: { text: string; references: TaskReference[] }) => Promise<void> | void;
+  opensManager: boolean;
   onSend: () => void;
   onDelete: () => void;
   onMove: (dir: -1 | 1) => void;
@@ -5635,13 +6865,33 @@ function BacklogItemRow({
     }
   }, [editing]);
 
+  // A dictated transcript for this editor: the sink keeps the text when the
+  // editor element is swapped out while it is being transcribed. Registered
+  // only while the editor is open — once it is closed there is nowhere to put
+  // the text and the controller says so (docs/plans/agetor-whisper.md §7.2).
+  const dictationSinkId = `backlog-edit:${item.id}`;
+  useEffect(() => {
+    if (!editing || readOnly) return;
+    return registerSink(dictationSinkId, (text) => {
+      if (text.trim()) setDraft((cur) => cur + formatTranscript(text, "prose", cur));
+    });
+  }, [editing, readOnly, dictationSinkId]);
+  // Save writes the edit and closes the editor after an await: words dictated
+  // meanwhile would be inserted and then thrown away with the editor, so the
+  // whole save is a tracked submit and they wait for it (R-M2). Once the editor
+  // has closed they go behind a Copy button instead of vanishing.
+  const submitScope = useSubmitScope();
+  const saveEdit = () => submitScope.track(async () => {
+    await onSaveEdit({ text: draft.trim(), references: draftRefs });
+  }, [dictationSinkId]);
+
   // `readOnly` wins over `editing` — an archived task can never open the editor
   // (the Edit button is hidden), but guard here too so a stale `editingId` from
   // just before an archive can't strand the row in an uncommittable form.
   if (editing && !readOnly) {
     const canSave = draft.trim().length > 0 || draftRefs.length > 0;
     return (
-      <div className="space-y-1.5 rounded-md border border-border/60 bg-background/50 p-2">
+      <div ref={submitScope.ref} className="space-y-1.5 rounded-md border border-border/60 bg-background/50 p-2">
         {/* Backdrop first, `relative` on the textarea — DOM order decides the
             paint, see AtHighlightBackdrop's doc. Popover anchors above (the
             tray sits at the panel's bottom edge). */}
@@ -5656,6 +6906,7 @@ function BacklogItemRow({
             rows={2}
             autoFocus
             className="relative min-h-0 w-full resize-none text-xs"
+            dictate={{ kind: "prose", sinkId: dictationSinkId }}
           />
           {hasFileScope && (
             <AtFileAutocomplete
@@ -5684,9 +6935,9 @@ function BacklogItemRow({
           <Button
             size="sm"
             disabled={!canSave || busy}
-            onClick={() => onSaveEdit({ text: draft.trim(), references: draftRefs })}
+            onClick={() => void saveEdit()}
           >
-            <Check className="mr-1 size-3" /> Save
+            <Check className="mr-1 size-3" />{" "}{t("Save")}
           </Button>
         </div>
       </div>
@@ -5698,7 +6949,7 @@ function BacklogItemRow({
       <div className="min-w-0 flex-1">
         <p className="line-clamp-3 whitespace-pre-wrap break-words text-xs text-foreground/90">
           {item.text || (
-            <span className="italic text-muted-foreground">(references only)</span>
+            <span className="italic text-muted-foreground">{tr("(references only)")}</span>
           )}
         </p>
         {item.references.length > 0 && (
@@ -5747,6 +6998,8 @@ function BacklogItemRow({
             <button
               type="button"
               className={BACKLOG_ICON_BTN}
+              // A message on its way is used up when it arrives, and an edit begun meanwhile with it.
+              disabled={busy}
               onClick={onStartEdit}
               aria-label={t("Edit")}
             >
@@ -5760,19 +7013,21 @@ function BacklogItemRow({
             align="end"
             side="top"
             label={
-              canSend
-                ? "Send now"
-                : "Can't send right now — run the task, or answer the pending prompt first"
+              opensManager
+                ? t("Open the extensions manager")
+                : canSend
+                ? t("Send now")
+                : tr("Can't send right now — run the task, or answer the pending prompt first")
             }
           >
             <button
               type="button"
               className={BACKLOG_ICON_BTN}
-              disabled={!canSend || busy}
+              disabled={!(canSend || opensManager) || busy}
               onClick={onSend}
-              aria-label={t("Send now")}
+              aria-label={opensManager ? t("Open the extensions manager") : t("Send now")}
             >
-              <Send className="size-3.5" />
+              {opensManager ? <Blocks className="size-3.5" /> : <Send className="size-3.5" />}
             </button>
           </Tooltip>
           <Tooltip align="end" side="top" label={t("Delete")}>
@@ -5801,12 +7056,15 @@ function BacklogItemRow({
  * Main (see `sortSubagentTabs`). A running agent shows a pulsing green dot,
  * a finished one a check.
  */
-function SubagentTab({ s, selected, onSelect }: { s: Subagent; selected: boolean; onSelect: (id: string) => void }) {
+export function SubagentTab({ s, selected, onSelect }: { s: Subagent; selected: boolean; onSelect: (id: string) => void }) {
   // Background shells always carry agentType "shell", which reads as a
   // redundant label right next to the Terminal glyph below when there's no
   // description to pair it with — prefer a more descriptive fallback for
   // that row kind.
-  const label = s.parentKind === "bg_session" ? "background shell" : (s.agentType ?? "agent");
+  const label = s.parentKind === "bg_session" ? tr("background shell") : (s.agentType ?? tr("agent"));
+  // An Antigravity launch has one name, stored as both the type and the
+  // description: say it once, not "title · title".
+  const detail = s.description === label ? null : s.description;
   return (
     <button
       type="button"
@@ -5846,10 +7104,56 @@ function SubagentTab({ s, selected, onSelect }: { s: Subagent; selected: boolean
       {s.parentKind === "bg_session" && <Terminal className="size-3 shrink-0 text-muted-foreground" />}
       {s.parentKind === "monitor" && <Radar className="size-3 shrink-0 text-muted-foreground" />}
       <span className="max-w-[10rem] truncate">{label}</span>
-      {s.description && (
-        <span className="max-w-[12rem] truncate text-muted-foreground/70">· {s.description}</span>
+      {detail && (
+        <span className="max-w-[12rem] truncate text-muted-foreground/70">· {detail}</span>
       )}
     </button>
+  );
+}
+
+/**
+ * The selected stream's log, or what stands in for an empty one. `agy` sends
+ * nothing from a subagent (its tab holds only the prompt the subagent was
+ * given), so that tab says so under whatever it holds instead of looking
+ * unfinished, or waiting for an event that never comes.
+ */
+export function TranscriptContent({ subagent, empty, children }: {
+  /** The subagent whose stream is selected; undefined on Main. */
+  subagent: Pick<Subagent, "parentKind"> | undefined;
+  empty: boolean;
+  children: React.ReactNode;
+}) {
+  const silent = subagent?.parentKind === "antigravity_subagent";
+  return (
+    <>
+      {!empty && children}
+      {silent ? (
+        <div className={cn("text-muted-foreground", !empty && "mt-3")} data-testid="subagent-no-output">
+          {tr("Antigravity reports no output for a subagent. Its result appears in the Main stream.")}
+        </div>
+      ) : (
+        empty && <div className="text-muted-foreground">{t("Waiting for the first event…")}</div>
+      )}
+    </>
+  );
+}
+
+/**
+ * One tab with its Stop button beside it. The button is a sibling of the tab
+ * button (never nested in it), and it is there only for a running item the
+ * harness can end alone (`canStopSubagentTab`).
+ */
+export function SubagentTabItem({ s, selected, onSelect, taskId }: {
+  s: Subagent;
+  selected: boolean;
+  onSelect: (id: string) => void;
+  taskId: string;
+}) {
+  return (
+    <div role="presentation" className="flex shrink-0 items-center">
+      <SubagentTab s={s} selected={selected} onSelect={onSelect} />
+      <SubagentStopButton taskId={taskId} subagent={s} />
+    </div>
   );
 }
 
@@ -5857,10 +7161,12 @@ function SubagentTabs({
   subagents,
   active,
   onSelect,
+  taskId,
 }: {
   subagents: Subagent[];
   active: string;
   onSelect: (id: string) => void;
+  taskId: string;
 }) {
   // Running agents sort first, right after Main, so what's live is always the
   // closest thing to hand (see `sortSubagentTabs`). Then collapse a large
@@ -5898,19 +7204,19 @@ function SubagentTabs({
         )}
       >
         <Bot className="size-3" />
-        Main
+        {tr("Main")}
       </button>
       {shown.map((s) => (
-        <SubagentTab key={s.id} s={s} selected={active === s.id} onSelect={onSelect} />
+        <SubagentTabItem key={s.id} s={s} selected={active === s.id} onSelect={onSelect} taskId={taskId} />
       ))}
       {overflow.length > 0 && (
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
           className="shrink-0 rounded-md px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted/40"
-          title={expanded ? "Collapse background-agent tabs" : `Show ${overflow.length} more background agent${overflow.length === 1 ? "" : "s"}`}
+          title={expanded ? tr("Collapse background-agent tabs") : (overflow.length === 1 ? t("Show {count} more background agent", { count: overflow.length }) : t("Show {count} more background agents", { count: overflow.length }))}
         >
-          {expanded ? "Show less" : `+${overflow.length}`}
+          {expanded ? tr("Show less") : `+${overflow.length}`}
         </button>
       )}
     </div>
@@ -5949,7 +7255,7 @@ function ProviderChip({ provider }: { provider: string }) {
   return (
     <span
       className="inline-block max-w-[10rem] truncate align-bottom text-muted-foreground"
-      title="fx provider"
+      title={tr("fx provider")}
       data-testid="fx-provider-chip"
     >
       {provider}
@@ -5965,7 +7271,7 @@ function SessionTitleChip({ title }: { title: string }) {
   return (
     <span
       className="inline-block max-w-[14rem] truncate align-bottom text-muted-foreground"
-      title="fx session title"
+      title={tr("fx session title")}
       data-testid="fx-session-title-chip"
     >
       {title}
@@ -5973,7 +7279,170 @@ function SessionTitleChip({ title }: { title: string }) {
   );
 }
 
-function RunsList({
+const STATUS_PILL_TONE: Record<TaskPanelStatus["tone"], string> = {
+  info: "bg-info/15 text-info",
+  warning: "bg-warning/15 text-warning",
+  success: "bg-success/15 text-success",
+  danger: "bg-danger/15 text-danger",
+  muted: "bg-muted text-muted-foreground",
+};
+
+/** Ticks once a second from `since`; its own state, so the panel body does
+ *  not re-render every second. */
+function ElapsedSince({ since }: { since: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  return <span className="font-mono tabular-nums">{formatElapsed(now - since)}</span>;
+}
+
+/**
+ * The header's status pill: what the task is doing (Running 3m 12s, Waiting
+ * for you, Ready for review…), and while it runs, the step of its to-do list
+ * the agent is on.
+ */
+function TaskStatusPill({ status, todo }: { status: TaskPanelStatus; todo: TodoProgress | null }) {
+  const step = todo && todo.total > 0 && todo.completed < todo.total
+    ? { n: todo.completed + 1, total: todo.total, text: todo.activeForm }
+    : null;
+  return (
+    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 pt-1">
+      <span
+        data-testid="task-panel-status"
+        data-status={status.kind}
+        className={cn("inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium", STATUS_PILL_TONE[status.tone])}
+      >
+        {status.kind === "running" ? (
+          <Loader2 className="size-3 animate-spin" aria-hidden />
+        ) : (
+          <span className="size-1.5 rounded-full bg-current" aria-hidden />
+        )}
+        {status.label}
+        {status.since != null && <ElapsedSince since={status.since} />}
+      </span>
+      {step && (
+        <span className="min-w-0 truncate text-xs text-muted-foreground" data-testid="task-panel-step" title={step.text ?? undefined}>
+          {t("Step")}{" "}{step.n}/{step.total}{step.text ? `: ${step.text}` : ""}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** The panel's tab list (WAI-ARIA tabs: arrow keys move, Home/End jump). */
+function TaskPanelTabs({
+  tab,
+  onSelect,
+  counts,
+  changesDot,
+  waiting,
+  waitingSaid,
+}: {
+  tab: TaskPanelTab;
+  onSelect: (tab: TaskPanelTab) => void;
+  counts: Partial<Record<TaskPanelTab, number>>;
+  /** The checkout has uncommitted or unpushed work. */
+  changesDot: boolean;
+  /** A card waits on the person, or the extensions' notice has something for
+   *  them (marks Conversation, where both are). */
+  waiting: boolean;
+  /** What waits is already read out where it is: the dot has no words of its own. */
+  waitingSaid: boolean;
+}) {
+  const refs = useRef<Partial<Record<TaskPanelTab, HTMLButtonElement | null>>>({});
+  const move = (next: TaskPanelTab) => {
+    onSelect(next);
+    refs.current[next]?.focus();
+  };
+  return (
+    <div role="tablist" aria-label={t("Task views")} className="flex shrink-0 items-end gap-1 overflow-x-auto border-b border-border/60 px-3" data-testid="task-panel-tabs">
+      {TASK_PANEL_TABS.map((t) => {
+        const selected = t === tab;
+        const count = counts[t];
+        return (
+          <button
+            key={t}
+            ref={(el) => { refs.current[t] = el; }}
+            type="button"
+            role="tab"
+            id={`task-panel-tab-${t}`}
+            aria-selected={selected}
+            aria-controls={`task-panel-tabpanel-${t}`}
+            tabIndex={selected ? 0 : -1}
+            data-testid={`task-panel-tab-${t}`}
+            onClick={() => onSelect(t)}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowRight") { e.preventDefault(); move(stepTaskPanelTab(t, 1)); }
+              else if (e.key === "ArrowLeft") { e.preventDefault(); move(stepTaskPanelTab(t, -1)); }
+              else if (e.key === "Home") { e.preventDefault(); move(TASK_PANEL_TABS[0]); }
+              else if (e.key === "End") { e.preventDefault(); move(TASK_PANEL_TABS[TASK_PANEL_TABS.length - 1]!); }
+            }}
+            className={cn(
+              "relative -mb-px inline-flex shrink-0 items-center gap-1.5 border-b-2 px-2 py-2 text-xs font-medium outline-none transition-colors",
+              "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1",
+              selected ? "border-primary text-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {TASK_PANEL_TAB_LABEL[t]}
+            {t === "conversation" && waiting && (
+              <span className="size-1.5 rounded-full bg-warning" data-testid="task-panel-waiting-dot" {...(waitingSaid ? { "aria-hidden": true } : { "aria-label": tr("waiting for you") })} />
+            )}
+            {t === "changes" && changesDot && (
+              <span className="size-1.5 rounded-full bg-warning" aria-label={tr("uncommitted or unpushed work")} />
+            )}
+            {count != null && count > 0 && (
+              <span className="rounded-full bg-muted px-1.5 font-mono text-[10px] text-muted-foreground">{count}</span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function RunOriginBadges({ run }: { run: Run }) {
+  return (
+    <>
+      {run.origin === "continuation" && (
+        <Badge
+          variant="secondary"
+          className="shrink-0 px-1.5 py-0 text-[9px] uppercase text-muted-foreground"
+          title={CONTINUATION_BADGE_TITLE}
+        >
+          {tr("auto")}
+        </Badge>
+      )}
+      {run.origin === "imported" && (
+        <Badge
+          variant="secondary"
+          data-testid="run-origin-imported"
+          className="shrink-0 px-1.5 py-0 text-[9px] uppercase text-muted-foreground"
+        >
+          {t("Imported")}
+        </Badge>
+      )}
+      {run.origin === "agent" && (
+        <Badge
+          variant="secondary"
+          data-testid="run-origin-agent"
+          className="shrink-0 px-1.5 py-0 text-[9px] uppercase text-muted-foreground"
+          title={AGENT_ORIGIN_BADGE_TITLE}
+        >
+          {t("Started by OpenCode")}
+        </Badge>
+      )}
+    </>
+  );
+}
+
+/**
+ * The Runs tab: every run of the task, newest first, with its status, origin,
+ * start time, duration, exit code and the usage / provider / session chips a
+ * harness reports. Used to be a one-line collapsible above the transcript.
+ */
+function RunsPane({
   runs,
   runsLoaded,
   usageByRun,
@@ -5982,143 +7451,44 @@ function RunsList({
 }: {
   runs: Run[];
   /** False until the first `listRuns` for this task has answered. Until then
-   *  an empty `runs` means "not fetched yet", not "no runs" — the list renders
-   *  nothing rather than flashing "No runs yet for this task." over a task
-   *  whose runs are simply still loading. */
+   *  an empty `runs` means "not fetched yet", not "no runs" — the pane shows
+   *  a loading line rather than flashing "No runs yet for this task." over a
+   *  task whose runs are simply still loading. */
   runsLoaded: boolean;
   usageByRun?: Map<string, FxUsagePayload>;
   providerByRun?: Map<string, string>;
   titleByRun?: Map<string, string>;
 }) {
-  const [open, setOpen] = useState(false);
-
-  if (runs.length === 0) {
-    if (!runsLoaded) return null;
-    return (
-      <div className="border-b border-border/60 px-3 py-2 text-xs text-muted-foreground">
-        {t("No runs yet for this task.")}
-      </div>
-    );
-  }
-
-  // Resolve ordinal so the user sees #1 for the first run, growing upward.
-  const ordinalFor = (id: string) => runs.length - runs.findIndex((r) => r.id === id);
-  const latest = runs[0]!;
-  const canExpand = runs.length > 1;
-
   return (
-    <div className="border-b border-border/60">
-      <button
-        type="button"
-        onClick={() => canExpand && setOpen((o) => !o)}
-        disabled={!canExpand}
-        className={cn(
-          "flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs",
-          canExpand && "cursor-pointer hover:bg-muted/30",
-          !canExpand && "cursor-default",
-        )}
-        aria-expanded={canExpand ? open : undefined}
-      >
-        <span className="flex min-w-0 items-center gap-2">
-          <Badge variant={STATUS_VARIANT[latest.status]} className="shrink-0">
-            {latest.status}
-          </Badge>
-          {latest.origin === "continuation" && (
-            <Badge
-              variant="secondary"
-              className="shrink-0 px-1.5 py-0 text-[9px] uppercase text-muted-foreground"
-              title={CONTINUATION_BADGE_TITLE}
-            >
-              auto
-            </Badge>
-          )}
-          {latest.origin === "imported" && (
-            <Badge
-              variant="secondary"
-              data-testid="run-origin-imported"
-              className="shrink-0 px-1.5 py-0 text-[9px] uppercase text-muted-foreground"
-            >
-              {t("Imported")}
-            </Badge>
-          )}
-          {latest.origin === "agent" && (
-            <Badge
-              variant="secondary"
-              data-testid="run-origin-agent"
-              className="shrink-0 px-1.5 py-0 text-[9px] uppercase text-muted-foreground"
-              title={AGENT_ORIGIN_BADGE_TITLE}
-            >
-              {t("Started by OpenCode")}
-            </Badge>
-          )}
-          <span className="truncate">
-            Run #{ordinalFor(latest.id)} · {formatTime(latest.startedAt)}
-          </span>
-          {canExpand && (
-            <span className="shrink-0 text-[10px] text-muted-foreground">
-              {open ? `${runs.length} runs` : `+${runs.length - 1} earlier`}
-            </span>
-          )}
-        </span>
-        <span className="flex shrink-0 items-center gap-2 font-mono text-[10px] text-muted-foreground">
-          <span>{formatDuration(latest)}</span>
-          {latest.exitCode !== null && latest.exitCode !== 0 && (
-            <span className="text-destructive">exit {latest.exitCode}</span>
-          )}
-          {usageByRun?.get(latest.id) && <UsageChip usage={usageByRun.get(latest.id)!} />}
-          {providerByRun?.get(latest.id) && <ProviderChip provider={providerByRun.get(latest.id)!} />}
-          {titleByRun?.get(latest.id) && <SessionTitleChip title={titleByRun.get(latest.id)!} />}
-          {canExpand && (
-            <span className="text-muted-foreground">{open ? "▲" : "▼"}</span>
-          )}
-        </span>
-      </button>
-      {open && canExpand && (
-        <ul className="border-t border-border/40 bg-card/50" aria-label={t("Run history")}>
-          {runs.slice(1).map((r) => (
-            <li
-              key={r.id}
-              className="flex items-center justify-between gap-2 border-b border-border/30 px-3 py-1.5 text-xs last:border-b-0"
-            >
+    <div
+      role="tabpanel"
+      id="task-panel-tabpanel-runs"
+      aria-labelledby="task-panel-tab-runs"
+      data-testid="runs-pane"
+      className="min-h-0 flex-1 overflow-y-auto"
+    >
+      {runs.length === 0 ? (
+        <div className="px-4 py-3 text-xs text-muted-foreground">
+          {runsLoaded ? t("No runs yet for this task.") : t("Loading runs…")}
+        </div>
+      ) : (
+        <ul aria-label={t("Run history")} className="divide-y divide-border/40">
+          {runs.map((r, i) => (
+            <li key={r.id} className="flex items-center justify-between gap-2 px-4 py-2 text-xs">
               <span className="flex min-w-0 items-center gap-2">
                 <Badge variant={STATUS_VARIANT[r.status]} className="shrink-0">
                   {r.status}
                 </Badge>
-                {r.origin === "continuation" && (
-                  <Badge
-                    variant="secondary"
-                    className="shrink-0 px-1.5 py-0 text-[9px] uppercase text-muted-foreground"
-                    title={CONTINUATION_BADGE_TITLE}
-                  >
-                    auto
-                  </Badge>
-                )}
-                {r.origin === "imported" && (
-                  <Badge
-                    variant="secondary"
-                    className="shrink-0 px-1.5 py-0 text-[9px] uppercase text-muted-foreground"
-                  >
-                    {t("Imported")}
-                  </Badge>
-                )}
-                {r.origin === "agent" && (
-                  <Badge
-                    variant="secondary"
-                    className="shrink-0 px-1.5 py-0 text-[9px] uppercase text-muted-foreground"
-                    title={AGENT_ORIGIN_BADGE_TITLE}
-                  >
-                    {t("Started by OpenCode")}
-                  </Badge>
-                )}
-                <span className="truncate text-muted-foreground">
-                  #{ordinalFor(r.id)} · {formatTime(r.startedAt)}
+                <RunOriginBadges run={r} />
+                <span className={cn("truncate", i > 0 && "text-muted-foreground")}>
+                  {t("Run #{number}", { number: runs.length - i })} · {formatTime(r.startedAt)}
                 </span>
               </span>
               <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] text-muted-foreground">
                 <span>
                   {formatDuration(r)}
                   {r.exitCode !== null && r.exitCode !== 0 && (
-                    <span className="ml-1 text-destructive">exit {r.exitCode}</span>
+                    <span className="ml-1 text-destructive">{t("exit {code}", { code: r.exitCode })}</span>
                   )}
                 </span>
                 {usageByRun?.get(r.id) && <UsageChip usage={usageByRun.get(r.id)!} />}
@@ -6139,17 +7509,18 @@ function RunsList({
  * themselves live on the bun side and survive the panel closing entirely.
  * Defaults open when the task already has terminals (`openTerminalCount`).
  */
-function TerminalsSection({ task, awaitReady, activeRepo }: { task: Task; awaitReady: (forTaskId: string) => Promise<void>; activeRepo?: string | null }) {
-  const count = task.openTerminalCount;
-  // Seed open from the count at mount, then let the user own the toggle —
-  // binding `open` to the polled count would re-expand the section whenever
-  // the count changes (e.g. closing one of two terminals). `RunPanelBody`
-  // itself is NOT remounted on a task switch, but this section is keyed on
-  // `task.id` at its call site above, so it (and the `TerminalView` it
-  // mounts) gets a fresh instance per task — that's what re-seeds this open/
-  // closed state and closes the previous task's terminal sockets instead of
+function TerminalsSection({ task, awaitReady, activeRepo, visible }: { task: Task; awaitReady: (forTaskId: string) => Promise<void>; activeRepo?: string | null; visible: boolean }) {
+  // The Terminal tab. `TerminalView` (and its sockets) mounts the first time
+  // the tab is shown and then stays mounted while the person looks at another
+  // tab, so a running shell keeps streaming. `RunPanelBody` is NOT remounted
+  // on a task switch, but this section is keyed on `task.id` at its call
+  // site, so it (and the `TerminalView` it mounts) gets a fresh instance per
+  // task, which closes the previous task's terminal sockets instead of
   // carrying them over.
-  const [open, setOpen] = useState(count > 0);
+  const [shown, setShown] = useState(visible);
+  useEffect(() => {
+    if (visible) setShown(true);
+  }, [visible]);
   // Defer mounting `TerminalView` (and its `listTerminals` fetch) until the
   // stream-first gate opens — same non-essential-fetch deferral as the
   // git-status/PR-mergeability effects in `RunPanelBody` (see plan
@@ -6180,19 +7551,19 @@ function TerminalsSection({ task, awaitReady, activeRepo }: { task: Task; awaitR
     return () => { cancelled = true; };
   }, [task.id]);
   return (
-    <details
+    <div
       data-testid="terminals-section"
-      className="border-b border-border/60"
-      open={open}
-      onToggle={(e) => setOpen(e.currentTarget.open)}
+      role="tabpanel"
+      id="task-panel-tabpanel-terminal"
+      aria-labelledby="task-panel-tab-terminal"
+      aria-hidden={visible ? undefined : true}
+      // Hidden with `visibility`, never `display: none`: the pane keeps the
+      // tab body's exact box (absolute over it), so xterm's fit() never sees a
+      // zero size and never shrinks the shell (TerminalView.tsx).
+      className={cn("min-h-0 flex-col", visible ? "flex flex-1" : "pointer-events-none invisible absolute inset-0 flex")}
     >
-      <summary className="cursor-pointer px-3 py-2 text-muted-foreground">
-        <span className="text-[10px] uppercase tracking-wide">
-          Terminal{count > 0 && <span className="font-mono normal-case"> ({count})</span>}
-        </span>
-      </summary>
-      <div className="h-80 border-t border-border/60">
-        {ready && (
+      <div className="min-h-0 flex-1">
+        {ready && shown && (
           <TerminalView
             taskId={task.id}
             archived={task.archivedAt != null}
@@ -6201,7 +7572,7 @@ function TerminalsSection({ task, awaitReady, activeRepo }: { task: Task; awaitR
           />
         )}
       </div>
-    </details>
+    </div>
   );
 }
 
@@ -6225,7 +7596,7 @@ function TerminalsSection({ task, awaitReady, activeRepo }: { task: Task; awaitR
 
 type RunIndicatorMode = "off" | "active";
 
-function RunEventList({
+const RunEventList = memo(function RunEventList({
   events,
   stickyUserMessages,
   interactions = [],
@@ -6239,7 +7610,9 @@ function RunEventList({
   plans = [],
   onOpenPlan,
   agentKind,
-  onAskAnswerWithheld,
+  claudeExt = false,
+  ownCommands,
+  knownServers,
   pathRoots,
 }: {
   events: RunEvent[];
@@ -6306,12 +7679,12 @@ function RunEventList({
    *  needs it; cursor/codex/gemini tasks would otherwise pay the same
    *  per-tool_use JSON-parse cost for a value nothing consumes). */
   agentKind?: AgentKind;
-  /** Forwarded to `AskQuestionsCard` — fires when a free-text ask-card answer
-   *  came back `{ ok: false, withheld: true, savedToBacklog: true, reason }`
-   *  (some OTHER blocking modal was up when the answer tried to land as a
-   *  follow-up turn), so the caller can toast the outcome and refresh the
-   *  backlog tray exactly like the composer's own withheld branch. */
-  onAskAnswerWithheld?: (reason: string) => void;
+  /** The task has the extensions manager (`claudeExtensionsOf`): an earlier `/mcp`-family message gets an "Open" action. */
+  claudeExt?: boolean;
+  /** The person's, the repository's and the plugins' own commands (`ownCommandNames`): one of these that was sent gets none. */
+  ownCommands?: ReadonlySet<string>;
+  /** Whether the task has a server or connector of a name (`shownServerNames`): a connector's name of several words decides. */
+  knownServers?: (name: string) => boolean;
 }) {
   // Index tool_results by their tool_use_id so the tool-use card can show
   // Normalise legacy `[tool: Name] {...}` / `[thinking] ...` / `[result] ...`
@@ -6320,6 +7693,10 @@ function RunEventList({
   // runs renders as ugly prefixed text while only the in-flight events get
   // proper cards.
   const normalised = useMemo(() => events.map(normalizeLegacyEvent), [events]);
+  const managerCommands = useMemo(
+    () => (claudeExt ? managerCommandLines(normalised, ownCommands, knownServers) : null),
+    [claudeExt, normalised, ownCommands, knownServers],
+  );
 
   // Formatted handoff usage (`docs/plans/formatted-handoff.md` D21): for an
   // assistant event holding a real `<handoff>` block, whether the runner
@@ -6375,7 +7752,7 @@ function RunEventList({
   // (mirrors what `resolveClaudePlan` server-side is about to resolve),
   // falling back to scanning `normalised` for the latest `ExitPlanMode`
   // tool_use when no matching plan record has landed yet (a brief race: the
-  // tmux scraper can catch the modal before the orchestrator's chunk handler
+  // card can arrive before the orchestrator's chunk handler
   // has processed the `tool_use` chunk that creates the plan row).
   const latestPlanMarkdown = useMemo(() => {
     for (let i = plans.length - 1; i >= 0; i--) {
@@ -6426,7 +7803,7 @@ function RunEventList({
     const map = new Map<string, ParsedToolResult>();
     for (const e of normalised) {
       if (e.stream !== "tool_result") continue;
-      const parsed = safeParse<ParsedToolResult>(e.data);
+      const parsed = cachedParseToolResult(e);
       if (parsed?.toolUseId) map.set(parsed.toolUseId, parsed);
     }
     return map;
@@ -6546,7 +7923,7 @@ function RunEventList({
             wrap(
               key,
               evid,
-              <UserMessageBlock text={e.data} taskId={taskId} pathRoots={pathRoots} />,
+              <UserMessageBlock text={e.data} taskId={taskId} pathRoots={pathRoots} managerCommand={managerCommands?.get(evid)} />,
               // The pinned wrapper needs the panel's own background, edge to
               // edge: the bubble fills only the right 85% and the log has
               // `p-3`, so a transparent wrapper let the transcript scrolling
@@ -6570,7 +7947,7 @@ function RunEventList({
           return [wrap(key, evid, <CompactionSummaryBlock text={e.data} />)];
         case "tool_use": {
           if (supersededToolUses.has(evid)) return [];
-          const parsed = safeParse<ParsedToolUse>(e.data);
+          const parsed = cachedParseToolUse(e);
           if (!parsed) return [wrap(key, evid, <RawText text={e.data} muted />)];
           // A detected Cursor plan replaces the generic tool-call card
           // entirely — this is the "finished after planning" moment the
@@ -6579,7 +7956,7 @@ function RunEventList({
           // own dedicated card + modal rather than an expand-to-read block.
           const plan = planByToolCallId.get(parsed.id);
           if (plan) {
-            return [wrap(key, evid, <PlanCard plan={plan} onOpen={() => onOpenPlan?.(plan.id)} />)];
+            return [wrap(key, evid, <PlanCard plan={plan} onOpenPlan={onOpenPlan} />)];
           }
           const result = resultByToolId.get(parsed.id);
           if (parseSentFilesToolUse(parsed.name, parsed.input)) {
@@ -6589,7 +7966,7 @@ function RunEventList({
           return [wrap(key, evid, <ToolUseBlock call={parsed} result={result} cursorWait={cursorWait} />)];
         }
         case "tool_result": {
-          const parsed = safeParse<ParsedToolResult>(e.data);
+          const parsed = cachedParseToolResult(e);
           // Unparseable JSON — `ToolResultBlock` would render nothing for it
           // anyway (its `!result` guard), so skip the wrapper entirely rather
           // than emitting an empty `data-evid` div.
@@ -6654,26 +8031,30 @@ function RunEventList({
     const renderInteraction = (it: PendingInteraction) => {
       const onResolved = onInteractionResolved ?? (() => {});
       switch (it.kind) {
+        // `data-interaction-id` is what the "Waiting for you" bar's Jump
+        // scrolls to.
         case "ask_questions":
           return (
-            <AskQuestionsCard
-              key={`int-${it.id}`}
-              req={it}
-              onResolved={onResolved}
-              onWithheld={onAskAnswerWithheld}
-            />
+            <div key={`int-${it.id}`} data-interaction-id={it.id}>
+              <AskQuestionsCard req={it} onResolved={onResolved} />
+            </div>
           );
         case "tmux_prompt":
           return (
-            <TmuxPromptCard
-              key={`int-${it.id}`}
-              req={it}
-              onResolved={onResolved}
-              planMarkdown={it.id === latestPlanPromptId ? latestPlanMarkdown : null}
-            />
+            <div key={`int-${it.id}`} data-interaction-id={it.id}>
+              <TmuxPromptCard
+                req={it}
+                onResolved={onResolved}
+                planMarkdown={it.id === latestPlanPromptId ? latestPlanMarkdown : null}
+              />
+            </div>
           );
         case "fx_permission":
-          return <FxPermissionCard key={`int-${it.id}`} req={it} onResolved={onResolved} />;
+          return (
+            <div key={`int-${it.id}`} data-interaction-id={it.id}>
+              <FxPermissionCard req={it} onResolved={onResolved} />
+            </div>
+          );
       }
     };
 
@@ -6684,7 +8065,7 @@ function RunEventList({
       const items: StickyItem<React.ReactNode>[] = [];
       for (let i = 0; i < normalised.length; i++) {
         const e = normalised[i]!;
-        const key = `${e.ts}-${i}`;
+        const key = stableEventKey(e);
         const before = (interactionByIndex.get(i) ?? []).map(renderInteraction);
         if (e.stream === "user") {
           items.push({ kind: "turn", key, header: renderEvent(e, key, i)[0] ?? null, before });
@@ -6707,7 +8088,7 @@ function RunEventList({
     const out: React.ReactNode[] = [];
     for (let i = 0; i < normalised.length; i++) {
       const e = normalised[i]!;
-      const key = `${e.ts}-${i}`;
+      const key = stableEventKey(e);
       const before = (interactionByIndex.get(i) ?? []).map(renderInteraction);
       if (e.stream === "user") {
         // Order quirk preserved from the old section grouping: an
@@ -6723,7 +8104,7 @@ function RunEventList({
     // finished") spill out at the bottom.
     out.push(...(interactionByIndex.get(normalised.length) ?? []).map(renderInteraction));
     return out;
-  }, [normalised, interactionByIndex, resultByToolId, onInteractionResolved, taskId, pathRoots, planByToolCallId, onOpenPlan, latestPlanMarkdown, latestPlanPromptId, stickyUserMessages, handoffUsageByRun]);
+  }, [normalised, interactionByIndex, resultByToolId, onInteractionResolved, taskId, pathRoots, planByToolCallId, onOpenPlan, latestPlanMarkdown, latestPlanPromptId, stickyUserMessages, handoffUsageByRun, managerCommands]);
 
   // Scopes every `MdImage` under this list (assistant/user bubbles, tagged
   // segments, the plan-approval preview) to this task's id + roots without
@@ -6747,7 +8128,7 @@ function RunEventList({
       </div>
     </MdImageScopeContext.Provider>
   );
-}
+});
 
 /**
  * Pinned-at-bottom heartbeat shown while the agent is mid-turn. Hidden
@@ -6901,7 +8282,7 @@ function PausedRecoveryNotice({
       {autoResume && (
         <div className="flex items-center gap-2">
           <span data-testid="fx-recovery-countdown" className="min-w-0 flex-1">
-            {`Auto-resume in ${countdown} (${autoResume.attempt}/${autoResume.max})`}
+            {t("Auto-resume in {countdown} ({attempt}/{max})", { countdown: countdown ?? "", attempt: autoResume.attempt, max: autoResume.max })}
           </span>
           <Button
             type="button"
@@ -6919,12 +8300,12 @@ function PausedRecoveryNotice({
       {stopped && (
         <span className="text-danger/80">
           {stopped === "exhausted"
-            ? `Auto-resume gave up after ${FX_AUTO_RESUME_MAX} attempts.`
+            ? t("Auto-resume gave up after {max} attempts.", { max: FX_AUTO_RESUME_MAX })
             : stopped === "cancelled"
-              ? "Auto-resume cancelled."
+              ? tr("Auto-resume cancelled.")
               : stopped === "failed"
-                ? "Auto-resume could not start — resume manually."
-                : "Auto-resume disabled in Settings."}
+                ? tr("Auto-resume could not start — resume manually.")
+                : tr("Auto-resume disabled in Settings.")}
         </span>
       )}
     </div>
@@ -6943,7 +8324,37 @@ function PausedRecoveryNotice({
  * AskUserQuestion's first question + leading options come back as a real
  * object so the per-tool renderer can show *something* useful.
  */
+const normalizedEventCache = new WeakMap<RunEvent, RunEvent>();
+let fallbackEventKeySeq = 0;
+const fallbackEventKeys = new WeakMap<RunEvent, string>();
+
+/**
+ * Stable React reconciliation key for a transcript event. Never derives from
+ * array index `i`, so front-trimming at `EVENTS_WINDOW_MAX` (3,000 events) or
+ * prepending on "Load earlier" keeps every surviving row mounted instead of
+ * remounting and re-parsing all 3,000 Markdown/tool subtrees on every flush.
+ */
+function stableEventKey(e: RunEvent): string {
+  const se = e as RunEvent & { id?: number; dbId?: number };
+  if (typeof se.dbId === "number") return `db-${se.dbId}`;
+  if (typeof se.id === "number") return `ev-${se.id}`;
+  let key = fallbackEventKeys.get(e);
+  if (!key) {
+    key = `obj-${++fallbackEventKeySeq}`;
+    fallbackEventKeys.set(e, key);
+  }
+  return key;
+}
+
 function normalizeLegacyEvent(e: RunEvent): RunEvent {
+  const cached = normalizedEventCache.get(e);
+  if (cached) return cached;
+  const result = normalizeLegacyEventUncached(e);
+  normalizedEventCache.set(e, result);
+  return result;
+}
+
+function normalizeLegacyEventUncached(e: RunEvent): RunEvent {
   // Old user-message events were emitted as `status` with a "you: " prefix.
   // Hoist them onto the dedicated "user" stream so they render as bubbles.
   if (e.stream === "status" && e.data.startsWith("you: ")) {
@@ -7079,6 +8490,26 @@ function safeParse<T>(s: string): T | null {
   try { return JSON.parse(s) as T; } catch { return null; }
 }
 
+// Per-event-object JSON parse caches: keep ParsedToolUse / ParsedToolResult
+// object identities stable across streaming flushes so `React.memo` on
+// ToolUseBlock / ToolResultBlock / SentFilesCard actually bails out.
+const parsedToolUseCache = new WeakMap<RunEvent, ParsedToolUse | null>();
+const parsedToolResultCache = new WeakMap<RunEvent, ParsedToolResult | null>();
+
+function cachedParseToolUse(e: RunEvent): ParsedToolUse | null {
+  if (parsedToolUseCache.has(e)) return parsedToolUseCache.get(e) ?? null;
+  const parsed = safeParse<ParsedToolUse>(e.data);
+  parsedToolUseCache.set(e, parsed);
+  return parsed;
+}
+
+function cachedParseToolResult(e: RunEvent): ParsedToolResult | null {
+  if (parsedToolResultCache.has(e)) return parsedToolResultCache.get(e) ?? null;
+  const parsed = safeParse<ParsedToolResult>(e.data);
+  parsedToolResultCache.set(e, parsed);
+  return parsed;
+}
+
 function findScrollParent(el: HTMLElement | null): HTMLElement | null {
   let cur: HTMLElement | null = el?.parentElement ?? null;
   while (cur) {
@@ -7095,9 +8526,17 @@ function findScrollParent(el: HTMLElement | null): HTMLElement | null {
 // importing back from this file (that used to be a circular import: PlanDialog
 // -> RunPanel -> PlanDialog). See md-components.tsx's doc comment.
 
-const UserMessageBlock = memo(function UserMessageBlock({ text, taskId, pathRoots }: { text: string; taskId?: string; pathRoots?: readonly (string | null | undefined)[] }) {
+export const UserMessageBlock = memo(function UserMessageBlock({ text, taskId, pathRoots, managerCommand }: {
+  text: string;
+  taskId?: string;
+  pathRoots?: readonly (string | null | undefined)[];
+  /** The manager command this turn sent, or got answered (`managerCommandLines`): offers to open the manager with it. */
+  managerCommand?: string;
+}) {
   const [expanded, setExpanded] = useState(false);
   const [needsToggle, setNeedsToggle] = useState(false);
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
   const contentRef = useRef<HTMLDivElement>(null);
   const bubbleRef = useRef<HTMLDivElement>(null);
   // Carries the pre-toggle measurements from the click handler into the
@@ -7108,8 +8547,8 @@ const UserMessageBlock = memo(function UserMessageBlock({ text, taskId, pathRoot
   const handoffCards = useHandoffView().enabled;
 
   // Normalize once, up front, and feed every branch below from this single
-  // string instead of the raw wire `text`: CR→LF (tmux's paste-buffer
-  // artifact — see event-dedup.ts) then `normalizeDeliveredUserText`
+  // string instead of the raw wire `text`: CR→LF (a paste-buffer
+  // artifact of older events — see event-dedup.ts) then `normalizeDeliveredUserText`
   // (shared/user-message.ts) — which strips agetor's former typed lead-in
   // line (retired; only historical events carry it)
   // and unwraps claude CLI's `<pasted_content id="…">…</pasted_content
@@ -7250,6 +8689,17 @@ const UserMessageBlock = memo(function UserMessageBlock({ text, taskId, pathRoot
       return;
     }
     setNeedsToggle(el.scrollHeight > el.clientHeight + 2);
+    // A bubble that mounts while another panel tab shows sits in a
+    // display:none pane and measures 0 x 0, so measure again once it gains
+    // a size (the tab coming back). Skipped while expanded: the uncapped box
+    // never overflows, and "Show less" must stay.
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (expandedRef.current) return;
+      setNeedsToggle(el.scrollHeight > el.clientHeight + 2);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
     // Keyed on the RENDERED strings, not `text`: the display-only path
     // shortening derives from `pathRoots` too, which changes when a task's
     // worktree materializes — measuring `text` alone left a stale
@@ -7284,27 +8734,31 @@ const UserMessageBlock = memo(function UserMessageBlock({ text, taskId, pathRoot
     expanded ? "max-h-[40vh] overflow-y-auto" : "max-h-[4.8rem] overflow-hidden",
   );
 
+  const openManager = managerCommand && taskId ? <OpenManagerButton taskId={taskId} command={managerCommand} /> : null;
+
   return (
     <div className="flex justify-end">
       <div ref={bubbleRef} className="max-w-[85%] rounded-2xl rounded-br-md border border-primary/30 bg-card px-3 py-1.5 text-foreground shadow-sm">
         {isHandoffReminder && <HandoffReminderBadge />}
         {parsed?.kind === "command-output" ? (
           <>
-            <MachineLabel>command output</MachineLabel>
+            <MachineLabel>{tr("command output")}</MachineLabel>
             <div ref={contentRef} className={collapseClassName}>
               <CommandOutputBody output={parsed.output} />
             </div>
+            {openManager && <div className="mt-1">{openManager}</div>}
           </>
         ) : parsed?.kind === "command" ? (
           <>
             <div className="mb-0.5 text-[9px] font-semibold uppercase tracking-wide text-primary/80">
-              you
+              {tr("you")}
             </div>
-            <div className="mb-1">
+            <div className="mb-1 flex flex-wrap items-center gap-1.5">
               <span className="inline-flex items-center gap-1 rounded-md border border-primary/40 bg-primary/15 px-1.5 py-0.5 font-mono text-[11px] font-medium text-primary">
                 <SquareSlash className="size-3" />
                 {parsed.command.name}
               </span>
+              {openManager}
             </div>
             {commandArgsText && (
               <div ref={contentRef} className={collapseClassName}>
@@ -7315,7 +8769,7 @@ const UserMessageBlock = memo(function UserMessageBlock({ text, taskId, pathRoot
           </>
         ) : parsed?.kind === "tagged" ? (
           <>
-            {hasAuthoredContent(taggedSegments) && <MachineLabel>you</MachineLabel>}
+            {hasAuthoredContent(taggedSegments) && <MachineLabel>{tr("you")}</MachineLabel>}
             <div ref={contentRef} className={collapseClassName}>
               <MessageSegments segments={taggedSegments} />
             </div>
@@ -7324,7 +8778,7 @@ const UserMessageBlock = memo(function UserMessageBlock({ text, taskId, pathRoot
         ) : (
           <>
             <div className="mb-0.5 text-[9px] font-semibold uppercase tracking-wide text-primary/80">
-              you
+              {tr("you")}
             </div>
             <div ref={contentRef} className={collapseClassName}>
               {/* The UN-shortened text plus `pathRoots`: on a step's prompt
@@ -7344,7 +8798,7 @@ const UserMessageBlock = memo(function UserMessageBlock({ text, taskId, pathRoot
             onClick={onToggle}
             className="mt-1 text-[10px] font-medium uppercase tracking-wide text-primary/70 hover:text-primary"
           >
-            {expanded ? "Show less" : "Show more"}
+            {expanded ? tr("Show less") : tr("Show more")}
           </button>
         )}
       </div>
@@ -7473,7 +8927,7 @@ function HarnessStackBanner({
             disabled={runBusy}
             onClick={runNow}
           >
-            <Play className="mr-1 size-3" /> {runBusy ? "Starting…" : "Run now"}
+            <Play className="mr-1 size-3" /> {runBusy ? t("Starting…") : tr("Run now")}
           </Button>
         )}
         {onOpenSettingsHarnesses && view.openHarnesses && (
@@ -7484,7 +8938,7 @@ function HarnessStackBanner({
             data-testid="harness-stack-open-harnesses"
             onClick={onOpenSettingsHarnesses}
           >
-            Open Harnesses
+            {tr("Open Harnesses")}
           </Button>
         )}
       </div>
@@ -7542,7 +8996,7 @@ export function SwitchAccountControl({
         mergeResult(res.task);
         if (res.status === "switched") {
           const label = harnesses.find((h) => h.id === res.task.agent)?.label ?? res.task.agent;
-          toast.success(`Switched to ${label}`);
+          toast.success(t("Switched to {account}", { account: label }));
         }
       }
     } catch (e) {
@@ -7557,7 +9011,7 @@ export function SwitchAccountControl({
       {scheduled ? (
         <>
           <span className="text-info" data-testid="switch-account-scheduled">
-            Switch scheduled for the end of this turn
+            {tr("Switch scheduled for the end of this turn")}
           </span>
           <Button
             size="sm"
@@ -7567,7 +9021,7 @@ export function SwitchAccountControl({
             disabled={taskBusy !== null}
             onClick={() => void run("cancel")}
           >
-            {taskBusy === "cancel" ? "Cancelling…" : "Cancel"}
+            {taskBusy === "cancel" ? tr("Cancelling…") : t("Cancel")}
           </Button>
         </>
       ) : (
@@ -7576,11 +9030,11 @@ export function SwitchAccountControl({
           variant="outline"
           className="h-5 px-1.5 text-[10px]"
           data-testid="switch-account-button"
-          title="Move this task to the next account in its stack, keeping the conversation"
+          title={tr("Move this task to the next account in its stack, keeping the conversation")}
           disabled={taskBusy !== null}
           onClick={() => void run("switch")}
         >
-          {taskBusy === "switch" ? "Switching…" : "Switch to next account"}
+          {taskBusy === "switch" ? tr("Switching…") : tr("Switch to next account")}
         </Button>
       )}
     </span>
@@ -7612,11 +9066,11 @@ const StatusDivider = memo(function StatusDivider({ text, testId }: { text: stri
  *  task, a turn typed in the attached terminal, Claude continuing on its own)
  *  isn't stored on the run row — it's named by the run's opening status line
  *  (`CONTINUATION_STATUS_TEXT`) — so the badge stays neutral. */
-const CONTINUATION_BADGE_TITLE = "a turn Agetor didn't send — its first status line says what started it";
+const CONTINUATION_BADGE_TITLE = tr("a turn Agetor didn't send — its first status line says what started it");
 
 /** `origin: "agent"` runs: OpenCode began a turn on the task's session on its
  *  own, with no message from the user (a background task finished, say). */
-const AGENT_ORIGIN_BADGE_TITLE = "OpenCode started this turn itself — you didn't send a message";
+const AGENT_ORIGIN_BADGE_TITLE = tr("OpenCode started this turn itself — you didn't send a message");
 
 const ThinkingBlock = memo(function ThinkingBlock({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
@@ -7632,7 +9086,7 @@ const ThinkingBlock = memo(function ThinkingBlock({ text }: { text: string }) {
         className="flex w-full items-center gap-1 text-left text-[10px] uppercase tracking-wide text-muted-foreground hover:text-foreground"
       >
         <span>{open ? "▼" : "▶"}</span>
-        <span>thinking</span>
+        <span>{tr("thinking")}</span>
       </button>
       <div className="mt-1 whitespace-pre-wrap text-[11px] italic text-muted-foreground">
         {open ? text : preview}
@@ -7729,10 +9183,10 @@ const ToolUseBlock = memo(function ToolUseBlock({
           <span className="ml-2 min-w-0 truncate text-muted-foreground" data-testid="tool-use-title">{call.title}</span>
         )}
         {call.serverSide && (
-          <span className={cn(SECONDARY_BADGE_CLASS, "px-1 py-0 text-[9px] uppercase")}>server</span>
+          <span className={cn(SECONDARY_BADGE_CLASS, "px-1 py-0 text-[9px] uppercase")}>{tr("server")}</span>
         )}
         {summary && <span className="truncate text-muted-foreground">· {summary}</span>}
-        {!expanded && result?.isError && <span className="shrink-0 text-destructive">· error</span>}
+        {!expanded && result?.isError && <span className="shrink-0 text-destructive">{tr("· error")}</span>}
       </button>
       {expanded && (
         <>
@@ -7746,10 +9200,10 @@ const ToolUseBlock = memo(function ToolUseBlock({
           data-testid={cursorAsk ? "cursor-ask-waiting" : undefined}
         >
           {call.name === "AskUserQuestion"
-            ? "Claude is asking — answer it in the card above (it has a custom-answer field for anything not listed)."
+            ? tr("Claude is asking — answer it in the card above (its text box takes a note with an option, or your own answer).")
             : cursorAsk
               ? cursorFooter
-              : "Claude is waiting for plan approval — use the card above. To reject or request changes, press Stop, then send a message."}
+              : tr("Claude is waiting for plan approval — use the card above. To reject or request changes, press Stop, then send a message.")}
         </div>
       )}
     </div>
@@ -7769,20 +9223,26 @@ const ToolUseBlock = memo(function ToolUseBlock({
  *  resolved plan (approved/superseded) keeps the ring so the card stays
  *  findable when scrolling back through history, but drops the "needs you"
  *  urgency via the badge alone. */
-const PlanCard = memo(function PlanCard({ plan, onOpen }: { plan: TaskPlan; onOpen: () => void }) {
+const PlanCard = memo(function PlanCard({
+  plan,
+  onOpenPlan,
+}: {
+  plan: TaskPlan;
+  onOpenPlan?: (planId: string) => void;
+}) {
   return (
     <button
       type="button"
-      onClick={onOpen}
+      onClick={() => onOpenPlan?.(plan.id)}
       className={cn(
         "flex w-full items-center gap-2 rounded-md border bg-card px-2 py-1.5 text-left text-[11px] hover:bg-muted/30",
         plan.status === "pending" ? "border-primary/60 ring-1 ring-primary/40" : "border-border/60",
       )}
     >
       <ClipboardList className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-      <span className="min-w-0 flex-1 truncate font-medium">{plan.name ?? "Implementation plan"}</span>
+      <span className="min-w-0 flex-1 truncate font-medium">{plan.name ?? tr("Implementation plan")}</span>
       <PlanStatusBadge status={plan.status} />
-      <span className="shrink-0 text-muted-foreground">View plan →</span>
+      <span className="shrink-0 text-muted-foreground">{tr("View plan →")}</span>
     </button>
   );
 });
@@ -7792,7 +9252,7 @@ const ToolResultBlock = memo(function ToolResultBlock({ result }: { result: Pars
   return (
     <div className="rounded-md border border-border/40 bg-muted/20">
       <div className="border-b border-border/30 px-2 py-1 text-[10px] uppercase tracking-wide text-muted-foreground">
-        tool result (orphan)
+        {tr("tool result (orphan)")}
       </div>
       <ToolResultBody result={result} />
     </div>
@@ -7852,7 +9312,7 @@ function ExpandableBlock({
           onClick={() => setOpen((o) => !o)}
           className="mt-0.5 text-[10px] uppercase tracking-wide text-muted-foreground hover:text-foreground"
         >
-          {open ? "Show less" : `Show more (${full.length.toLocaleString()} chars)`}
+          {open ? tr("Show less") : t("Show more ({count} chars)", { count: full.length.toLocaleString() })}
         </button>
       )}
     </div>
@@ -7872,7 +9332,7 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
           <div className="pt-1 text-[10px] text-muted-foreground">{input.description}</div>
         )}
         {input.run_in_background === true && (
-          <Badge variant="secondary" className="mt-1 px-1.5 py-0 text-[9px] uppercase">background</Badge>
+          <Badge variant="secondary" className="mt-1 px-1.5 py-0 text-[9px] uppercase">{tr("background")}</Badge>
         )}
       </div>
     );
@@ -7885,8 +9345,8 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
         <span className="break-all">{target}</span>
         {(typeof offset === "number" || typeof limit === "number") && (
           <span className="ml-2 text-[10px] text-muted-foreground">
-            {typeof offset === "number" ? `from line ${offset}` : ""}
-            {typeof limit === "number" ? ` · ${limit} lines` : ""}
+            {typeof offset === "number" ? t("from line {line}", { line: offset }) : ""}
+            {typeof limit === "number" ? ` · ${t("{count} lines", { count: limit })}` : ""}
           </span>
         )}
       </div>
@@ -7914,7 +9374,7 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
           <ExpandableBlock text={input.content} />
         )}
         {input.replace_all === true && (
-          <Badge variant="secondary" className="mt-1 px-1.5 py-0 text-[9px] uppercase">replace all</Badge>
+          <Badge variant="secondary" className="mt-1 px-1.5 py-0 text-[9px] uppercase">{tr("replace all")}</Badge>
         )}
       </div>
     );
@@ -7922,13 +9382,13 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
   if (name === "Grep" && isRecord(input)) {
     return (
       <div className="space-y-1 px-2 py-1.5">
-        <Field label="pattern">
+        <Field label={tr("pattern")}>
           <code className="rounded bg-muted/40 px-1 font-mono">{String(input.pattern ?? "")}</code>
         </Field>
-        {typeof input.path === "string" && <Field label="in"><span className="font-mono">{input.path}</span></Field>}
+        {typeof input.path === "string" && <Field label={tr("in")}><span className="font-mono">{input.path}</span></Field>}
         {typeof input.glob === "string" && <Field label="glob"><span className="font-mono">{input.glob}</span></Field>}
-        {typeof input.type === "string" && <Field label="type"><span className="font-mono">{input.type}</span></Field>}
-        {typeof input.output_mode === "string" && <Field label="mode"><span className="font-mono">{input.output_mode}</span></Field>}
+        {typeof input.type === "string" && <Field label={tr("type")}><span className="font-mono">{input.type}</span></Field>}
+        {typeof input.output_mode === "string" && <Field label={tr("mode")}><span className="font-mono">{input.output_mode}</span></Field>}
       </div>
     );
   }
@@ -7936,12 +9396,12 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
     return (
       <div className="space-y-1 px-2 py-1.5">
         {typeof input.subagent_type === "string" && (
-          <Field label="subagent">
+          <Field label={tr("subagent")}>
             <Badge variant="secondary" className="px-1.5 py-0 font-mono text-[10px]">{input.subagent_type}</Badge>
           </Field>
         )}
         {typeof input.description === "string" && (
-          <Field label="task"><span className="text-foreground">{input.description}</span></Field>
+          <Field label={tr("task")}><span className="text-foreground">{input.description}</span></Field>
         )}
         {typeof input.prompt === "string" && (
           <ExpandableBlock text={input.prompt} previewLimit={400} />
@@ -8021,11 +9481,11 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
   if (name === "ToolSearch" && isRecord(input)) {
     return (
       <div className="space-y-1 px-2 py-1.5">
-        <Field label="query">
+        <Field label={tr("query")}>
           <code className="rounded bg-muted/40 px-1 font-mono">{String(input.query ?? "")}</code>
         </Field>
         {typeof input.max_results === "number" && (
-          <Field label="max"><span className="font-mono">{input.max_results}</span></Field>
+          <Field label={tr("max")}><span className="font-mono">{input.max_results}</span></Field>
         )}
       </div>
     );
@@ -8044,12 +9504,12 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
             {safeUrl ? (
               <ExternalLink className="font-mono" href={safeUrl}>{safeUrl}</ExternalLink>
             ) : (
-              <span className="font-mono text-muted-foreground" title="non-http(s) URL — rendered as plain text for safety">{rawUrl}</span>
+              <span className="font-mono text-muted-foreground" title={tr("non-http(s) URL — rendered as plain text for safety")}>{rawUrl}</span>
             )}
           </Field>
         )}
         {typeof input.prompt === "string" && (
-          <Field label="prompt"><ExpandableBlock text={input.prompt} previewLimit={240} /></Field>
+          <Field label={tr("prompt")}><ExpandableBlock text={input.prompt} previewLimit={240} /></Field>
         )}
       </div>
     );
@@ -8057,11 +9517,11 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
   if (name === "WebSearch" && isRecord(input)) {
     return (
       <div className="space-y-1 px-2 py-1.5">
-        <Field label="query">
+        <Field label={tr("query")}>
           <code className="rounded bg-muted/40 px-1 font-mono">{String(input.query ?? "")}</code>
         </Field>
         {Array.isArray(input.allowed_domains) && input.allowed_domains.length > 0 && (
-          <Field label="allow">
+          <Field label={tr("allow")}>
             <span className="flex flex-wrap gap-1">
               {(input.allowed_domains as unknown[]).map((d, i) => (
                 <Badge key={i} variant="outline" className="px-1.5 py-0 font-mono text-[10px]">{String(d)}</Badge>
@@ -8070,7 +9530,7 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
           </Field>
         )}
         {Array.isArray(input.blocked_domains) && input.blocked_domains.length > 0 && (
-          <Field label="block">
+          <Field label={tr("block")}>
             <span className="flex flex-wrap gap-1">
               {(input.blocked_domains as unknown[]).map((d, i) => (
                 <Badge key={i} variant="destructive" className="px-1.5 py-0 font-mono text-[10px]">{String(d)}</Badge>
@@ -8092,12 +9552,12 @@ function ToolInputBody({ name, input }: { name: string; input: unknown }) {
     return (
       <div className="space-y-1 px-2 py-1.5">
         {typeof input.skill === "string" && (
-          <Field label="skill">
+          <Field label={tr("skill")}>
             <Badge variant="secondary" className="px-1.5 py-0 font-mono text-[10px]">{input.skill}</Badge>
           </Field>
         )}
         {typeof input.args === "string" && input.args && (
-          <Field label="args"><span className="whitespace-pre-wrap">{truncateString(input.args, 240)}</span></Field>
+          <Field label={tr("args")}><span className="whitespace-pre-wrap">{truncateString(input.args, 240)}</span></Field>
         )}
       </div>
     );
@@ -8153,7 +9613,7 @@ function ToolResultBody({ result, openSignal = 0 }: { result: ParsedToolResult; 
         className="flex w-full items-center gap-1 px-2 py-1 text-left text-[10px] uppercase tracking-wide text-muted-foreground hover:text-foreground"
       >
         <span>{open ? "▼" : "▶"}</span>
-        <span>{result.isError ? "error result" : "result"}</span>
+        <span>{result.isError ? tr("error result") : "result"}</span>
       </button>
       {result.retention?.trimmed === true && (
         <div className="px-2 pb-1 text-[10px] text-muted-foreground" data-testid="tool-result-trimmed">
@@ -8256,7 +9716,7 @@ function formatToolInputSummary(name: string, input: unknown): string {
     const q0 = input.questions[0] as Record<string, unknown>;
     return typeof q0?.question === "string" ? truncateString(q0.question, 80) : `${input.questions.length} question(s)`;
   }
-  if (name === "ExitPlanMode" || name === "createPlanToolCall" || name === "copilot_plan") return "plan ready for approval";
+  if (name === "ExitPlanMode" || name === "createPlanToolCall" || name === "copilot_plan") return tr("plan ready for approval");
   if (name === "TodoWrite" && Array.isArray(input.todos)) {
     const todos = input.todos as Array<Record<string, unknown>>;
     const done = todos.filter((t) => t.status === "completed").length;
@@ -8302,7 +9762,6 @@ function TaskDetails({
   liveBranch,
   repoStatusFor,
   onViewPullRequest,
-  tmuxSession,
   hasRun,
 }: {
   task: Task;
@@ -8343,10 +9802,6 @@ function TaskDetails({
   repoStatusFor: (name: string) => TaskGitStatus | null;
   /** The panel's in-app PR view (same handler as the header's PR button). */
   onViewPullRequest: (input: { projectPath: string; prUrl: string }) => void;
-  /** Tmux session name from the latest run (claude-code only). `null` when
-   *  no run has spawned a session yet — the Tmux row hides itself in that
-   *  case rather than presenting an Attach button that's guaranteed to 404. */
-  tmuxSession: string | null;
   /** Whether this task has ever run — see the call site's doc comment
    *  (`RunPanelBody`) for how this is derived. Threaded through to
    *  `AgentProfileDetailsDialog`'s status line only. */
@@ -8362,6 +9817,19 @@ function TaskDetails({
   const runningLock = task.column === "running" || task.column === "blocked";
   const profileLock = task.agentProfileId != null;
   const editable = !runningLock && !profileLock;
+  // Title / prompt / type editor (the same dialog the board's context menu
+  // opens). Keyed by task id so a switch can never render the new task's
+  // fields under the old dialog; reset on a task switch because RunPanel —
+  // and this component — stay mounted across one. Also close it if the task
+  // becomes live or archived while it is open.
+  const detailsEditable = canEditTaskDetails(task);
+  const [detailsEditorTaskId, setDetailsEditorTaskId] = useState<string | null>(null);
+  useEffect(() => {
+    setDetailsEditorTaskId(null);
+  }, [task.id]);
+  useEffect(() => {
+    if (!detailsEditable) setDetailsEditorTaskId(null);
+  }, [detailsEditable]);
   const [detaching, setDetaching] = useState(false);
   // "Remove from task" for one repository of a multi-repository task (issue
   // #291). The busy marker is stamped with the task id, so a switch to
@@ -8393,11 +9861,11 @@ function TaskDetails({
       // for (`onTaskFieldsChanged` merges by id, so a task switch mid-request
       // is safe); the panel drops a tab that pointed at the removed repository.
       onTaskFieldsChanged?.(taskId, removalMergeFields(updated));
-      toast.success(`Removed ${repo.name} from this task`, {
-        description: repo.branch ? `Branch ${repo.branch} was kept.` : undefined,
+      toast.success(t("Removed {name} from this task", { name: repo.name }), {
+        description: repo.branch ? t("Branch {branch} was kept.", { branch: repo.branch }) : undefined,
       });
     } catch (e) {
-      toast.error(`Couldn't remove ${repo.name}`, { description: e instanceof Error ? e.message : String(e) });
+      toast.error(t("Couldn't remove {name}", { name: repo.name }), { description: e instanceof Error ? e.message : String(e) });
     } finally {
       setRemovingRepo((cur) => (cur?.taskId === taskId && cur.name === repo.name ? null : cur));
     }
@@ -8423,7 +9891,7 @@ function TaskDetails({
         agentProfile: updated.agentProfile,
       });
     } catch (e) {
-      toast.error("Couldn't detach agent", { description: e instanceof Error ? e.message : String(e) });
+      toast.error(tr("Couldn't detach agent"), { description: e instanceof Error ? e.message : String(e) });
     } finally {
       setDetaching(false);
     }
@@ -8538,7 +10006,7 @@ function TaskDetails({
     const retainedRow = {
       id: retained,
       label: effortLabelFor(retained),
-      hint: `Not in ${harnessLabel}'s discovered effort menu — kept as you chose it.`,
+      hint: t("Not in {harness}'s discovered effort menu — kept as you chose it.", { harness: harnessLabel }),
       unlisted: true,
     };
     const byId = new Map<string, { id: string; label: string; hint?: string; unlisted?: boolean }>(
@@ -8558,7 +10026,7 @@ function TaskDetails({
   );
   const speedNotice = speedNoticeFor(kind, task.model ?? DEFAULT_MODEL[kind], task.speed, modelOptions);
   // Fast is a launch flag: a change to a running task lands on the next spawn.
-  const speedNote = kind === "claude-code" || kind === "codex" ? "Applies on the next run." : undefined;
+  const speedNote = kind === "claude-code" || kind === "codex" ? tr("Applies on the next run.") : undefined;
   useEffect(() => {
     // A profile-bound task's effort is owned by the profile, not this
     // cascade — mutating it here would PATCH a field the profile lock is
@@ -8638,7 +10106,8 @@ function TaskDetails({
 
   const kindDefaultsFor = (nextId: string) => {
     const nextKind = harnessKindOf(nextId, harnesses);
-    const nextMode = defaultModeFor(nextKind);
+    // Antigravity's default is per harness (sign-in class), not per kind.
+    const nextMode = antigravityStartMode(antigravityClassOf(harnesses.find((h) => h.id === nextId)), defaultModeFor(nextKind));
     // Same merged-rows source `modelOptions` reads from (rule 7's
     // logged-out distrust), but for the harness being switched TO rather
     // than the task's current one.
@@ -8681,6 +10150,8 @@ function TaskDetails({
   // per the owner's explicit call in `docs/plans/fx-recovery-follow-ups.md`
   // §3.6, a null-mode fx row now spawns (and this dropdown shows) "Full
   // access", not "auto", superseding the earlier no-silent-escalation rule.
+  // Antigravity's default is per harness: Auto on a Google account, Full access
+  // on an API key or Enterprise (docs/architecture/harness-antigravity.md).
   //
   // `defaultModeFor(kind)` is a kind-wide default and doesn't know about
   // per-model mode denials (`MODEL_MODE_DENY`) — `modeOptions` above already
@@ -8689,7 +10160,7 @@ function TaskDetails({
   // matching <option>, so fall back to the first still-offered mode (or, in
   // the pathological all-denied case, a hardcoded safe default) rather than
   // trusting the kind-wide default blindly.
-  const preferred = defaultModeFor(kind);
+  const preferred = antigravityStartMode(antigravityClassOf(harnesses.find((h) => h.id === task.agent)), defaultModeFor(kind));
   const nullModeFallback = modeOptions.some((m) => m.id === preferred)
     ? preferred
     : (modeOptions[0]?.id ?? "bypass");
@@ -8711,14 +10182,35 @@ function TaskDetails({
 
   return (
     <>
-      <details className="border-b border-border/60 px-3 py-2 text-xs">
-        <summary className="cursor-pointer text-muted-foreground">
-          <span className="text-[10px] uppercase tracking-wide">{t("Task details")}</span>
-        </summary>
-        <div className="mt-2 space-y-2">
+      {/* The Details tab's panel. It scrolls on its own inside the tab body,
+          the flex item that gives up height first, so the send box below the
+          tabs stays on screen. */}
+      <div
+        data-testid="task-details-scroll"
+        role="tabpanel"
+        id="task-panel-tabpanel-details"
+        aria-labelledby="task-panel-tab-details"
+        className="min-h-0 flex-1 overflow-y-auto"
+      >
+      <div className="px-4 py-3 text-xs">
+        <div data-testid="task-details-body" className="space-y-3">
           <div>
-            <div className="text-[10px] uppercase tracking-wide text-muted-foreground">{t("Prompt")}</div>
-            <p className="max-h-48 overflow-y-auto whitespace-pre-wrap text-[11px] leading-snug">{task.prompt}</p>
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[10px] uppercase tracking-wide text-muted-foreground">{t("Prompt")}</div>
+              {detailsEditable && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-6 gap-1 px-2 text-[10px]"
+                  data-testid="task-details-edit"
+                  aria-label={t("Edit task details")}
+                  onClick={() => setDetailsEditorTaskId(task.id)}
+                >
+                  <Pencil className="size-3" />{" "}{t("Edit")}
+                </Button>
+              )}
+            </div>
+            <p className="mt-1.5 max-h-[40vh] overflow-y-auto whitespace-pre-wrap rounded-md border border-border/60 bg-muted/30 p-3 text-xs leading-relaxed">{task.prompt}</p>
           </div>
 
           {!editable && (
@@ -8728,13 +10220,14 @@ function TaskDetails({
             >
               {profileLock
                 ? (agentProfileHintName
-                  ? `Bound to agent "${agentProfileHintName}" — detach to edit.`
-                  : "Bound to an unknown agent — detach to edit.")
-                : "Stop the run to change agent / mode / model / effort."}
+                  ? t("Bound to agent \"{name}\" — detach to edit.", { name: agentProfileHintName })
+                  : tr("Bound to an unknown agent — detach to edit."))
+                : tr("Stop the run to change agent / mode / model / effort.")}
             </p>
           )}
 
-          <dl className="grid grid-cols-[auto_1fr] items-center gap-x-3 gap-y-1 text-[11px]">
+          <div className="text-[10px] uppercase tracking-wide text-muted-foreground">{t("Settings")}</div>
+          <dl className="grid grid-cols-[auto_1fr] items-center gap-x-4 gap-y-1.5 text-[11px]">
             <dt className="text-muted-foreground">{t("Agent")}</dt>
             <dd className="min-w-0">
               {showAgentProfileActions ? (
@@ -8761,8 +10254,8 @@ function TaskDetails({
                       {t("Unknown agent")}
                     </span>
                   )}
-                  {/* A step task's profile is frozen — the parent pipeline
-                      snapshotted it at run start (D8/D9,
+                  {/* A step or helper task's profile is frozen — the parent
+                      pipeline snapshotted it at run start (D8/D9,
                       docs/plans/pipelines.md), and there's no live task for
                       the user to re-edit afterward, so Detach is hidden
                       rather than offered and disabled. */}
@@ -8810,7 +10303,7 @@ function TaskDetails({
                   </div>
                   {switchingAgent && (
                     <span className="shrink-0 text-[10px] text-muted-foreground" data-testid="task-agent-switching">
-                      Switching…
+                      {tr("Switching…")}
                     </span>
                   )}
                 </div>
@@ -8836,7 +10329,7 @@ function TaskDetails({
             </dd>
 
             <dt className="flex items-center gap-1 text-muted-foreground">
-              Model
+              {t("Model")}
               {editable && (
                 <Tooltip label={t("Refresh model list")}>
                   <button
@@ -8915,6 +10408,7 @@ function TaskDetails({
                 <dd className="min-w-0">
                   <SpeedPicker
                     testId="task-speed"
+                    size="xs"
                     options={speedOptions}
                     value={task.speed}
                     onChange={(speed) => void save({ speed })}
@@ -8933,7 +10427,7 @@ function TaskDetails({
 
             {multiRepo && (
               <>
-                <dt className="text-muted-foreground">Repositories</dt>
+                <dt className="text-muted-foreground">{tr("Repositories")}</dt>
                 <dd className="min-w-0 space-y-1" data-testid="task-details-repositories">
                   {repositoryDetails(task.repositories ?? [], repoStatusFor).map((d) => {
                     const repo = (task.repositories ?? []).find((r) => r.name === d.name)!;
@@ -8950,7 +10444,7 @@ function TaskDetails({
                       >
                         <div className="flex min-w-0 items-center justify-between gap-2">
                           <span className="min-w-0 truncate font-mono font-medium">{d.name}</span>
-                          <Tooltip align="end" label={removeBlockReason ?? "Detach this repository's checkout and drop it from the task"}>
+                          <Tooltip align="end" label={removeBlockReason ?? tr("Detach this repository's checkout and drop it from the task")}>
                             <Button
                               size="sm"
                               variant="ghost"
@@ -8959,7 +10453,7 @@ function TaskDetails({
                               disabled={removeBlockReason !== null || removingHere}
                               onClick={() => { void removeRepository(repo); }}
                             >
-                              {busy ? "Removing…" : "Remove from task"}
+                              {busy ? tr("Removing…") : tr("Remove from task")}
                             </Button>
                           </Tooltip>
                         </div>
@@ -8972,12 +10466,12 @@ function TaskDetails({
                           {abbreviateHome(d.path, homeDir)}
                         </div>
                         <div className="truncate font-mono">
-                          <span className="text-muted-foreground">branch </span>
+                          <span className="text-muted-foreground">{tr("branch")}{" "}</span>
                           <span className={d.drifted ? "text-warning" : undefined}>{d.branchText ?? "—"}</span>
-                          {d.baseText && <span className="text-muted-foreground"> · base {d.baseText}</span>}
+                          {d.baseText && <span className="text-muted-foreground"> · {t("base")} {d.baseText}</span>}
                         </div>
                         <div className="truncate font-mono" title={d.checkoutCreated ? d.checkoutText : undefined}>
-                          <span className="text-muted-foreground">checkout </span>
+                          <span className="text-muted-foreground">{tr("checkout")}{" "}</span>
                           {d.checkoutCreated
                             ? abbreviateHome(d.checkoutText, homeDir)
                             : <span className="italic text-muted-foreground">{d.checkoutText}</span>}
@@ -9029,7 +10523,7 @@ function TaskDetails({
                       "min-w-0 truncate font-mono",
                       task.branchSource === "existing" ? "text-warning" : undefined,
                     )}
-                    title={task.branchSource === "existing" ? "Commits here won't land on the pull request" : undefined}
+                    title={task.branchSource === "existing" ? tr("Commits here won't land on the pull request") : undefined}
                   >
                     {drift.live}
                   </dd>
@@ -9044,30 +10538,6 @@ function TaskDetails({
                 <dd className="min-w-0 truncate font-mono">{task.baseRef.slice(0, 12)}</dd>
               </>
             )}
-            {kind === "claude-code" && tmuxSession && (
-              <>
-                <dt className="text-muted-foreground">Tmux</dt>
-                <dd className="flex min-w-0 items-center justify-between gap-2">
-                  <span className="min-w-0 truncate font-mono" title={tmuxSession}>
-                    {tmuxSession}
-                  </span>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-6 shrink-0 px-2 text-[11px]"
-                    onClick={() => {
-                      void api.openTmux(task.id).catch((err: unknown) => {
-                        const msg = err instanceof Error ? err.message : "Could not attach to tmux session";
-                        toast.error(msg);
-                      });
-                    }}
-                    title={`Attach to the tmux session in a new Terminal window (tmux attach -t ${tmuxSession})`}
-                  >
-                    <Terminal className="mr-1 size-3" /> Attach
-                  </Button>
-                </dd>
-              </>
-            )}
             {task.references.length > 0 && (
               <>
                 <dt className="text-muted-foreground self-start">{t("Files")}</dt>
@@ -9075,7 +10545,7 @@ function TaskDetails({
                   <details open>
                     <summary className="cursor-pointer text-muted-foreground">
                       <span className="font-mono">({task.references.length})</span>{" "}
-                      files / folders
+                      {tr("files / folders")}
                     </summary>
                     <ul className="mt-1 space-y-0.5">
                       {task.references.map((r) => {
@@ -9108,7 +10578,8 @@ function TaskDetails({
             )}
           </dl>
         </div>
-      </details>
+      </div>
+      </div>
       <AgentProfileDetailsDialog
         open={profileDialogOpen}
         onClose={() => setProfileDialogOpen(false)}
@@ -9119,6 +10590,22 @@ function TaskDetails({
         harnesses={harnesses}
         onOpenSettingsAgents={onOpenSettingsAgents}
       />
+      {detailsEditorTaskId === task.id && (
+        <EditTaskDialog
+          task={task}
+          onClose={() => setDetailsEditorTaskId((cur) => (cur === task.id ? null : cur))}
+          onSaved={(updated) => {
+            // Merge only the fields the editor owns; the parent's 2 s poll
+            // brings the rest of the row along as usual.
+            onTaskFieldsChanged?.(updated.id, {
+              title: updated.title,
+              prompt: updated.prompt,
+              taskType: updated.taskType,
+              updatedAt: updated.updatedAt,
+            });
+          }}
+        />
+      )}
     </>
   );
 }
@@ -9215,7 +10702,7 @@ function AgentSelect({
       value={value}
       onChange={(e) => onChange(e.target.value)}
       disabled={disabled}
-      aria-label="Harness account"
+      aria-label={tr("Harness account")}
       className="h-6 text-[11px]"
     >
       {stackOptions
@@ -9224,7 +10711,7 @@ function AgentSelect({
         const status = agents.find((a) => a.harnessId === h.id);
         const available = status?.available ?? true;
         const loggedOut = available && status?.loggedIn === false;
-        const suffix = !available ? " (unavailable)" : loggedOut ? " (not logged in)" : "";
+        const suffix = !available ? ` ${t("(unavailable)")}` : loggedOut ? ` ${t("(not logged in)")}` : "";
         return (
           <option key={h.id} value={h.id}>
             {h.label}{suffix}
@@ -9252,127 +10739,253 @@ function summarizeToolInput(toolName: string, input: unknown): string {
   return s.length > 120 ? s.slice(0, 120) + "…" : s;
 }
 
+type AskCardRequest = Extract<PendingInteraction, { kind: "ask_questions" }>;
+type AskCardDraft = AskDraft;
+const EMPTY_ASK_DRAFT: AskCardDraft = { selected: [], custom: "" };
+
+/** Cards that are a form: option ids and/or typed text per field, validated by
+ *  the server against the fields it registered. */
+function isFormAsk(source: AskCardRequest["source"]): boolean {
+  return source === "opencode" || source === "antigravity";
+}
+
+/** Whether question `q` of a `source` card takes typed text. A form card (OpenCode,
+ *  Antigravity) says so per field; Claude's and Cursor's questions always do: the
+ *  text is a note beside a pick, or a custom answer when nothing is picked. A
+ *  question that takes none shows no text box. */
+export function askTakesText(source: AskCardRequest["source"], q: { allowCustom?: boolean }): boolean {
+  return isFormAsk(source) ? q.allowCustom === true : true;
+}
+
+/** Every question needs a pick, or non-blank text where it takes text. This is the
+ *  gate for both Review and Submit, whatever the source. */
+export function askCardCanSubmit(
+  req: Pick<AskCardRequest, "source" | "questions">,
+  answers: readonly AskCardDraft[],
+): boolean {
+  return req.questions.every((q, qi) => askDraftAnswered(answers[qi] ?? EMPTY_ASK_DRAFT, askTakesText(req.source, q)));
+}
+
+/** The body the card posts to `POST /ask-questions/:id/answer`. A pick and text
+ *  travel together for every source and both question kinds: the receiving side
+ *  decides what a note beside a single choice becomes. */
+export function askCardAnswerBody(
+  req: Pick<AskCardRequest, "source" | "questions">,
+  answers: readonly AskCardDraft[],
+): { answers: Array<{ selected: string[]; selectedOptionIds?: string[]; custom?: string }> } {
+  if (isFormAsk(req.source)) return opencodeAnswerBody(req.questions, answers);
+  const cursor = req.source === "cursor";
+  return {
+    answers: answers.map((a, qi) => {
+      const custom = a.custom.trim() || undefined;
+      if (!cursor) return { selected: a.selected, custom };
+      const picks = cursorAskPicksFromValues(req.questions[qi]?.options ?? [], a.selected);
+      return { ...picks, custom };
+    }),
+  };
+}
+
+/** The answer lines of one question on the review step: `→ Red`, then a `Note:`
+ *  line below it when there is a note. Line breaks in either are kept. */
+export function AskReviewAnswer({ review, qi }: { review: AskAnswerReview; qi: number }) {
+  return (
+    <>
+      <div className="mt-0.5 whitespace-pre-wrap text-[12px] text-primary" data-testid={`ask-questions-review-answer-${qi}`}>
+        → {review.lead}
+      </div>
+      {review.note !== undefined && (
+        <div className="mt-0.5 whitespace-pre-wrap text-[12px] text-muted-foreground" data-testid={`ask-questions-review-note-${qi}`}>
+          {tr("Note:")}{" "}{review.note}
+        </div>
+      )}
+    </>
+  );
+}
+
+/** The extra handlers of a single-choice radio: picked, it unselects. `picked` is
+ *  the render's value, so on the click that picks an option it is still false and
+ *  only `onChange` acts, and the browser sends no change for a checked radio.
+ *  Space on a checked radio sends no click either (measured in Chromium and
+ *  WebKit), so the keyboard route is handled on `keydown`. A fast double-click
+ *  is two clicks: on an unpicked option it ends unpicked. */
+export function askRadioHandlers(
+  picked: boolean,
+  unselect: () => void,
+): { onClick: () => void; onKeyDown: (e: { key: string; preventDefault: () => void }) => void } {
+  return {
+    onClick: () => {
+      if (picked) unselect();
+    },
+    onKeyDown: (e) => {
+      if (picked && (e.key === " " || e.key === "Spacebar")) {
+        e.preventDefault();
+        unselect();
+      }
+    },
+  };
+}
+
+/** One question's answer as the review step shows it: the lead line (`→ Red`, or
+ *  `→ text` when text is the whole answer) and, for a single choice with both a
+ *  pick and text, the text as a separate note line below it. */
+export interface AskAnswerReview {
+  lead: string;
+  note?: string;
+}
+
+/** The label the review shows for a picked value. The value is what the radio
+ *  carries: an option id for Cursor, the form's option value
+ *  (`opencodeOptionValue`: the id, else the label) for OpenCode and Antigravity,
+ *  and the label for Claude. An unknown value is shown as it is. */
+export function askPickLabel(
+  source: AskCardRequest["source"],
+  options: ReadonlyArray<{ id?: string; label: string }>,
+  key: string,
+): string {
+  if (source === "cursor") {
+    const opt = options.find((option) => option.id === key);
+    return opt ? cursorAskOptionChoiceLabel(opt, options) : key;
+  }
+  const opt = isFormAsk(source)
+    ? options.find((option) => opencodeOptionValue(option) === key)
+    : options.find((option) => option.label === key);
+  return opt ? opt.label : key;
+}
+
+/** What the review step shows for one question. `pickLabel` turns a picked value
+ *  (a label, or an option id) into what the card shows for it. Multiple choice
+ *  keeps one line: the picks and the text as one more item. Text the question
+ *  doesn't take is not shown, as it isn't sent. */
+export function askAnswerReview(
+  q: { multiSelect?: boolean; allowCustom?: boolean },
+  source: AskCardRequest["source"],
+  d: AskCardDraft,
+  pickLabel: (value: string) => string,
+): AskAnswerReview {
+  const text = askTakesText(source, q) ? d.custom.trim() : "";
+  const picks = d.selected.map(pickLabel);
+  if (q.multiSelect === true) {
+    const pieces = text ? [...picks, text] : picks;
+    return { lead: pieces.length > 0 ? pieces.join(", ") : tr("(no answer)") };
+  }
+  if (picks.length > 0) return text ? { lead: picks.join(", "), note: text } : { lead: picks.join(", ") };
+  return { lead: text || tr("(no answer)") };
+}
+
 /**
- * Card for claude's built-in AskUserQuestion (scraper-sourced from the tmux
- * pane). One claude tool call can carry multiple sub-questions; we render
- * each with its own radio/checkbox group + free-text "Custom answer"
- * field. A single Send button at the bottom commits all of them.
+ * Card for claude's built-in AskUserQuestion (raised by the Claude agent
+ * host), and for the Cursor, OpenCode and Antigravity asks (`req.source`).
+ * One claude tool call can carry multiple sub-questions; we render each with
+ * its own radio/checkbox group + a text box that takes a note next to a pick,
+ * or your own answer when nothing is picked. A single Send button at the
+ * bottom commits all of them. Every source draws its draft through
+ * `src/shared/ask-draft.ts`: picking never touches the text, and clicking the
+ * picked radio again (or pressing Space on it) unselects it.
  *
  * The wire format includes rich `options` with descriptions, and the answer
  * round-trip goes through `/ask-questions/:id/answer` — the server plans the
  * keystrokes from the user's picks and drives them into the native modal.
+ * A form card (OpenCode, Antigravity) is answered by releasing its driver's
+ * awaiter instead.
  */
-function AskQuestionsCard({
+export function AskQuestionsCard({
   req,
   onResolved,
-  onWithheld,
 }: {
   req: Extract<PendingInteraction, { kind: "ask_questions" }>;
   onResolved: (id: string) => void;
-  /** Fires when the free-text answer path came back withheld-and-saved (see
-   *  `RunEventList`'s `onAskAnswerWithheld` doc). Undefined for the
-   *  drive-a-numbered-modal path, which can't withhold. */
-  onWithheld?: (reason: string) => void;
 }) {
-  // One entry per question. selected = picked option labels; custom = optional free-text.
-  const [answers, setAnswers] = useState<Array<{ selected: string[]; custom: string }>>(
-    () => emptyOpencodeDrafts(req.questions),
-  );
+  // One entry per question. selected = picked option values; custom = the text
+  // box (a note beside a pick, or a custom answer when nothing is picked).
+  const [answers, setAnswers] = useState<AskDraft[]>(() => emptyOpencodeDrafts(req.questions));
   const [submitting, setSubmitting] = useState(false);
   // Two-phase flow mirroring claude's native modal: answer every question,
   // then a review screen ("✔ Submit" tab) before the final submit.
   const [phase, setPhase] = useState<"answer" | "review">("answer");
 
   const opencode = req.source === "opencode";
+  const form = isFormAsk(req.source);
+  const formAgent = req.source === "antigravity" ? "Antigravity" : "OpenCode";
   // OpenCode's optional reason for Skip. The card is keyed by its id, so this
   // starts empty for every new card.
   const [skipReason, setSkipReason] = useState("");
 
-  const togglePick = (qi: number, label: string, multi: boolean) => {
-    setAnswers((cur) =>
-      cur.map((a, i) => {
-        if (i !== qi) return a;
-        // OpenCode: choosing a single-select option clears typed text.
-        if (opencode) return opencodeTogglePick(a, label, multi);
-        if (multi) {
-          return a.selected.includes(label)
-            ? { ...a, selected: a.selected.filter((s) => s !== label) }
-            : { ...a, selected: [...a.selected, label] };
-        }
-        return { ...a, selected: [label] };
-      }),
-    );
+  // Changing a pick never touches the text; a single choice's picked option
+  // is unselected by clicking it again (`toggleAskPick`, shared by every card).
+  const togglePick = (qi: number, value: string, multi: boolean) => {
+    setAnswers((cur) => cur.map((a, i) => (i === qi ? toggleAskPick(a, value, multi) : a)));
   };
 
   const setCustom = (qi: number, value: string) =>
-    setAnswers((cur) =>
-      cur.map((a, i) => {
-        if (i !== qi) return a;
-        // OpenCode: typing into a single-select clears the picked option.
-        if (opencode) return opencodeSetCustom(a, value, req.questions[qi]?.multiSelect === true);
-        return { ...a, custom: value };
-      }),
-    );
+    setAnswers((cur) => cur.map((a, i) => (i === qi ? { ...a, custom: value } : a)));
+  const askCustomSinkId = (qi: number) => `ask-custom:${req.id}:${qi}`;
+  const askSkipReasonSinkId = `ask-skip-reason:${req.id}`;
+  // Dictated text for the text boxes and the skip reason. Registered for as long
+  // as the card exists, so a transcript that finishes after the box left the
+  // screen (the review step) still lands in the answer. Like typing, it never
+  // touches the pick.
+  const dictationAppendRef = useRef<{ custom: (qi: number, text: string) => void; skip: (text: string) => void }>({
+    custom: () => {},
+    skip: () => {},
+  });
+  dictationAppendRef.current = {
+    custom: (qi, text) => {
+      if (!text.trim()) return;
+      setAnswers((cur) => cur.map((a, i) => (i === qi ? { ...a, custom: a.custom + formatTranscript(text, "prose", a.custom) } : a)));
+    },
+    skip: (text) => {
+      if (text.trim()) setSkipReason((cur) => cur + formatTranscript(text, "prose", cur));
+    },
+  };
+  useEffect(() => {
+    const undo: Array<() => void> = [];
+    req.questions.forEach((q, qi) => {
+      if (askTakesText(req.source, q)) {
+        undo.push(registerSink(`ask-custom:${req.id}:${qi}`, (text) => dictationAppendRef.current.custom(qi, text)));
+      }
+    });
+    if (opencode && req.allowReason === true) {
+      undo.push(registerSink(`ask-skip-reason:${req.id}`, (text) => dictationAppendRef.current.skip(text)));
+    }
+    return () => undo.forEach((f) => f());
+  }, [req.id, req.questions, req.source, req.allowReason, opencode]);
 
   const cursor = req.source === "cursor";
-  /** Cursor cannot deliver typed text. A selected option is the answer;
-   *  leftover custom text must not hide that pick, replace it, or count
-   *  as an answer by itself. */
-  const cursorIgnoresCustom = cursor && CURSOR_ASK_FREEFORM === "unsupported";
+  const agentName = form ? formAgent : cursor ? "Cursor" : "Claude";
 
-  // Every question needs a real answer before Review or submit. Claude
-  // accepts the custom field. Cursor with unsupported freeform does not
-  // accept typed text alone, or typed text added to a multi-select.
-  const canSubmit = opencode
-    ? opencodeCanSubmit(req.questions, answers)
-    : cursor
-    ? cursorAskCanAdvance(req.questions, answers)
-    : answers.every((a) => a.selected.length > 0 || a.custom.trim().length > 0);
+  // Every question needs a pick, or text where the question takes text, before
+  // Review or submit.
+  const canSubmit = askCardCanSubmit(req, answers);
 
-  const submit = async () => {
+  // Answering or skipping resolves the card, which takes its answer boxes
+  // (and their sinks) with it. A transcript that lands while the answer is in
+  // flight is held until it settles, so it ends behind a Copy button instead
+  // of vanishing with the card (R-M2); a failed answer keeps the card, and the
+  // words go into its box.
+  const submitScope = useSubmitScope();
+  const answerSinkIds = (): string[] => [
+    ...req.questions.map((_q, qi) => askCustomSinkId(qi)),
+    askSkipReasonSinkId,
+  ];
+  const submit = (): Promise<void> => submitScope.track(submitNow, answerSinkIds());
+  const skip = (): Promise<void> => submitScope.track(skipNow, answerSinkIds());
+
+  const submitNow = async () => {
     if (!canSubmit || submitting) return;
     setSubmitting(true);
     try {
-      const res = await api.answerAskQuestions(req.id, opencode ? opencodeAnswerBody(req.questions, answers) : {
-        answers: answers.map((a, qi) => {
-          const multi = req.questions[qi]?.multiSelect === true;
-          const custom = cursor
-            ? cursorAskWireCustom(multi, a.custom)
-            : (a.custom.trim() || undefined);
-          if (!cursor) return { selected: a.selected, custom };
-          const picks = cursorAskPicksFromValues(req.questions[qi]?.options ?? [], a.selected);
-          return { ...picks, custom };
-        }),
-      });
-      // The server resolves the card regardless of outcome (see its own
-      // doc), so keeping it up wouldn't let the user retry: on the drive
-      // path no Escape is sent, and a modal that is still open is simply
-      // re-collected by the pane scraper as a fresh card. A withheld-and-saved
-      // outcome (some OTHER blocking modal came up while delivering the
-      // follow-up turn) is purely informational — surface it exactly like the
-      // composer's own withheld branch (toast + backlog refresh); any other
-      // failed delivery gets its own toast so the vanished card isn't silent.
-      if (res.withheld && res.savedToBacklog) {
-        onWithheld?.(res.reason ?? "claude is waiting on a prompt — your answer was saved to the backlog tray");
-      } else if (!res.ok) {
-        // The server's own `reason` is the most specific explanation; the
-        // copy below is the fallback when it sent none. `delivery` says what
-        // was attempted: absent means NOTHING was (the card was already
-        // resolved), so that is neutral feedback, not an error — and no
-        // fresh card is coming. The fresh-card copy is reserved for a failed
-        // drive, which can leave the modal open for the scraper to
-        // re-collect.
-        const reason = res.reason?.trim();
+      const res = await api.answerAskQuestions(req.id, askCardAnswerBody(req, answers));
+      // The server resolves the card regardless of outcome, so keeping it up
+      // wouldn't let the user retry. A failed delivery gets its own toast so
+      // the vanished card isn't silent.
+      if (!res.ok) {
+        // `delivery` says what was attempted: absent means NOTHING was (the
+        // card was already resolved), so that is neutral feedback, not an
+        // error and no fresh card is coming.
         if (res.delivery === undefined) {
-          toast(reason || "This question was already resolved");
+          toast(tr("This question was already resolved"));
         } else {
-          const who = cursor ? "Cursor" : "Claude";
-          toast.error(
-            reason
-              || (res.delivery === "message"
-                ? `Answer didn't reach ${who} — answer it in the terminal or resend from the composer`
-                : `Answer didn't reach ${who} — a fresh card will appear; answer it there or in the terminal`),
-          );
+          toast.error(t("Answer didn't reach {agentName} — resend it from the composer", { agentName }));
         }
       }
       onResolved(req.id);
@@ -9382,20 +10995,22 @@ function AskQuestionsCard({
       // was sent on our behalf, so this is neutral feedback, and the card
       // goes away — the request that owns it resolves it on the server.
       if (e instanceof ApiError && e.status === 409) {
-        toast(e.message || "This question is already being answered");
+        toast(e.message || tr("This question is already being answered"));
         onResolved(req.id);
         return;
       }
-      // Cursor rejects a custom-only answer while that input is unsupported.
-      // The card stays up so an option can still be picked.
-      if (e instanceof ApiError && e.status === 400 && req.source === "cursor") {
-        toast.error(e.message || "Cursor cannot accept a custom answer — pick an option");
+      // The server validates an answer against the questions it registered
+      // (an unknown option, text on a field that takes none, an empty answer).
+      // The card stays up so the user can fix it.
+      if (e instanceof ApiError && e.status === 400 && (form || cursor)) {
+        toast.error(e.message || t("{agentName} could not accept this answer", { agentName }));
         return;
       }
-      // OpenCode validates the answer against the form it registered; the
-      // card stays up so the user can fix it.
-      if (e instanceof ApiError && e.status === 400 && opencode) {
-        toast.error(e.message || "OpenCode could not accept this answer");
+      // The card was settled meanwhile (the turn ended), so there is nothing
+      // left to answer.
+      if (e instanceof ApiError && e.status === 404 && form) {
+        toast(tr("This question was already resolved"));
+        onResolved(req.id);
         return;
       }
       throw e;
@@ -9404,22 +11019,28 @@ function AskQuestionsCard({
     }
   };
 
-  const skip = async () => {
-    if (submitting || (req.source !== "cursor" && !opencode)) return;
+  const skipNow = async () => {
+    if (submitting || (req.source !== "cursor" && !form)) return;
     setSubmitting(true);
     try {
-      // Only an OpenCode card carries a reason; empty sends no text at all.
+      // Only an OpenCode card carries a reason; empty sends no text at all (the
+      // route refuses one on an Antigravity card).
       const res = await api.skipAskQuestions(req.id, opencode ? skipReason : undefined);
-      if (!res.ok) toast.error(`Skip didn't reach ${opencode ? "OpenCode" : "Cursor"}`);
+      if (!res.ok) toast.error(t("Skip didn't reach {agentName}", { agentName: form ? formAgent : "Cursor" }));
       onResolved(req.id);
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
-        toast(e.message || "This question is already being answered");
+        toast(e.message || tr("This question is already being answered"));
         onResolved(req.id);
         return;
       }
       if (e instanceof ApiError && e.status === 400) {
-        toast.error(e.message || "Could not skip");
+        toast.error(e.message || tr("Could not skip"));
+        return;
+      }
+      if (e instanceof ApiError && e.status === 404 && form) {
+        toast(tr("This question was already resolved"));
+        onResolved(req.id);
         return;
       }
       throw e;
@@ -9429,41 +11050,29 @@ function AskQuestionsCard({
   };
 
   const heading = phase === "review"
-    ? "Review your answers"
-    : opencode
-      ? "OpenCode is asking"
+    ? tr("Review your answers")
+    : form
+      ? t("{agentName} is asking", { agentName: formAgent })
       : cursor
         ? cursorAskCardHeading(req.delivery, req.followupCause)
-        : "Claude is asking";
+        : tr("Claude is asking");
 
-  const displayPick = (qi: number, key: string): string => {
-    const options = req.questions[qi]?.options ?? [];
-    const opt = cursor
-      ? options.find((option) => option.id === key)
-      : options.find((option) => option.label === key);
-    if (!opt) return key;
-    return cursor ? cursorAskOptionChoiceLabel(opt, options) : opt.label;
-  };
+  const displayPick = (qi: number, key: string): string =>
+    askPickLabel(req.source, req.questions[qi]?.options ?? [], key);
 
-  /** One-line summary of the user's answer to question `qi` (picked labels +
-   *  any custom text), for the review screen. Mirrors the native "→ a, b".
-   *  A single-select question's custom text REPLACES the pick (the drive and
-   *  the follow-up message both send custom only); multi-select adds it.
-   *  Cursor with unsupported freeform is the exception: a selected option
-   *  stays visible, and custom text is shown only when it is the whole answer.
-   *  Cursor picks are option ids; the summary shows the label. */
-  const answerSummary = (qi: number): string => {
-    const a = answers[qi] ?? { selected: [], custom: "" };
-    if (opencode) return opencodeAnswerSummary(req.questions[qi]!, a);
-    const custom = a.custom.trim();
-    const keys = !req.questions[qi]?.multiSelect && custom && !cursorIgnoresCustom ? [] : [...a.selected];
-    const pieces = keys.map((key) => displayPick(qi, key));
-    if (custom && !(cursorIgnoresCustom && a.selected.length > 0)) pieces.push(custom);
-    return pieces.length ? pieces.join(", ") : "(no answer)";
-  };
+  /** The user's answer to question `qi` for the review screen: `→ Red`, and for
+   *  a single choice with text, the text as a `Note:` line below it (text alone
+   *  is `→ text`). Cursor picks are option ids; the review shows the label. */
+  const answerReview = (qi: number): AskAnswerReview =>
+    askAnswerReview(
+      req.questions[qi] ?? {},
+      req.source,
+      answers[qi] ?? EMPTY_ASK_DRAFT,
+      (key) => displayPick(qi, key),
+    );
 
   return (
-    <div className="rounded-md border border-primary/60 bg-card p-3 ring-1 ring-primary/40" data-testid="ask-questions-card">
+    <div ref={submitScope.ref} className="rounded-md border border-primary/60 bg-card p-3 ring-1 ring-primary/40" data-testid="ask-questions-card">
       <div className="mb-2 flex items-center justify-between">
         <span className="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-primary" data-testid="ask-questions-title">
           <HelpCircle className="size-3.5" aria-hidden />
@@ -9471,7 +11080,7 @@ function AskQuestionsCard({
         </span>
         <span className="font-mono text-[10px] text-muted-foreground">
           {phase === "review"
-            ? "before submitting"
+            ? tr("before submitting")
             : req.questions.length === 1 ? "1 question" : `${req.questions.length} questions`}
         </span>
       </div>
@@ -9487,14 +11096,14 @@ function AskQuestionsCard({
             {req.questions.map((q, qi) => (
               <div key={qi} className="rounded-md border border-border/40 bg-muted/20 p-2">
                 <div className="whitespace-pre-wrap text-[12px] font-medium">{q.question}</div>
-                <div className="mt-0.5 text-[12px] text-primary">→ {answerSummary(qi)}</div>
+                <AskReviewAnswer review={answerReview(qi)} qi={qi} />
               </div>
             ))}
           </div>
           <div className="mt-3 flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Button variant="ghost" size="sm" onClick={() => setPhase("answer")} disabled={submitting}>
-                ← Back
+                {tr("← Back")}
               </Button>
               {cursor && (
                 <Button variant="ghost" size="sm" data-testid="ask-questions-skip" onClick={() => void skip()} disabled={submitting}>
@@ -9503,7 +11112,7 @@ function AskQuestionsCard({
               )}
             </div>
             <Button onClick={() => void submit()} disabled={!canSubmit || submitting} size="sm">
-              {submitting ? "Submitting…" : "Submit answers"}
+              {submitting ? tr("Submitting…") : tr("Submit answers")}
             </Button>
           </div>
         </>
@@ -9515,7 +11124,7 @@ function AskQuestionsCard({
                 <div className="mb-1.5 whitespace-pre-wrap text-[13px] font-medium">{q.question}</div>
                 <div className="space-y-1">
                   {q.options.map((opt, oi) => {
-                    const value = opencode ? opencodeOptionValue(opt) : cursor ? cursorAskOptionValue(opt) : opt.label;
+                    const value = form ? opencodeOptionValue(opt) : cursor ? cursorAskOptionValue(opt) : opt.label;
                     const picked = answers[qi]?.selected.includes(value) ?? false;
                     const shown = cursor ? cursorAskOptionChoiceLabel(opt, q.options) : opt.label;
                     return (
@@ -9531,6 +11140,7 @@ function AskQuestionsCard({
                           name={`q-${req.id}-${qi}`}
                           checked={picked}
                           onChange={() => togglePick(qi, value, Boolean(q.multiSelect))}
+                          {...(q.multiSelect ? {} : askRadioHandlers(picked, () => togglePick(qi, value, false)))}
                           className="mt-0.5"
                         />
                         <span className="text-[12px]">
@@ -9546,26 +11156,22 @@ function AskQuestionsCard({
                     );
                   })}
                 </div>
-                {(!opencode || q.allowCustom === true) && (
-                  <Textarea
-                    value={answers[qi]?.custom ?? ""}
-                    onChange={(e) => setCustom(qi, e.target.value)}
-                    data-testid={opencode ? `ask-questions-custom-${qi}` : undefined}
-                    placeholder={
-                      opencode
-                        ? q.multiSelect
-                          ? "Type your own answer — added to the selection"
-                          : "Type your own answer — replaces the selection"
-                        : cursorIgnoresCustom
-                          ? "Custom answer — Cursor can't accept typed text; pick an option"
-                          : q.multiSelect
-                            ? "Custom answer — added to the selection"
-                            : "Custom answer — replaces the selection"
-                    }
-                    rows={2}
-                    className="mt-2 text-[12px]"
-                  />
-                )}
+                {askTakesText(req.source, q) && (() => {
+                  const placeholder = t(askTextPlaceholder(answers[qi] ?? EMPTY_ASK_DRAFT));
+                  return (
+                    <Textarea
+                      value={answers[qi]?.custom ?? ""}
+                      onChange={(e) => setCustom(qi, e.target.value)}
+                      data-testid={`ask-questions-custom-${qi}`}
+                      aria-label={placeholder}
+                      placeholder={placeholder}
+                      rows={2}
+                      className="text-[12px]"
+                      wrapperClassName="mt-2"
+                      dictate={{ kind: "prose", sinkId: askCustomSinkId(qi) }}
+                    />
+                  );
+                })()}
               </div>
             ))}
           </div>
@@ -9581,7 +11187,9 @@ function AskQuestionsCard({
                 data-testid="ask-questions-skip-reason"
                 placeholder={t("Why you are skipping")}
                 rows={2}
-                className="mt-1 text-[12px]"
+                className="text-[12px]"
+                wrapperClassName="mt-1"
+                dictate={{ kind: "prose", sinkId: askSkipReasonSinkId }}
               />
               <p className="mt-1 text-[11px] text-muted-foreground">
                 {t("Skip — the agent continues without an answer. A reason you type is sent along with it.")}
@@ -9589,7 +11197,7 @@ function AskQuestionsCard({
             </div>
           )}
           <div className="mt-3 flex items-center justify-between">
-            {cursor || opencode ? (
+            {cursor || form ? (
               <Button variant="ghost" size="sm" data-testid="ask-questions-skip" onClick={() => void skip()} disabled={submitting}>
                 {t("Skip")}
               </Button>
@@ -9605,15 +11213,13 @@ function AskQuestionsCard({
 }
 
 /**
- * Card for a REPL modal the tmux pane scraper caught — typically a
- * plan-mode safety dialog, `/login`, model picker, or any prompt the
- * PreToolUse hook system never sees. Clicking a choice ships the
- * literal key (e.g. `"1"`) back to the server, which `tmux send-keys`-es
- * it into the pane so claude reads it as the user's keypress.
+ * Card for a prompt the Claude agent host raised — a permission, plan,
+ * MCP link or sign-in request. Clicking a choice ships its key
+ * (e.g. `"1"`) back to the server, which answers the host's pending request.
  *
  * The card's appearance is intentionally pane-like (monospace, dark
- * background) so the user recognises that they're looking at what's
- * actually on the tmux screen, not an agetor-synthesised question.
+ * background) so it reads as claude's own prompt rather than an
+ * agetor-synthesised question.
  */
 // claude's TUI keyboard-shortcut footers and working-spinner status line —
 // meaningless when answering through agetor's buttons, and they bury the
@@ -9621,7 +11227,7 @@ function AskQuestionsCard({
 // `cleanPromptPane` (see `@/lib/prompt-noise` for the pattern list and the
 // rationale for each). Display-only; the parsed choices are unaffected.
 
-function TmuxPromptCard({
+export function TmuxPromptCard({
   req,
   onResolved,
   planMarkdown = null,
@@ -9640,11 +11246,6 @@ function TmuxPromptCard({
 }) {
   const [submitting, setSubmitting] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // Only used by the unparsable-fallback branch below, but declared here
-  // (unconditionally) to satisfy the rules of hooks — this component has
-  // early returns above where these would otherwise live.
-  const [openError, setOpenError] = useState<string | null>(null);
-  const [opening, setOpening] = useState(false);
   const send = async (key: string) => {
     if (submitting) return;
     setSubmitting(key);
@@ -9662,7 +11263,7 @@ function TmuxPromptCard({
       await api.answerTmuxPrompt(req.id, key === "__reject__" ? { reject: true } : { key });
       onResolved(req.id);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to send choice.");
+      setError(e instanceof Error ? e.message : tr("Failed to send choice."));
     } finally {
       setSubmitting(null);
     }
@@ -9675,34 +11276,26 @@ function TmuxPromptCard({
   // `PlanCard` summary button now (see `RunEventList`'s `blocks` memo),
   // not an inline expanded body, so this card is the only place the full
   // text is shown at decision time.
-  // `req.unparsable` must win over the plan layout: an unparsable card's only
-  // correct action is the terminal hand-off below, even if its pane text
-  // happens to quote plan wording.
-  // `hideKeys` is set only for an UNNUMBERED menu (the Chrome startup prompt,
-  // the workspace-trust dialog). A genuine ExitPlanMode approval is a
-  // NUMBERED prompt, so it can never carry the flag — while an unnumbered
-  // card's wider preview could quote "written up a plan" / "Would you like to
-  // proceed" from scrollback above the dialog. Without this guard that quote
-  // would swap the card to the plan layout, whose button filter keeps only
-  // `Yes …` rows and would drop the Chrome prompt's "No, keep browser tools
-  // off" choice.
-  const isPlan = req.unparsable !== true && !req.hideKeys && CLAUDE_PLAN_PROMPT_RE.test(req.paneText);
+  // The folder-trust card of a Claude run (§7.3): every repository it waits on, with "Trust" and "Don't trust".
+  const trustView = trustCardView(req);
+  if (trustView) return <TrustCard req={req} view={trustView} onResolved={onResolved} />;
+  const isPlan = CLAUDE_PLAN_PROMPT_RE.test(req.paneText);
   if (isPlan) {
     const planLabel = (label: string): string => {
       const l = label.toLowerCase();
-      if (/auto/.test(l)) return "Approve — auto-accept edits";
-      if (/manual/.test(l)) return "Approve — review each edit";
-      if (/tell claude/.test(l)) return "Tell Claude what to change";
-      if (/^no\b|refine|keep planning/.test(l)) return "Keep planning (don't proceed)";
+      if (/auto/.test(l)) return tr("Approve — auto-accept edits");
+      if (/manual/.test(l)) return tr("Approve — review each edit");
+      if (/tell claude/.test(l)) return tr("Tell Claude what to change");
+      if (/^no\b|refine|keep planning/.test(l)) return tr("Keep planning (don't proceed)");
       return label;
     };
     return (
       <div className="rounded-md border border-primary/60 bg-card p-3 ring-1 ring-primary/40">
         <div className="mb-2 flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-primary">
-          <ClipboardList className="size-3.5" aria-hidden /> Claude’s plan is ready
+          <ClipboardList className="size-3.5" aria-hidden />{" "}{tr("Claude’s plan is ready")}
         </div>
         <p className="mb-3 text-[12px] text-muted-foreground">
-          Claude finished a plan{planMarkdown ? "" : " (shown above)"} and is ready to execute. How should it proceed?
+          {tr("Claude finished a plan")}{planMarkdown ? "" : ` ${t("(shown above)")}`}{" "}{tr("and is ready to execute. How should it proceed?")}
         </p>
         {planMarkdown && (
           <div className="agetor-md mb-3 max-h-64 overflow-y-auto rounded-md border border-border/40 bg-muted/20 p-2 text-foreground">
@@ -9732,7 +11325,7 @@ function TmuxPromptCard({
                 disabled={submitting !== null}
                 className="justify-start"
               >
-                {submitting === c.key ? "Sending…" : planLabel(c.label)}
+                {submitting === c.key ? t("Sending…") : planLabel(c.label)}
               </Button>
             ))}
           <Button
@@ -9742,77 +11335,32 @@ function TmuxPromptCard({
             disabled={submitting !== null}
             className="justify-start"
           >
-            {submitting === "__reject__" ? "Dismissing…" : "Reject — don’t approve"}
+            {submitting === "__reject__" ? tr("Dismissing…") : tr("Reject — don’t approve")}
           </Button>
         </div>
         <p className="mt-2 text-[11px] text-muted-foreground">
-          Rejecting dismisses the plan; then describe your changes in the message box below.
+          {tr("Rejecting dismisses the plan; then describe your changes in the message box below.")}
         </p>
         {error && <p className="mt-2 text-[11px] text-destructive">{error}</p>}
       </div>
     );
   }
 
-  // Footer-gated / stuck-turn fallback: the scraper saw *something* claude
-  // is blocked on but couldn't parse it into choices. There's nothing to
-  // click — the only correct action is handing the user off to the real
-  // terminal, where the existing `__external__` sweep notices the prompt
-  // was answered and clears this card on its own.
-  if (req.unparsable === true) {
-    const openInTerminal = async () => {
-      if (opening) return;
-      setOpening(true);
-      setOpenError(null);
-      try {
-        await api.openTmux(req.taskId);
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : "Could not attach to tmux session";
-        setOpenError(msg);
-      } finally {
-        setOpening(false);
-      }
-    };
-    return (
-      <div className="rounded-md border border-warning/60 bg-card p-3 ring-1 ring-warning/40">
-        <div className="mb-2 flex items-center justify-between">
-          <span className="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-warning">
-            <Terminal className="size-3.5" aria-hidden /> Claude is asking something Agetor can’t read
-          </span>
-        </div>
-        <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border/40 bg-muted/40 p-2 font-mono text-[11px] leading-snug">
-          {cleanPromptPane(req.paneText)}
-        </pre>
-        <div className="mt-3 flex items-center justify-end gap-2">
-          <Button
-            onClick={() => void openInTerminal()}
-            size="sm"
-            variant="secondary"
-            disabled={opening}
-          >
-            <Terminal className="mr-1 size-3.5" aria-hidden />
-            {opening ? "Opening…" : "Open in Terminal"}
-          </Button>
-        </div>
-        <p className="mt-2 text-[11px] text-muted-foreground">
-          {t("Answering the prompt in the terminal resolves this card automatically.")}
-        </p>
-        {openError && (
-          <p className="mt-2 text-right text-[11px] text-destructive">{openError}</p>
-        )}
-      </div>
-    );
-  }
-
+  // The card's last line is its address when it is a link card (`claudeLinkCardAddress`); the actions judge it again themselves.
+  const linkAddress = claudeLinkCardAddress(req) === null ? null : req.paneText.split("\n").at(-1)!;
   return (
     <div className="rounded-md border border-warning/60 bg-card p-3 ring-1 ring-warning/40">
       <div className="mb-2 flex items-center justify-between">
         <span className="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-warning">
-          <Terminal className="size-3.5" aria-hidden /> Claude is paused on a prompt
+          <Terminal className="size-3.5" aria-hidden />{" "}{tr("Claude is paused on a prompt")}
         </span>
       </div>
       <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border/40 bg-muted/40 p-2 font-mono text-[11px] leading-snug">
         {cleanPromptPane(req.paneText)}
       </pre>
+      {/* An MCP server asks to visit an address: the text above cannot be clicked. The actions say where it goes, or why it is
+          not opened, out of the box above, which the server's own words can fill. */}
+      {linkAddress !== null && <div className="mt-2"><ClaudeLinkActions url={linkAddress} /></div>}
       <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
         {req.choices.map((c) => {
           // Visual hint only: dim out the "negative" choice so it doesn't
@@ -9829,7 +11377,7 @@ function TmuxPromptCard({
               variant={isNegative ? "outline" : "secondary"}
               disabled={submitting !== null}
             >
-              {submitting === c.key ? "Sending…" : tmuxChoiceLabel(c, req.hideKeys)}
+              {submitting === c.key ? t("Sending…") : tmuxChoiceLabel(c)}
             </Button>
           );
         })}
@@ -9844,7 +11392,7 @@ function TmuxPromptCard({
 /**
  * Card for fx's ACP `session/request_permission` — the ACP-native analog
  * of `TmuxPromptCard` above, but a real in-process RPC awaiter rather than
- * a scraped tmux pane: resolving the interaction (via `answerFxPermission`)
+ * a scraped screen: resolving the interaction (via `answerFxPermission`)
  * directly unblocks fx's turn, so there's no keystroke leg and no
  * "already resolved" scraper race to guard against beyond the ordinary
  * network-failure retry.
@@ -9873,7 +11421,18 @@ function FxPermissionCard({
   // OpenCode only: the optional reason sent with Reject. The card is keyed by
   // its id, so this starts empty for every new card.
   const opencode = req.harness === "opencode";
+  const antigravity = req.harness === "antigravity";
   const [reason, setReason] = useState("");
+  // Dictated text for the reject reason; the sink keeps it when the box leaves
+  // the screen while it is being transcribed. Registered for the card's life.
+  const rejectReasonSinkId = `permission-reason:${req.id}`;
+  const showsReason = opencode && req.allowReason === true;
+  useEffect(() => {
+    if (!showsReason) return;
+    return registerSink(rejectReasonSinkId, (text) => {
+      if (text.trim()) setReason((cur) => cur + formatTranscript(text, "prose", cur));
+    });
+  }, [showsReason, rejectReasonSinkId]);
 
   // `{ ok: false }` (HTTP 200) means the request was already resolved
   // server-side — a sibling `answer`/`cancel` call won the race — so the
@@ -9883,7 +11442,12 @@ function FxPermissionCard({
   // already settled this interaction one way or another; only a genuine
   // delivery failure (410/500, thrown by `api.*`) falls into the catch
   // below and surfaces an error.
-  const choose = async (optionId: string) => {
+  // Answering resolves the card (and its reason box): a transcript that lands
+  // meanwhile waits for the answer instead of being inserted and discarded
+  // with the card (R-M2).
+  const submitScope = useSubmitScope();
+  const choose = (optionId: string): Promise<void> => submitScope.track(() => chooseNow(optionId), [rejectReasonSinkId]);
+  const chooseNow = async (optionId: string) => {
     if (submitting) return;
     setSubmitting(optionId);
     setError(null);
@@ -9891,7 +11455,7 @@ function FxPermissionCard({
       await api.answerFxPermission(req.id, opencode ? opencodePermissionBody(optionId, reason) : { optionId });
       onResolved(req.id);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to send the answer.");
+      setError(e instanceof Error ? e.message : tr("Failed to send the answer."));
     } finally {
       setSubmitting(null);
     }
@@ -9899,7 +11463,8 @@ function FxPermissionCard({
 
   // Unconditional deny path, independent of whatever options fx offered —
   // answers the request `cancelled`.
-  const dismiss = async () => {
+  const dismiss = (): Promise<void> => submitScope.track(dismissNow, [rejectReasonSinkId]);
+  const dismissNow = async () => {
     if (submitting) return;
     setSubmitting(FX_DISMISS_SUBMIT_KEY);
     setError(null);
@@ -9907,28 +11472,33 @@ function FxPermissionCard({
       await api.answerFxPermission(req.id, { cancel: true });
       onResolved(req.id);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to dismiss.");
+      setError(e instanceof Error ? e.message : tr("Failed to dismiss."));
     } finally {
       setSubmitting(null);
     }
   };
 
-  const title = req.toolCall.title || req.toolCall.kind || "tool call";
+  const title = req.toolCall.title || req.toolCall.kind || tr("tool call");
 
   return (
     <div
+      ref={submitScope.ref}
       className="rounded-md border border-primary/60 bg-card p-3 ring-1 ring-primary/40"
       data-testid="permission-card"
-      data-harness={opencode ? "opencode" : "fx"}
+      data-harness={req.harness ?? "fx"}
     >
       <div className="mb-2 flex items-center justify-between">
         <span className="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-primary">
           <ShieldAlert className="size-3.5" aria-hidden />{" "}
           {opencode
             ? req.mode === "plan"
-              ? "OpenCode’s Plan agent is requesting permission"
-              : "OpenCode is requesting permission"
-            : "Fx is requesting permission"}
+              ? tr("OpenCode’s Plan agent is requesting permission")
+              : tr("OpenCode is requesting permission")
+            : antigravity
+              ? tr("Antigravity asks to do this")
+              : req.harness === "rovo"
+                ? t("Rovo is requesting permission")
+                : tr("Fx is requesting permission")}
         </span>
         {/* The agetor mode (`auto`/`ask`) that caused this to surface as a
          *  card — `yolo` auto-allows and never reaches here, so an auto-mode
@@ -9967,7 +11537,9 @@ function FxPermissionCard({
             data-testid="permission-reason"
             placeholder={t("Why you are rejecting this")}
             rows={2}
-            className="mt-1 text-[12px]"
+            className="text-[12px]"
+            wrapperClassName="mt-1"
+            dictate={{ kind: "prose", sinkId: rejectReasonSinkId }}
           />
           <p className="mt-1 text-[11px] text-muted-foreground">
             {OPENCODE_REJECT_REASON_HELP}
@@ -9984,7 +11556,7 @@ function FxPermissionCard({
          *  with zero options — but if it ever happens, Dismiss is the only
          *  affordance the card offers. */}
         {req.options.length === 0 && (
-          <p className="mr-auto text-[11px] text-muted-foreground">fx offered no options</p>
+          <p className="mr-auto text-[11px] text-muted-foreground">{tr("fx offered no options")}</p>
         )}
         {req.options.map((opt) => {
           const isReject = opt.kind?.startsWith("reject") ?? false;
@@ -9998,7 +11570,7 @@ function FxPermissionCard({
               disabled={submitting !== null || (opencode && opencodePermissionOptionBlocked(opt.optionId, reason))}
               title={opencode && opencodePermissionOptionBlocked(opt.optionId, reason) ? OPENCODE_REASON_ALLOW_HINT : undefined}
             >
-              {submitting === opt.optionId ? "Sending…" : opt.name}
+              {submitting === opt.optionId ? t("Sending…") : opt.name}
             </Button>
           );
         })}
@@ -10011,7 +11583,7 @@ function FxPermissionCard({
             variant="outline"
             disabled={submitting !== null}
           >
-            {submitting === FX_DISMISS_SUBMIT_KEY ? "Dismissing…" : "Dismiss (reject)"}
+            {submitting === FX_DISMISS_SUBMIT_KEY ? tr("Dismissing…") : tr("Dismiss (reject)")}
           </Button>
         )}
       </div>

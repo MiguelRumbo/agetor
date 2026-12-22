@@ -16,9 +16,9 @@
 //   - headless: there's no dialog, so a stored "off" is ignored (D6).
 //
 // The confirm must resolve BEFORE any agent host starts (`ensureDisclaimedServer()`
-// in index.ts, P5): the switch is ON the whole time, so a tmux server started
+// in index.ts, P5): the switch is ON the whole time, so a process started
 // during the wait would be disclaimed anyway, and the answer only affects spawns
-// made after it. Nothing here restarts a live tmux server; turning the switch
+// made after it. Nothing here restarts a live agent host; turning the switch
 // off affects future spawns only.
 
 import {
@@ -28,9 +28,10 @@ import {
 } from "./disclaim.ts";
 
 export interface DisclaimSwitchDeps {
-  /** Raw stored `disclaimSpawnedAgents` value, or null when never set. */
-  readPref(): string | null;
-  writePref(v: string): void;
+  /** Raw stored `disclaimSpawnedAgents` value, or null when never set. A
+   *  rejection counts as an unreadable preference (the switch stays on). */
+  readPref(): string | null | Promise<string | null>;
+  writePref(v: string): void | Promise<void>;
   /** App only: ask the user whether to keep isolation off. `true` = "Keep it
    *  off"; `false` = "Turn it back on" (also the default / cancel result). */
   confirmKeepOff?: () => boolean | Promise<boolean>;
@@ -56,7 +57,7 @@ export async function initDisclaimSwitch(
 
   let stored: string | null;
   try {
-    stored = deps.readPref();
+    stored = await deps.readPref();
   } catch (err) {
     // An unreadable preference can't request "off"; stay on.
     deps.log(
@@ -99,7 +100,7 @@ export async function initDisclaimSwitch(
   }
   // "Turn it back on": persist it so the next launch doesn't ask again.
   try {
-    deps.writePref("true");
+    await deps.writePref("true");
   } catch (err) {
     deps.log(
       `[agetor] couldn't store ${DISCLAIM_PREF_KEY}=true (${errMessage(err)}) — isolation is on for this launch`,

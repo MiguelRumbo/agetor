@@ -261,11 +261,13 @@ export const ISSUE_PROMPT_INLINE_MAX_BYTES = 32_768;
  * so the agent can read the full thread regardless of the prompt's inline
  * cap or a capped harness's argv limit.
  *
- * `commentsError` (see `GitHubIssueThreadResult`) — set when the comment
- * thread couldn't be fetched (e.g. GitLab's 401-to-anonymous-`/notes`
- * reality, see `getGitLabIssueThread`) — replaces the metadata bullet and the
- * whole `## Comments` section with an honest "not fetched" note instead of
- * claiming the issue has zero comments.
+ *  `commentsError` (see `GitHubIssueThreadResult`) — set when the comment
+ *  thread couldn't be fully fetched (e.g. GitLab's 401-to-anonymous-`/notes`
+ *  reality, see `getGitLabIssueThread`) — without comments replaces the
+ *  metadata bullet and the whole `## Comments` section with an honest "not
+ *  fetched" note instead of claiming the issue has zero comments. With some
+ *  comments already loaded (a later page failed) the loaded comments are kept
+ *  and the thread is marked partial instead.
  */
 export function renderIssueThreadMarkdown(t: {
   repo: string;
@@ -275,6 +277,7 @@ export function renderIssueThreadMarkdown(t: {
   commentsError?: string | null;
 }): string {
   const { repo, item, comments, truncated, commentsError } = t;
+  const partial = Boolean(commentsError) && comments.length > 0;
   const lines: string[] = [];
   lines.push(`# Issue #${item.number}: ${item.title}`);
   lines.push("");
@@ -287,14 +290,21 @@ export function renderIssueThreadMarkdown(t: {
   lines.push(`- Labels: ${item.labels.length ? item.labels.map((l) => l.name).join(", ") : "(none)"}`);
   lines.push(`- Created: ${item.createdAt}`);
   lines.push(`- Updated: ${item.updatedAt}`);
-  lines.push(commentsError ? `- Comments: not fetched — ${agentFacingCommentsError(commentsError)}` : `- Comments: ${comments.length}`);
-  if (truncated) lines.push(`- Thread truncated at the fetch cap`);
+  lines.push(
+    commentsError
+      ? partial
+        ? `- Comments: ${comments.length} (partial — ${agentFacingCommentsError(commentsError)})`
+        : `- Comments: not fetched — ${agentFacingCommentsError(commentsError)}`
+      : `- Comments: ${comments.length}`,
+  );
+  if (partial) lines.push(`- Thread partial — some comments could not be fetched`);
+  else if (truncated && !commentsError) lines.push(`- Thread truncated at the fetch cap`);
   lines.push("");
   lines.push(`## Description`);
   lines.push("");
   lines.push(item.body.trim() ? item.body : "_(no description)_");
   lines.push("");
-  if (commentsError) {
+  if (commentsError && !partial) {
     lines.push(`## Comments`);
     lines.push("");
     lines.push(`_(comments were not fetched: ${agentFacingCommentsError(commentsError)})_`);
@@ -305,6 +315,10 @@ export function renderIssueThreadMarkdown(t: {
       lines.push(`### @${c.author?.login ?? "unknown"} — ${c.createdAt} — ${c.htmlUrl}`);
       lines.push("");
       lines.push(c.body);
+    }
+    if (partial) {
+      lines.push("");
+      lines.push(`_(thread is partial — some comments could not be fetched: ${agentFacingCommentsError(commentsError ?? "")})_`);
     }
   }
   return lines.join("\n");
@@ -331,8 +345,9 @@ const SNAPSHOT_PARAGRAPH_PREFIX = "The complete thread snapshot";
  * testable unit.
  *
  * `commentsError` (additive 4th param, mirrors `GitHubIssueThreadResult`) —
- * when set, the comments phrase becomes "(comments were not fetched)" instead
- * of claiming "all 0 comments" are in the snapshot.
+ * with no comments loaded the phrase becomes "(comments were not fetched)";
+ * with some comments loaded it becomes "(partial — some comments could not be
+ * fetched)" instead of claiming the whole thread is in the snapshot.
  */
 /** `commentsError` as written for the human (dialog/form/CLI) ends with UI navigation
  *  advice — "add a token for <host> in Settings → Git host tokens (the configured
@@ -352,9 +367,12 @@ export function snapshotParagraph(
   truncated: boolean,
   commentsError?: string | null,
 ): string {
-  const commentsPhrase = commentsError
-    ? "issue body (comments were not fetched)"
-    : `issue body + all ${commentCount} comments${truncated ? ", truncated at the fetch cap" : ""}`;
+  const partial = Boolean(commentsError) && commentCount > 0;
+  const commentsPhrase = partial
+    ? `issue body + ${commentCount} comments (partial — some comments could not be fetched)`
+    : commentsError
+      ? "issue body (comments were not fetched)"
+      : `issue body + all ${commentCount} comments${truncated ? ", truncated at the fetch cap" : ""}`;
   return `${SNAPSHOT_PARAGRAPH_PREFIX} (${commentsPhrase}) is saved as `
     + `\`${ISSUE_SNAPSHOT_FILENAME(n)}\`, listed under "Referenced files/folders" below — `
     + "read it if the inline excerpt is cut short.";
@@ -390,15 +408,32 @@ function truncateToUtf8ByteBudget(s: string, maxBytes: number): string {
  */
 export function buildIssueTaskPrompt(
   t: GitHubIssueThreadResult & { snapshotAttached: boolean },
-  opts?: { inlineMaxBytes?: number },
+  opts?: {
+    inlineMaxBytes?: number;
+    /** Sent as a message to a task the user already has, whose working
+     *  directory holds its own work: the local clone of the issue's repository. */
+    existingTaskRepoPath?: string | null;
+  },
 ): { prompt: string; inlinedComments: number } {
   const { repo, item, comments, truncated, refetchCommand, snapshotAttached, commentsError } = t;
+  const partial = Boolean(commentsError) && comments.length > 0;
   const number = item.number;
   const provider = parseIssueUrl(item.htmlUrl)?.provider ?? "github";
   const inlineMaxBytes = opts?.inlineMaxBytes ?? ISSUE_PROMPT_INLINE_MAX_BYTES;
+  // Where the rest of a cut thread is: the snapshot file when one rides the
+  // task, else the issue itself (a message carries no file).
+  const restIn = snapshotAttached
+    ? "see the snapshot file"
+    : refetchCommand ? `run \`${refetchCommand}\` or open ${item.htmlUrl}` : `open ${item.htmlUrl}`;
 
   const paragraphs: string[] = [];
   paragraphs.push(`Work on ${repo} issue #${number} — "${item.title}" (${item.htmlUrl}).`);
+  if (opts?.existingTaskRepoPath) {
+    paragraphs.push(
+      `This issue is new to this conversation: your working directory may be on other work, and may not be a checkout of ${repo} at all (its local clone is \`${opts.existingTaskRepoPath}\`). `
+        + "Never stash, reset or discard work in progress there; if the issue needs a clean branch, make the change in a separate worktree (`git worktree add`) and say where it is.",
+    );
+  }
   paragraphs.push(
     "Investigate the issue and its comment thread, locate the relevant code, and reproduce it — "
       + "with a failing test or by following the reported steps — before changing anything.",
@@ -429,7 +464,7 @@ export function buildIssueTaskPrompt(
   const hasBody = item.body.trim().length > 0;
   let bodyForPrompt: string;
   if (hasBody && encoder.encode(item.body).length > halfBudget) {
-    bodyForPrompt = `${truncateToUtf8ByteBudget(item.body, halfBudget)}\n\n_(description truncated — see the snapshot file)_`;
+    bodyForPrompt = `${truncateToUtf8ByteBudget(item.body, halfBudget)}\n\n_(description truncated — ${restIn})_`;
   } else {
     bodyForPrompt = hasBody ? item.body : "_(no description)_";
   }
@@ -439,7 +474,11 @@ export function buildIssueTaskPrompt(
     `Author: ${item.author ? `@${item.author.login}` : "unknown"}`,
     `Labels: ${item.labels.length ? item.labels.map((l) => l.name).join(", ") : "(none)"}`,
     `Opened: ${item.createdAt}`,
-    commentsError ? `Comments: not fetched — ${agentFacingCommentsError(commentsError)}` : `${comments.length} comments`,
+    commentsError
+      ? partial
+        ? `Comments: ${comments.length} (partial — ${agentFacingCommentsError(commentsError)})`
+        : `Comments: not fetched — ${agentFacingCommentsError(commentsError)}`
+      : `${comments.length} comments`,
   ];
   paragraphs.push(
     [
@@ -456,12 +495,12 @@ export function buildIssueTaskPrompt(
   // against the FULL prompt built so far, not just the thread section) stays
   // under budget. Omitted entirely for a thread with nothing to show (no
   // comments and nothing was cut off by the fetch cap) rather than emitting
-  // a bare "## Thread" heading with nothing under it — and omitted
-  // unconditionally when `commentsError` is set (the metadata line above
-  // already says why; `comments`/`truncated` are `[]`/`false` in that case
-  // anyway, so this guard is defense-in-depth, not load-bearing).
+  // a bare "## Thread" heading with nothing under it. A thread whose later
+  // page failed keeps the comments that did load and gets a partial warning;
+  // only a thread with no comments at all is omitted (the metadata line above
+  // says it was not fetched).
   let inlinedComments = 0;
-  if (!commentsError && (comments.length > 0 || truncated)) {
+  if ((!commentsError || partial) && (comments.length > 0 || truncated)) {
     const base = paragraphs.join("\n\n");
     const threadLines: string[] = ["## Thread"];
     for (const c of comments) {
@@ -475,9 +514,11 @@ export function buildIssueTaskPrompt(
     let threadSection = threadLines.join("\n\n");
     const remaining = comments.length - inlinedComments;
     if (remaining > 0) {
-      threadSection += `\n\n_(… ${remaining} more comments — see the snapshot file)_`;
+      threadSection += `\n\n_(… ${remaining} more comments — ${restIn})_`;
     }
-    if (truncated) {
+    if (partial) {
+      threadSection += `\n\n_(thread is partial — some comments could not be fetched)_`;
+    } else if (truncated && !commentsError) {
       threadSection += `\n\n_(thread truncated at the fetch cap)_`;
     }
     paragraphs.push(threadSection);

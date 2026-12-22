@@ -1,8 +1,10 @@
 import pkg from "../../package.json" with { type: "json" };
-import { CLI_TOKEN, formatHostForUrl, getApiPort, resolveApiHost } from "./api-config.ts";
-import { db, dataDir, subagents, preferences } from "./db.ts";
+import { API_TOKEN, CLI_TOKEN, formatHostForUrl, getApiPort, resolveApiHost } from "./api-config.ts";
+import { dataDir } from "./db-path.ts";
+import { disposeSdkSessions } from "./claude-sdk-driver.ts";
 import {
   freezeLaunches,
+  keepAwakeWorkActive,
   launchesInFlight,
   startOpencodeServerDriver,
   stopIdleOpencodeServersOnRealStop,
@@ -10,9 +12,11 @@ import {
   reconcileHarnessFailover,
   reconcileOrphans,
   reconcilePendingHarnessSwaps,
+  releaseBootLimitSettlements,
   rearmFxAutoResumes,
-  reapIdleSessions,
   stopFxAutoResumeTimers,
+  subscribeGlobal,
+  subscribeKeepAwakeActivity,
   waitForLaunchesToSettle,
 } from "./orchestrator.ts";
 import { stopAllAutoRetryTimers } from "./harness-failover.ts";
@@ -20,13 +24,18 @@ import { initPipelineRunner, reconcilePipelineRuns } from "./pipeline-runner.ts"
 import { adoptOpencodeServers } from "./opencode-server.ts";
 import { startLagMonitor, stopLagMonitor } from "./event-loop-lag.ts";
 import { scheduleRetention, stopRetentionTimers } from "./retention.ts";
-import { ensureDisclaimedServer } from "./tmux-resolution.ts";
+import { requestPreviewTwinSweep } from "./preview-twins.ts";
 import { DISCLAIM_PREF_KEY } from "./disclaim.ts";
 import { initDisclaimSwitch } from "./disclaim-switch.ts";
-import { startApiServer, attachedClientCount } from "./server.ts";
+import { initKeepAwake, stopKeepAwake } from "./keep-awake.ts";
+import { KEEP_AWAKE_PREF, parseKeepAwakePreference } from "../shared/keep-awake.ts";
+import { startApiServer, attachedClientCount, closeDictation } from "./server.ts";
 import { rehydratePath } from "./login-path.ts";
 import { refreshAllModels, startPeriodicDiscovery } from "./model-discovery.ts";
 import { reapLiveFxProcs } from "./fx-acp.ts";
+import { applyQuitTasks, drainQuitCore, QUIT_LEGACY_MAX_MS, QUIT_STOP_ALL_MAX_MS } from "./quit-tasks.ts";
+import { QUIT_CLAUDE_EXT_MS } from "./quit-budget.ts";
+import { claudeExtRecoverAtBoot, claudeExtSettled, claudeExtWorking } from "./claude-ext/index.ts";
 import {
   writeCoreCreds,
   removeCoreCreds,
@@ -35,13 +44,20 @@ import {
 } from "./core-creds.ts";
 import { daemonLog } from "./daemon-log.ts";
 import { bootReadySignal } from "./boot-gate.ts";
+import { startTasksChangedPush } from "./task-change-push.ts";
+import { installCoreLog, registerLogSecret } from "./core-log.ts";
+import { preferences, runs, setTaskDecorations, subagents } from "./db-async.ts";
+import { awaitDbReady, type QuitDrainDeps } from "./boot-db.ts";
+import { countPendingForTask, pendingCountsByTask, preloadPipelineParents } from "./interactions.ts";
+import { countTerminals, terminalCountsByTask } from "./terminals.ts";
 import { CORE_EXIT_PARK, HANDOFF_LAUNCH_SETTLE_MS, launchedBy, resolveIdleTimeoutMs } from "./daemon-mode.ts";
+import { startRemoteGateway, type RemoteGateway } from "./remote/gateway.ts";
 import {
   installHeadlessNotifications,
   shouldPostHeadlessNotifications,
   type HeadlessNotificationSink,
 } from "./headless-notifications.ts";
-import { SESSION_REAP_SWEEP_MS, USAGE_POLL_SWEEP_MS } from "../shared/types.ts";
+import { USAGE_POLL_SWEEP_MS } from "../shared/types.ts";
 import { pollAllUsage } from "./usage/poller.ts";
 import { resumeIncompleteImports } from "./claude-session-import.ts";
 import { resumeIncompleteOpencodeImports } from "./opencode-session-import.ts";
@@ -76,8 +92,8 @@ const IDLE_CHECK_MS = 30_000;
  *  `AGETOR_TRACK_SUBAGENTS=0` is set are no-op stubs nothing will ever flip
  *  to `completed`. Without a ceiling either one pins the daemon alive
  *  forever. Past this ceiling the daemon may idle-exit exactly as it did
- *  before this feature existed: the detached tmux session survives the exit,
- *  and the next boot's `reconcileOrphans` reattaches or orphans it. */
+ *  before this feature existed: the agent's host survives the exit, and the
+ *  next boot's `reconcileOrphans` reattaches or orphans it. */
 const SUBAGENT_HOLD_MAX_MS = 6 * 60 * 60 * 1000; // 6h
 
 /** Set once a swallowed `hasRunningWork` error has been logged, so a
@@ -86,15 +102,9 @@ const SUBAGENT_HOLD_MAX_MS = 6 * 60 * 60 * 1000; // 6h
  *  diagnosable from the single line it did emit. */
 let loggedHasRunningWorkError = false;
 
-function hasRunningRuns(): boolean {
+async function hasRunningRuns(): Promise<boolean> {
   try {
-    return (
-      db
-        .query<{ one: number }, []>(
-          "SELECT 1 AS one FROM runs WHERE status = 'running' LIMIT 1",
-        )
-        .get() != null
-    );
+    return (await runs.runningTasks()).length > 0;
   } catch {
     return false;
   }
@@ -102,11 +112,14 @@ function hasRunningRuns(): boolean {
 
 /** Daemon-wide "is anything still working?" — running runs OR running
  *  background agents/workflows (subagent rows started within
- *  `SUBAGENT_HOLD_MAX_MS`). Exported for tests. */
-export function hasRunningWork(): boolean {
-  if (hasRunningRuns()) return true;
+ *  `SUBAGENT_HOLD_MAX_MS`) OR the Claude extensions manager's work (a change,
+ *  a `claude` command, a request to a session, or an open sign-in, which ends
+ *  by its own ten-minute limit). Exported for tests. */
+export async function hasRunningWork(): Promise<boolean> {
+  if (claudeExtWorking()) return true;
+  if (await hasRunningRuns()) return true;
   try {
-    return subagents.hasAnyRunning(Date.now() - SUBAGENT_HOLD_MAX_MS);
+    return await subagents.hasAnyRunning(Date.now() - SUBAGENT_HOLD_MAX_MS);
   } catch (err) {
     if (!loggedHasRunningWorkError) {
       loggedHasRunningWorkError = true;
@@ -118,8 +131,54 @@ export function hasRunningWork(): boolean {
   }
 }
 
+/** What `endAgentsOnShutdown` calls: the quit choice, the OpenCode detach and the close of the agent sessions. */
+export interface ShutdownAgentsDeps {
+  applyTasks(choice: "stop" | "keep"): Promise<unknown>;
+  detachOpencode(): void;
+  disposeSessions(): void;
+  log(msg: string): void;
+}
+
+const realShutdownAgentsDeps: ShutdownAgentsDeps = {
+  applyTasks: (choice) => applyQuitTasks(choice),
+  detachOpencode: () => stopOpencodeServerDriver(),
+  disposeSessions: () => disposeSdkSessions(),
+  log: (msg) => daemonLog(msg),
+};
+
+/**
+ * The agents' part of the shutdown. A keep detaches the OpenCode driver at once (the servers and their turns live on for the
+ * next core), applies "keep" and closes the sessions. `--stop-tasks` applies "stop" FIRST and detaches the driver after it:
+ * a server run stopped while its driver is detached cannot settle, and Stop all would wait out its whole window for it.
+ * Never rejects; the sessions are closed last either way, so the stop still has its connections.
+ */
+export function endAgentsOnShutdown(stopTasks: boolean, deps: ShutdownAgentsDeps = realShutdownAgentsDeps): Promise<void> {
+  const detach = (): void => {
+    try {
+      deps.detachOpencode();
+    } catch (err) {
+      deps.log(`detaching the OpenCode driver failed: ${String(err)}`);
+    }
+  };
+  if (!stopTasks) detach();
+  return deps
+    .applyTasks(stopTasks ? "stop" : "keep")
+    .then(
+      () => undefined,
+      (err: unknown) => deps.log(`applying the choice about the tasks failed: ${String(err)}`),
+    )
+    .finally(() => {
+      if (stopTasks) detach();
+      deps.disposeSessions();
+    });
+}
+
 let shuttingDown = false;
 let handingOff = false;
+/** Upper bound on waiting for `freezeLaunches`' backlog writes at shutdown. */
+const SHUTDOWN_FREEZE_WAIT_MS = 3_000;
+/** The shutdown of `agetor daemon stop --stop-tasks` also waits for Stop all (its own bound, `QUIT_STOP_ALL_MAX_MS`, plus the old sessions). */
+const SHUTDOWN_STOP_TASKS_WAIT_MS = QUIT_STOP_ALL_MAX_MS + QUIT_LEGACY_MAX_MS;
 
 /**
  * The app asked for the port (`/daemon/shutdown {mode:"handoff"}`). Exiting
@@ -135,7 +194,10 @@ let handingOff = false;
 async function handOffPort(reason: string, code: number): Promise<void> {
   if (handingOff || shuttingDown) return;
   handingOff = true;
-  freezeLaunches();
+  // No edit of the Claude extensions manager starts now; one under way ends meanwhile (the launch wait below is longer). The
+  // shutdown waits for the same end, so the port is still free within the app's wait for it.
+  void claudeExtSettled(QUIT_CLAUDE_EXT_MS);
+  await freezeLaunches();
   const pending = launchesInFlight();
   if (pending > 0) {
     daemonLog(`handoff requested — waiting for ${pending} agent launch(es) to settle`);
@@ -152,18 +214,39 @@ async function handOffPort(reason: string, code: number): Promise<void> {
  *  lost the port to a live core, or got a signal mid-boot) must not delete the
  *  winner's creds on its way out. */
 let ownsCreds = false;
-function shutdown(reason: string, code = 0, opts: { realStop?: boolean } = {}): void {
-  if (shuttingDown) return;
+/** The Companion gateway of this core (null until started, and with the Companion compiled out it is a no-op object). */
+let remoteGateway: RemoteGateway | null = null;
+/** Set while a shutdown that keeps the tasks is running and a later `--stop-tasks` request asked for the stronger choice (S46). */
+let upgradeToStopTasks: Promise<void> | null = null;
+/** True once the running shutdown decided to stop the tasks. */
+let shutdownStopsTasks = false;
+function shutdown(reason: string, code = 0, opts: { realStop?: boolean; stopTasks?: boolean } = {}): void {
+  if (shuttingDown) {
+    // A second request while a shutdown that keeps the tasks is running: the stronger choice wins, as in the app's quit
+    // (`createQuitAgents`). The first sequence waits for it before the process exits (`drainAfterLateStop`).
+    if (opts.stopTasks === true && !shutdownStopsTasks && !upgradeToStopTasks) {
+      shutdownStopsTasks = true;
+      daemonLog(`shutdown already running (${reason}): the request to stop the tasks is applied too`);
+      upgradeToStopTasks = realShutdownAgentsDeps
+        .applyTasks("stop")
+        .then(() => undefined, (err: unknown) => daemonLog(`applying the choice about the tasks failed: ${String(err)}`));
+    }
+    return;
+  }
   shuttingDown = true;
+  shutdownStopsTasks = opts.stopTasks === true;
   daemonLog(`shutting down (${reason})`);
   // Take no new work, and keep the follow-ups queued in memory (they would die
   // with the process) in their tasks' backlog trays. Idempotent: a handoff
-  // already froze before its launch wait.
-  try {
-    freezeLaunches();
-  } catch (err) {
+  // already froze before its launch wait. The freeze stops taking work at the
+  // call; its backlog writes are database hops, awaited (bounded) below before
+  // the database worker is closed.
+  const freezing = freezeLaunches().catch((err: unknown) => {
     daemonLog(`freezing launches failed: ${String(err)}`);
-  }
+  });
+  // An edit of the Claude extensions manager under way gets to its end (bounded; a hand-off started it already), and no new one
+  // starts. It runs beside the steps below, so it adds at most what is left of it after their own wait.
+  const extSettled = claudeExtSettled(QUIT_CLAUDE_EXT_MS);
   // fx-acp.ts's own SIGINT/SIGTERM/SIGHUP handlers always reap `fx acp`
   // children but only call `process.exit` themselves when they're the sole
   // listener for that signal — since this module registers its own
@@ -173,6 +256,9 @@ function shutdown(reason: string, code = 0, opts: { realStop?: boolean } = {}): 
   // reaping any live fx children — do it explicitly, before the rest of
   // teardown, rather than relying on fx-acp's handler to have done it.
   reapLiveFxProcs();
+  // The Companion: sessions end and the relay link closes first, so a phone is never left on a half-closed core (its mailbox is free for
+  // the app, or the next core, to take). Fire-and-forget: it is synchronous in effect, and the shutdown below is bounded anyway.
+  void remoteGateway?.stop().catch(() => undefined);
   // Same reasoning for the auto-resume engine's in-memory timers (Phase 8
   // review #7): `fxAutoResumeTimers` entries are `.unref()`'d so they never
   // block a clean exit on their own, but stopping them explicitly here keeps
@@ -189,6 +275,9 @@ function shutdown(reason: string, code = 0, opts: { realStop?: boolean } = {}): 
   // the lag sampler. Trimmed rows stay trimmed, the next boot resumes.
   stopRetentionTimers();
   stopLagMonitor();
+  // Release the sleep assertion now; the helper self-terminates too, but this
+  // is the prompt path (a handoff's next core arms its own).
+  stopKeepAwake();
   // A real stop (`agetor daemon stop`, the CLI daemon's idle exit) also stops the
   // OpenCode servers nothing is using; a hand-over to the app does not. Before
   // the driver is stopped: its turns and probe results say what is in use.
@@ -199,9 +288,16 @@ function shutdown(reason: string, code = 0, opts: { realStop?: boolean } = {}): 
       daemonLog(`stopping idle OpenCode servers failed: ${String(err)}`);
     }
   }
-  // OpenCode: detach the turns and close the hub streams. The servers and their
-  // turns live on in their own tmux sessions for the next core (a handoff is not a quit).
-  stopOpencodeServerDriver();
+  // OpenCode: the turns detach and the hub streams close inside `endAgentsOnShutdown` below (the servers and their turns live
+  // on in their own processes for the next core; a handoff is not a quit).
+  // The agents. A stop keeps them by default: only the connections to the agent hosts close, every agent goes on in its host,
+  // and what an earlier version left in terminal sessions is kept for the next core to follow (§7.5). `agetor daemon stop
+  // --stop-tasks` also stops the tasks: every task is stopped, `stop` goes to every host of this data folder (2 s) and the old
+  // sessions are ended (verified, never by name). The sessions are closed after, so the stop still has its connections.
+  const endingTasks = endAgentsOnShutdown(opts.stopTasks === true);
+  // Voice dictation: model downloads stop (their `.partial` files stay), then the helper closes. Awaited with the agents' choice
+  // above, inside the same bound, before the process exits.
+  const closingDictation = closeDictation().catch(() => undefined);
   // Remove the creds file only when it is still ours: the pid check also
   // covers a successor (the app taking over) that already rewrote it.
   if (ownsCreds && readCoreCreds(dataDir)?.pid === process.pid) {
@@ -211,10 +307,50 @@ function shutdown(reason: string, code = 0, opts: { realStop?: boolean } = {}): 
       /* best-effort */
     }
   }
-  process.exit(code);
+  // Last: drain core.log and close the db worker before the exit, bounded so a
+  // stuck worker can never hold the shutdown. `process.exit` is the only way out.
+  // The freeze's backlog writes land first (bounded too).
+  void Promise.race([
+    Promise.all([freezing, endingTasks, closingDictation]),
+    Bun.sleep(opts.stopTasks === true ? SHUTDOWN_STOP_TASKS_WAIT_MS : SHUTDOWN_FREEZE_WAIT_MS),
+  ])
+    .then(() => extSettled)
+    .then(() => drainAfterLateStop(() => upgradeToStopTasks))
+    .finally(() => process.exit(code));
+}
+
+/**
+ * The tail of a shutdown: wait for the "stop the tasks" a later request added, then drain. One that arrives during the
+ * drain is waited for too (`drainQuitCore`), so the exit does not cut it off (S46).
+ */
+export function drainAfterLateStop(upgrade: () => Promise<void> | null, waitMs = SHUTDOWN_STOP_TASKS_WAIT_MS, drain: QuitDrainDeps = {}): Promise<void> {
+  const lateStop = async (): Promise<void> => {
+    const stopping = upgrade();
+    if (!stopping) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bound = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, waitMs);
+    });
+    await Promise.race([stopping, bound]).finally(() => clearTimeout(timer));
+  };
+  return lateStop().then(() => drainQuitCore(lateStop, drain));
 }
 
 export async function runDaemon(): Promise<void> {
+  // First thing in the process body (importing this module from the CLI must
+  // not tee the console or open a log): console output from here on lands in
+  // <dataDir>/logs/core.log. The tokens are registered so no line carries them.
+  installCoreLog();
+  registerLogSecret(API_TOKEN);
+  registerLogSecret(CLI_TOKEN);
+  // Worker-mode Task results carry the same badge counts the main-thread
+  // connection computes (lazy: these registries live in other modules).
+  setTaskDecorations({
+    countPendingForTask: (taskId) => countPendingForTask(taskId),
+    countTerminals: (taskId) => countTerminals(taskId),
+    pendingCountsByTask: () => pendingCountsByTask(),
+    terminalCountsByTask: () => terminalCountsByTask(),
+  });
   process.env.AGETOR_HEADLESS = "1";
   const mode = launchedBy();
   const isLoginItem = mode === "login-item";
@@ -241,7 +377,7 @@ export async function runDaemon(): Promise<void> {
   }
 
   // Same PATH hydration + orphan reconciliation the app does at boot, so the
-  // daemon can find claude/codex/tmux and doesn't leave stale "running" cards.
+  // daemon can find claude/codex and doesn't leave stale "running" cards.
   // Same order as index.ts's desktop boot path (boot-gate.ts): bind, then
   // restore, then `markBootReady()`. Routes wait on the ready signal, so the
   // API never serves `/tasks`/`/runs` while a `status='running'` row from a
@@ -249,7 +385,7 @@ export async function runDaemon(): Promise<void> {
   // underneath it (boot reconciliation, step 5 in
   // docs/architecture/task-lifecycle.md). A restore throw is logged and ends
   // the process with exit 1 — no swallow.
-  rehydratePath();
+  await rehydratePath();
   // Event-loop lag monitor (docs/plans/non-blocking-session-restore.md, decision
   // C): one `.unref()`'d sampler that names whatever held the single main thread
   // for >= 1 s (a labelled `beginLagLabel` span, else a bare "no label" warning).
@@ -300,9 +436,9 @@ export async function runDaemon(): Promise<void> {
       // can take the port from a core that is still booting) waits for the
       // boot restore below.
       ready: bootReady,
-      onShutdownRequest: (request) => {
+      onShutdownRequest: (request, shutdownOpts) => {
         const reason = `shutdown request (${request})`;
-        if (request !== "handoff") return shutdown(reason, 0, { realStop: true });
+        if (request !== "handoff") return shutdown(reason, 0, { realStop: true, stopTasks: shutdownOpts?.stopTasks === true });
         void handOffPort(reason, isLoginItem ? CORE_EXIT_PARK : 0);
       },
     });
@@ -348,14 +484,31 @@ export async function runDaemon(): Promise<void> {
   );
   ownsCreds = true;
 
+  // The notification policy goes in first of all that follows (§3.3): the boot replay of the agent hosts settles runs and
+  // raises "done", "needs input" and "limit" events, and a policy installed after it would never see them. Installed only
+  // after the bind (a core that loses the port must not post), and before the database is ready: it reads task rows
+  // only when an event arrives, and a row it cannot read posts nothing.
+  let headlessPolicy: ReturnType<typeof installHeadlessNotifications>["policy"] | undefined;
+  if (notifications) {
+    try {
+      const installed = installHeadlessNotifications();
+      notificationSink = installed.sink;
+      headlessPolicy = installed.policy;
+    } catch (err) {
+      daemonLog(`headless notifications unavailable: ${(err as Error)?.message ?? String(err)}`);
+    }
+  }
+
+  // The db worker opens the database and runs migrations while the rest of
+  // boot proceeds; the gate stays shut until it is ready. /health and /info
+  // answer meanwhile. A failure is logged and retried, never skipped.
+  const dbBoot = awaitDbReady({ isStopped: () => shuttingDown });
+
   // A restore that throws must not leave a bound server whose routes wait on a
   // ready signal that never comes.
   try {
-    // Must run before reconcileOrphans(): reconciliation issues `has-session`
-    // probes against agetor's tmux socket, and the first tmux command to
-    // touch a socket auto-starts its server — un-disclaimed, if this didn't
-    // run first — leaving every session that server ever hosts un-disclaimed
-    // too.
+    // Boot starts nothing in a terminal multiplexer (C6): the sessions an earlier version left are followed from the process
+    // table and their files (`legacy-tmux/`).
     //
     // The disclaim switch is decided first (docs/plans/master-token-agent-read.md
     // P4/P5, D6): headless has no dialog, so the switch is always on and a stored
@@ -366,7 +519,6 @@ export async function runDaemon(): Promise<void> {
       writePref: (v) => preferences.set(DISCLAIM_PREF_KEY, v),
       log: daemonLog,
     });
-    await ensureDisclaimedServer();
     // Same ordering as index.ts's desktop boot path: wire the pipeline runner
     // to the global lifecycle stream before reconcileOrphans() so a step
     // task's boot-time orphan→ready transition reaches it too.
@@ -374,6 +526,12 @@ export async function runDaemon(): Promise<void> {
     // Adopt the OpenCode servers a previous core left running before the
     // reconcile reattaches `server=agetor` runs to them (index.ts has the same step).
     await adoptOpencodeServers();
+    // Before the first reconcile query, and so before the gate opens.
+    if (!(await dbBoot)) return;
+    // An edit of a server the last core left halfway is finished beside the boot: a reconcile that starts Claude waits for it
+    // in the launch hold, and the gate does not.
+    void claudeExtRecoverAtBoot();
+    await preloadPipelineParents();
     await reconcileOrphans();
     // M16: same ordering as index.ts's desktop boot path — reconcile every
     // pipeline parent left mid-flight by a prior crash/restart right after
@@ -409,27 +567,6 @@ export async function runDaemon(): Promise<void> {
   void refreshAllModels();
   startPeriodicDiscovery();
 
-  // Idle-session reaper (docs/plans/reduce-cpu-and-memory.md §3.1, T4):
-  // mirrors index.ts's wiring so the headless daemon doesn't accumulate the
-  // same idle claude REPLs the desktop app now reaps. A 30s delay before the
-  // first sweep lets `reconcileOrphans` above finish reattaching live
-  // sessions first. Both timers are `.unref()`'d — like the idle-shutdown
-  // timer below, a reap timer must never be what keeps this process alive;
-  // the daemon's own idle-shutdown path (and its resulting `process.exit`)
-  // has to remain reachable regardless of these firing.
-  const reapPostBootTimer = setTimeout(() => {
-    reapIdleSessions().catch((err) => {
-      daemonLog(`idle-session reap (post-boot) failed: ${(err as Error)?.message ?? String(err)}`);
-    });
-  }, 30_000);
-  reapPostBootTimer.unref();
-  const reapIntervalTimer = setInterval(() => {
-    reapIdleSessions().catch((err) => {
-      daemonLog(`idle-session reap (interval) failed: ${(err as Error)?.message ?? String(err)}`);
-    });
-  }, SESSION_REAP_SWEEP_MS);
-  reapIntervalTimer.unref();
-
   // Per-harness usage poller (docs/plans/harness-usage-tracker.md §7): mirrors
   // index.ts's wiring so the headless daemon also keeps quota snapshots fresh.
   // Both timers are `.unref()`'d — usage polling stops the moment the daemon
@@ -449,8 +586,42 @@ export async function runDaemon(): Promise<void> {
 
 
 
+  // Keep the computer awake while this core has agent work (Settings →
+  // General → Power; src/bun/keep-awake.ts). A headless core — the login-item
+  // background host above all — can run for days, so it holds the assertion
+  // only while a run or launch is live, never merely because the core exists.
+  // The preference is read each boot; `PUT /preferences/keepAwake` re-applies
+  // a change without one. A failed read keeps the default (on). Set up before
+  // the gate opens, so the preference route always finds a live controller.
+  let keepAwakePref: string | null = null;
+  try {
+    keepAwakePref = await preferences.get(KEEP_AWAKE_PREF);
+  } catch (err) {
+    daemonLog(`couldn't read ${KEEP_AWAKE_PREF}, using the default: ${String(err)}`);
+  }
+  initKeepAwake({
+    role: "headless",
+    pref: keepAwakePref,
+    isActive: () => keepAwakeWorkActive(),
+    subscribe: (onChange) => {
+      const offGlobal = subscribeGlobal(() => onChange());
+      const offActivity = subscribeKeepAwakeActivity(() => onChange());
+      return () => {
+        offGlobal();
+        offActivity();
+      };
+    },
+    log: daemonLog,
+  });
+
   // The boot restore is done: let the routes through.
   markBootReady();
+  // A usage limit the boot replay of an agent host's log found: its account switch runs now, not before the routes opened.
+  releaseBootLimitSettlements();
+
+  // Task-list push: one throttled `tasks-changed` event per task revision or
+  // decoration change on the global SSE stream (task-change-push.ts).
+  startTasksChangedPush();
 
   // Complete (or visibly block) harness-stack swaps a restart interrupted.
   // After the gate: a completion mirrors config and copies a transcript,
@@ -500,31 +671,46 @@ export async function runDaemon(): Promise<void> {
   // up and restore/seed work has settled), then every 24 h; each fire reads the
   // preference fresh. Also re-armed on demand by `PUT /preferences/...`.
   scheduleRetention();
+  // Trim the preview-twin cache to its cap (fire-and-forget; never blocks boot).
+  requestPreviewTwinSweep(dataDir);
 
   // A non-loopback bind's warning is printed once by startApiServer, to
   // stderr — which `spawnDaemon` points at this same daemon.log.
   daemonLog(`cli-daemon listening on http://${formatHostForUrl(apiHost.host)}:${server.port}`);
 
-  if (notifications) {
-    try {
-      notificationSink = installHeadlessNotifications().sink;
-    } catch (err) {
-      daemonLog(`headless notifications unavailable: ${(err as Error)?.message ?? String(err)}`);
-    }
-  }
+  // The Companion gateway follows the port owner. A login-item core is the "background" core; the CLI daemon is "headless". Neither pairs:
+  // the key helper's window needs a screen, so only the app's core opens one.
+  void startRemoteGateway({ mode: isLoginItem ? "background" : "headless", ...(headlessPolicy ? { notificationPolicy: headlessPolicy } : {}) })
+    .then((g) => {
+      remoteGateway = g;
+      if (shuttingDown) void g.stop();
+    })
+    .catch((err) => daemonLog(`remote gateway failed to start: ${(err as Error)?.message ?? String(err)}`));
 
   // Idle-shutdown loop: exit once nothing is running AND no client is attached
   // for longer than the timeout. The interval is unref'd so it never keeps the
   // process alive on its own — the listening server does that.
   if (idleTimeoutMs > 0) {
     let idleSince: number | null = null;
-    const timer = setInterval(() => {
-      if (hasRunningWork() || attachedClientCount() > 0) {
+    // Single-flight: a check whose database reads are still in flight when
+    // the next tick fires is not doubled up.
+    let checking = false;
+    const check = async (): Promise<void> => {
+      if (await hasRunningWork() || attachedClientCount() > 0) {
         idleSince = null;
         return;
       }
       if (idleSince == null) idleSince = Date.now();
       else if (Date.now() - idleSince >= idleTimeoutMs) shutdown("idle timeout", 0, { realStop: true });
+    };
+    const timer = setInterval(() => {
+      if (checking) return;
+      checking = true;
+      void check()
+        .catch((err: unknown) => daemonLog(`idle check failed: ${String(err)}`))
+        .finally(() => {
+          checking = false;
+        });
     }, IDLE_CHECK_MS);
     timer.unref();
   }

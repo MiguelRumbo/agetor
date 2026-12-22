@@ -1,3 +1,4 @@
+import { isImeKey } from "@/lib/ime-key";
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -18,20 +19,25 @@ import {
   ChevronLeft,
   ChevronRight,
   CircleDot,
+  Copy,
   ExternalLink,
+  FileDiff,
   FileMinus,
   FilePen,
   FilePlus,
   FileSymlink,
   FileText,
+  GitCommitHorizontal,
   GitMerge,
   GitPullRequest,
   Kanban,
   KeyRound,
+  ListChecks,
   ListTree,
   Loader2,
   Lock,
   MessageSquare,
+  MessageSquareReply,
   MessagesSquare,
   Milestone,
   Pin,
@@ -41,16 +47,20 @@ import {
   RefreshCw,
   Rocket,
   RotateCcw,
+  SlidersHorizontal,
+  ScanSearch,
   Search,
   Settings,
   Sparkles,
   Tag,
   Unlock,
   Workflow,
+  Wrench,
   X,
   XCircle,
 } from "lucide-react";
 import { Dialog } from "@/components/ui/dialog";
+import { useSubmitScope } from "@/lib/dictation/submit-scope";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
@@ -70,14 +80,46 @@ import { cn } from "@/lib/utils";
 import { toRows, type DiffRow } from "@/lib/diff-rows";
 import { mergeabilityView, type MergeTone } from "@/lib/mergeability";
 import { isMergedPull, mergedPullReplacement } from "@/lib/pull-merged";
-import { isCredentialError } from "@/lib/credential-error";
+import { classifyCredentialError, type CredentialErrorInfo } from "@/lib/credential-error";
+import { PROVIDER_LABEL, providerForHost } from "@/lib/git-credentials-fix";
+import { CredentialFixButton, GitCredentialsProvider, type GitCredentialsScope } from "@/components/git-credentials/GitCredentialsFix";
+import { pullLineCommentRangeLabel } from "../../../shared/pr-reviews.ts";
+import { applyReviewDecision, reviewStateBadge, reviewSummaryBadge, reviewSummaryDetail } from "@/lib/pr-reviews";
 import { IDENTIFIER_INPUT_PROPS } from "@/lib/identifier-input";
 import { BinaryFilePreview, binaryFileBasename, binaryPreviewSides } from "./BinaryFilePreview";
 import { MD_URL_TRANSFORM, MdImage } from "./md-components";
+import { GH_MD_REHYPE_PLUGINS } from "@/lib/gh-markdown";
 import { binaryPreviewKind } from "../../../shared/attachments.ts";
 import { sameIssueUrl } from "../../../shared/issue-task.ts";
 import { ResolveConflictsDialog, type ResolveConflictsContext } from "./ResolveConflictsDialog";
+import { PullAgentTaskDialog, type PullAgentTaskContext } from "./PullAgentTaskDialog";
+import type { PullAgentComment, PullAgentFailedCheck, PullAgentPull } from "@/lib/pull-agent-prompt";
 import { CreateTaskFromIssueDialog } from "./CreateTaskFromIssueDialog";
+import { SegmentedControl } from "@/components/ui/segmented-control";
+import {
+  DetailTabs,
+  GitItemListRow,
+  GitNavRail,
+  GitStatePill,
+  LabelChip,
+  SidebarEmpty,
+  SidebarSection,
+  StatusChip,
+  UserLine,
+  checksChip,
+  type DetailTab,
+} from "./git/GitWorkspaceParts";
+import {
+  INBOX_PRESETS,
+  activeInboxPreset,
+  compactAge,
+  inboxFilters,
+  listKeyTarget,
+  pullCheckoutCommand,
+  reviewDecisionChip,
+  summarizeChecks,
+  type InboxPreset,
+} from "@/lib/git-workspace";
 import {
   backToList,
   openCompose,
@@ -103,6 +145,8 @@ import type {
   GitHubPullCommit,
   GitHubPullLineComment,
   GitHubPullMergeability,
+  GitHubPullReview,
+  GitHubPullReviewSummary,
   GitHubProjectField,
   GitHubProjectItem,
   GitHubProjectV2,
@@ -121,7 +165,6 @@ import type {
   ProviderCaps,
   TaskDiff,
 } from "../../../shared/types.ts";
-import { GIT_HOST_TOKENS_SECTION } from "../../../shared/types.ts";
 import {
   displayCaps,
   itemProvider,
@@ -277,6 +320,8 @@ interface Props {
    *  Pipelines page. Optional for the same reason as `onOpenSettings` — when
    *  absent, the pickers render no manage row. */
   onOpenPipelines?: () => void;
+  /** Settings → Agents: the launch dialogs' "Manage agents…" row (the inner dialog has already closed itself). */
+  onOpenSettingsAgents?: () => void;
 }
 
 const basename = (p: string) => {
@@ -591,28 +636,65 @@ function RateLimitBadge({ rateLimit }: { rateLimit: GitHubRateLimit }) {
   );
 }
 
-/** First step of the credential-error panel's one-time-setup list (review
- *  pass on commit 1cb3fa5, finding #1) — names the actual token flavor each
- *  git host expects, since "create a token on your git host" was true but
- *  unhelpfully vague for the two most common hosts. `provider` mirrors the
- *  dialog's own resolved-provider state; "mixed" (aggregate view across
- *  repos on different hosts) and `null` (not yet resolved, or resolution
- *  failed) fall back to the original host-neutral wording since we can't say
- *  which token flavor applies. */
-function credentialSetupStep1(provider: GitProvider | "mixed" | null): string {
-  switch (provider) {
-    case "bitbucket":
-      return "Create an Atlassian API token with scopes at id.atlassian.com — Bitbucket credentials are saved as email:api_token.";
-    case "github":
-      return "Create a personal access token (classic or fine-grained) on github.com.";
-    case "gitlab":
-      return "Create a personal access token with the api scope on gitlab.com (or your self-hosted GitLab instance).";
-    default:
-      return "Create a token on your git host.";
-  }
+/** The list's credential-error panel: what went wrong in one sentence, a
+ *  button that opens the Connect flow (`GitCredentialsFixDialog`), Settings
+ *  as the secondary way, and the raw error folded under Details. */
+function CredentialErrorPanel({
+  error,
+  info,
+  fallbackProvider,
+  onOpenSettings,
+}: {
+  error: string;
+  info: CredentialErrorInfo;
+  fallbackProvider: GitProvider | null;
+  onOpenSettings?: () => void;
+}) {
+  const name = PROVIDER_LABEL[info.provider ?? fallbackProvider ?? providerForHost(info.host) ?? "github"];
+  const rejected = info.reason === "rejected";
+  return (
+    <div
+      role="alert"
+      data-testid="credential-error-panel"
+      className="m-4 flex flex-col items-center gap-3 rounded-lg border border-warning/40 bg-warning/5 px-6 py-8 text-center"
+    >
+      <span className="flex size-10 items-center justify-center rounded-full bg-warning/15 text-warning">
+        <KeyRound className="size-5" />
+      </span>
+      <div className="space-y-1">
+        <div className="text-sm font-medium text-foreground">
+          {rejected ? t("{name} refused the saved token", { name }) : t("Connect {name} to see this repository", { name })}
+        </div>
+        <p className="mx-auto max-w-md text-xs leading-relaxed text-muted-foreground">
+          {rejected
+            ? t("It may have expired, been revoked, or be missing a permission. Making a new one takes about a minute.")
+            : t("The repository is private, or {name} wants you signed in. Agetor opens {name2} with the right permissions ticked, and you paste the token back here. It takes about a minute.", { name, name2: name })}
+        </p>
+      </div>
+      <div className="flex flex-wrap items-center justify-center gap-2">
+        <CredentialFixButton error={error} variant="button" label={rejected ? t("Replace token") : `Connect ${name}`} />
+        {onOpenSettings && (
+          <Button size="sm" variant="ghost" onClick={onOpenSettings}>
+            <Settings className="size-3.5" />
+            Open Settings
+          </Button>
+        )}
+      </div>
+      <details className="max-w-md text-2xs text-muted-foreground">
+        <summary className="cursor-pointer select-none hover:text-foreground">Details</summary>
+        <p className="mt-1 break-words text-left">{error}</p>
+      </details>
+    </div>
+  );
 }
 
-export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, itemDetailPrefill, onClose, onOpenSettings, onOpenPipelines }: Props) {
+export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, itemDetailPrefill, onClose, onOpenSettings, onOpenPipelines, onOpenSettingsAgents }: Props) {
+  // Every submit below that clears or closes a form with a dictated field after its
+  // request is wrapped in `dialogScope.track` (R-M2): the words a transcript brings
+  // meanwhile wait for it, then land in the form (it failed) or behind a Copy
+  // button (it closed). The scope is the dialog's own content (`contents`: no box,
+  // so the panel's flex layout is untouched), read when the submit starts.
+  const dialogScope = useSubmitScope();
   const [projectPath, setProjectPath] = useState("");
   // "All repositories" (G8/F15) — see AGGREGATE_PROJECT_PATH.
   const isAggregate = projectPath === AGGREGATE_PROJECT_PATH;
@@ -727,12 +809,21 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
   // switching projects re-resolves. A failed lookup leaves it unresolved so
   // the effect retries on the next render for that same project.
   const canPushResolvedFor = useRef<string | null>(null);
+  // Bumped when the credentials fix flow saves a working token, so the viewer
+  // and push-permission probes above re-run under the new credential.
+  const [credentialsVersion, setCredentialsVersion] = useState(0);
   const requestSeq = useRef(0);
   const diffSeq = useRef(0);
   const commentSeq = useRef(0);
-  const reviewCommentSeq = useRef(0);
+  const reviewCommentSeq = useRef<Record<string, number>>({});
+  const reviewsSeq = useRef<Record<string, number>>({});
   const checksSeq = useRef(0);
   const commitStatusSeq = useRef(0);
+  // The latest request per item for the three loaders above. A newer request
+  // for another item supersedes a result (the global seq), but the
+  // superseded item's own loading flag must still clear, or returning to it
+  // finds it "loading" with nothing in flight and never asks again.
+  const loaderLatest = useRef(new Map<string, number>());
   const mergeabilitySeq = useRef(0);
   const commitsSeq = useRef(0);
   const linkedIssuesSeq = useRef(0);
@@ -754,6 +845,12 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
   // detail response is dropped instead of reverting the just-merged card.
   const itemMutationSeq = useRef(0);
   const [view, setView] = useState<GitHubDialogView>({ kind: "list" });
+  // The list's Filters drawer (labels, assignee, sort, "Mine"), closed by default.
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  // Row elements by item key, so keyboard moves can focus the row they open.
+  const rowRefs = useRef(new Map<string, HTMLDivElement>());
+  const detailPaneRef = useRef<HTMLElement | null>(null);
   // Mirrors `view` for the async prefill effect below, which needs to check
   // "has the user navigated away from the list?" from inside a promise
   // continuation — a plain closure over `view` would see the value from the
@@ -816,17 +913,60 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
   const [comments, setComments] = useState<Record<string, GitHubComment[] | undefined>>({});
   const [commentsLoading, setCommentsLoading] = useState<Record<string, boolean | undefined>>({});
   const [commentErrors, setCommentErrors] = useState<Record<string, string | undefined>>({});
+  const [commentsTruncated, setCommentsTruncated] = useState<Record<string, boolean | undefined>>({});
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string | undefined>>({});
   const [commentSubmitting, setCommentSubmitting] = useState<Record<string, boolean | undefined>>({});
   const [reviewComments, setReviewComments] = useState<Record<string, GitHubPullLineComment[] | undefined>>({});
+  const [reviewCommentsTruncated, setReviewCommentsTruncated] = useState<Record<string, boolean | undefined>>({});
+  // Submitted code reviews (verdict + review-level body) and the PR's overall
+  // review summary — the sibling endpoint to the inline review comments.
+  const [reviews, setReviews] = useState<Record<string, GitHubPullReview[] | undefined>>({});
+  const [reviewSummaries, setReviewSummaries] = useState<Record<string, GitHubPullReviewSummary | undefined>>({});
+  // GitHub's branch-protection-aware reviewDecision (REVIEW_REQUIRED etc.),
+  // fetched on the review-threads GraphQL call. Preferred over the verdict
+  // computed from submitted reviews when present.
+  const [reviewDecisions, setReviewDecisions] = useState<Record<string, string | null | undefined>>({});
+  const [reviewsLoading, setReviewsLoading] = useState<Record<string, boolean | undefined>>({});
+  const [reviewErrors, setReviewErrors] = useState<Record<string, string | undefined>>({});
+  // True when GitHub reported more review pages than the fetch cap.
+  const [reviewsTruncated, setReviewsTruncated] = useState<Record<string, boolean | undefined>>({});
+  // Set when the provider cannot expose review state (GitLab 404 approvals).
+  const [reviewUnavailable, setReviewUnavailable] = useState<Record<string, string | null | undefined>>({});
   // Resolvable review-comment threads (GraphQL), keyed by PR number; matched to
   // the flat review-comments list via each thread's rootCommentId.
   const [reviewThreads, setReviewThreads] = useState<Record<string, GitHubReviewThread[] | undefined>>({});
   // True when a PR has more than the first 100 review threads (resolve controls
   // then only cover the first page).
   const [reviewThreadsTruncated, setReviewThreadsTruncated] = useState<Record<string, boolean | undefined>>({});
+  // The thread fetch failed (the list degrades to none): resolution state is
+  // unknown, so no root may count as open for an agent.
+  const [reviewThreadsFailed, setReviewThreadsFailed] = useState<Record<string, boolean | undefined>>({});
   const [reviewCommentsLoading, setReviewCommentsLoading] = useState<Record<string, boolean | undefined>>({});
   const [reviewCommentErrors, setReviewCommentErrors] = useState<Record<string, string | undefined>>({});
+  // One invalidation for the whole pull-review surface: the submitted reviews
+  // and summary, the inline review comments, and the threads/decision that are
+  // fetched alongside them. Bumps each per-PR request sequence first so an
+  // in-flight response for this PR can't land after the clear and restore
+  // stale data; the effects then refetch because their caches are empty.
+  const invalidatePullReviewData = (key: string) => {
+    reviewsSeq.current[key] = (reviewsSeq.current[key] ?? 0) + 1;
+    setReviews((cur) => ({ ...cur, [key]: undefined }));
+    setReviewSummaries((cur) => ({ ...cur, [key]: undefined }));
+    setReviewsTruncated((cur) => ({ ...cur, [key]: false }));
+    setReviewErrors((cur) => ({ ...cur, [key]: undefined }));
+    setReviewsLoading((cur) => ({ ...cur, [key]: false }));
+
+    reviewCommentSeq.current[key] = (reviewCommentSeq.current[key] ?? 0) + 1;
+    setReviewComments((cur) => ({ ...cur, [key]: undefined }));
+    setReviewCommentsTruncated((cur) => ({ ...cur, [key]: false }));
+    setReviewThreads((cur) => ({ ...cur, [key]: undefined }));
+    setReviewThreadsTruncated((cur) => ({ ...cur, [key]: false }));
+    setReviewThreadsFailed((cur) => ({ ...cur, [key]: false }));
+    setReviewDecisions((cur) => ({ ...cur, [key]: undefined }));
+    setReviewUnavailable((cur) => ({ ...cur, [key]: undefined }));
+    setReviewCommentsLoading((cur) => ({ ...cur, [key]: false }));
+    setReviewCommentErrors((cur) => ({ ...cur, [key]: undefined }));
+  };
   // Keyed by review-comment id (globally unique across repos), not item key —
   // safe under aggregation without the composite-key treatment.
   const [reviewReplyDrafts, setReviewReplyDrafts] = useState<Record<number, string | undefined>>({});
@@ -1177,7 +1317,13 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     mergeabilitySeq.current += 1;
     commitsSeq.current += 1;
     linkedIssuesSeq.current += 1;
-    reviewCommentSeq.current += 1;
+    commentSeq.current += 1;
+    // `reviewCommentSeq` / `reviewsSeq` are deliberately NOT reset here: their
+    // per-PR request ids must stay monotonic across a filter reset, or an
+    // in-flight response from before the reset could match a fresh request's
+    // reused id and overwrite the new data. Cache maps are cleared below; the
+    // counters only ever grow. `commentSeq` is a single counter, so bumping it
+    // invalidates any regular-comments fetch still in flight.
     // Only pop an open detail or compose view back to the list — a manager
     // panel (still showing the filter controls) should survive a filter
     // edit. Functional update so `view` doesn't need to be a dep (popping
@@ -1205,11 +1351,21 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     setComments({});
     setCommentsLoading({});
     setCommentErrors({});
+    setCommentsTruncated({});
     setCommentDrafts({});
     setCommentSubmitting({});
     setReviewComments({});
+    setReviewCommentsTruncated({});
+    setReviews({});
+    setReviewSummaries({});
+    setReviewDecisions({});
+    setReviewsLoading({});
+    setReviewErrors({});
+    setReviewsTruncated({});
+    setReviewUnavailable({});
     setReviewThreads({});
     setReviewThreadsTruncated({});
+    setReviewThreadsFailed({});
     setReviewCommentsLoading({});
     setReviewCommentErrors({});
     setReviewReplyDrafts({});
@@ -1455,7 +1611,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
       }
     })();
     return () => { cancelled = true; };
-  }, [open, projectPath, isAggregate, projects]);
+  }, [open, projectPath, isAggregate, projects, credentialsVersion]);
 
   // Push access (F13) is per-repo, so re-resolve on every project switch —
   // unlike the viewer login above. Stays optimistic (canPush=true) while a
@@ -1491,7 +1647,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
       // caching a wrongly-optimistic value permanently.
       .catch(() => { /* keep the current (optimistic) canPush */ });
     return () => { cancelled = true; };
-  }, [open, projectPath, isAggregate, provider]);
+  }, [open, projectPath, isAggregate, provider, credentialsVersion]);
 
   const refreshRepoLabels = async () => {
     if (!projectPath) return;
@@ -2214,7 +2370,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     setSelectedDiscussion((cur) => (cur && cur.id === discussion.id ? null : discussion));
   };
 
-  const submitDiscussionComment = async () => {
+  const submitDiscussionComment = () => dialogScope.track(async () => {
     if (!projectPath || !selectedDiscussion || discussionCommentBusy) return;
     const body = discussionCommentDraft.trim();
     if (!body) return;
@@ -2231,7 +2387,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     } finally {
       setDiscussionCommentBusy(false);
     }
-  };
+  });
 
   const setDiscussionAnswer = async (comment: GitHubDiscussionComment, answer: boolean) => {
     if (!projectPath) return;
@@ -2292,7 +2448,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     }
   };
 
-  const createDiscussion = async () => {
+  const createDiscussion = () => dialogScope.track(async () => {
     if (!projectPath || discussionCreateBusy) return;
     const title = newDiscussionTitle.trim();
     const body = newDiscussionBody.trim();
@@ -2311,7 +2467,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     } finally {
       setDiscussionCreateBusy(false);
     }
-  };
+  });
 
   useEffect(() => {
     // The New PR composer is hidden in aggregate mode (needs a concrete repo).
@@ -2336,6 +2492,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     if (diffs[key] || diffLoading[key] || diffErrors[key]) return;
 
     const requestId = ++diffSeq.current;
+    loaderLatest.current.set(`diff:${key}`, requestId);
     setDiffLoading((cur) => ({ ...cur, [key]: true }));
     setDiffErrors((cur) => ({ ...cur, [key]: undefined }));
     api.getGitHubPullDiff({ path: expandedItemPath, number })
@@ -2348,7 +2505,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
         setDiffErrors((cur) => ({ ...cur, [key]: e instanceof Error ? e.message : String(e) }));
       })
       .finally(() => {
-        if (requestId !== diffSeq.current) return;
+        if (loaderLatest.current.get(`diff:${key}`) !== requestId) return;
         setDiffLoading((cur) => ({ ...cur, [key]: false }));
       });
   }, [open, projectPath, expandedItem, diffs, diffLoading, diffErrors]);
@@ -2360,6 +2517,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     if (checks[key] || checksLoading[key] || checksErrors[key]) return;
 
     const requestId = ++checksSeq.current;
+    loaderLatest.current.set(`checks:${key}`, requestId);
     setChecksLoading((cur) => ({ ...cur, [key]: true }));
     setChecksErrors((cur) => ({ ...cur, [key]: undefined }));
     api.getGitHubPullChecks({ path: expandedItemPath, number })
@@ -2372,7 +2530,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
         setChecksErrors((cur) => ({ ...cur, [key]: e instanceof Error ? e.message : String(e) }));
       })
       .finally(() => {
-        if (requestId !== checksSeq.current) return;
+        if (loaderLatest.current.get(`checks:${key}`) !== requestId) return;
         setChecksLoading((cur) => ({ ...cur, [key]: false }));
       });
   }, [open, projectPath, expandedItem, checks, checksLoading, checksErrors]);
@@ -2390,22 +2548,28 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     const key = itemKey(expandedItem);
     const sha = checks[key]?.sha ?? mergeability[key]?.headSha;
     if (!sha) return;
-    if (commitStatus[key] || commitStatusLoading[key] || commitStatusErrors[key]) return;
+    // A cached status belongs to the sha it was fetched for: once the head
+    // moves (a refresh of the checks), fetch the new head's instead.
+    const cached = commitStatus[key];
+    // A failed request stays failed until Retry or Refresh clears the error,
+    // whichever sha it was for: no automatic retry loop.
+    if (commitStatusLoading[key] || (cached && cached.ref === sha) || commitStatusErrors[key]) return;
 
     const requestId = ++commitStatusSeq.current;
+    loaderLatest.current.set(`status:${key}`, requestId);
     setCommitStatusLoading((cur) => ({ ...cur, [key]: true }));
     setCommitStatusErrors((cur) => ({ ...cur, [key]: undefined }));
     api.getGitHubCommitStatus({ path: expandedItemPath, ref: sha })
       .then((payload) => {
         if (requestId !== commitStatusSeq.current) return;
-        setCommitStatus((cur) => ({ ...cur, [key]: payload }));
+        setCommitStatus((cur) => ({ ...cur, [key]: { ...payload, ref: sha } }));
       })
       .catch((e: unknown) => {
         if (requestId !== commitStatusSeq.current) return;
         setCommitStatusErrors((cur) => ({ ...cur, [key]: e instanceof Error ? e.message : String(e) }));
       })
       .finally(() => {
-        if (requestId !== commitStatusSeq.current) return;
+        if (loaderLatest.current.get(`status:${key}`) !== requestId) return;
         setCommitStatusLoading((cur) => ({ ...cur, [key]: false }));
       });
   }, [open, projectPath, expandedItem, expandedItemProvider, checks, mergeability, commitStatus, commitStatusLoading, commitStatusErrors]);
@@ -2503,16 +2667,17 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
   // This effect fires once per *entry* into a pulls detail view (tracked via
   // `lastDetailRefreshKeyRef`, reset whenever the dialog closes or the view
   // leaves "detail", so detail(A) -> list -> detail(A) and a dialog reopen
-  // onto a surviving detail view both refresh again) and does two things:
+  // onto a surviving detail view both refresh again) and does three things:
   // (1) invalidates the mergeability cache via `invalidateMergeability` — the
   // fetch effect below then refetches on its own for open PRs, and correctly
-  // skips merged/closed ones; (2) fetches a fresh copy of the item itself via
-  // `refreshPullDetail`, since mergeability alone can't detect a PR merged
-  // outside agetor. Declared *above* the mergeability fetch effect on
-  // purpose: on a fresh entry this effect's invalidation must land before the
-  // mergeability effect's own gate is evaluated, or a first entry fires the
-  // mergeability GET once here-triggered and a second time when this effect
-  // bumps the seq.
+  // skips merged/closed ones; (2) invalidates the pull-review surface (reviews,
+  // summary, inline comments and the threads/decision) so an approval or edit
+  // made elsewhere is not frozen in; (3) fetches a fresh copy of the item itself
+  // via `refreshPullDetail`, since mergeability alone can't detect a PR merged
+  // outside agetor. Declared *above* the mergeability fetch effect on purpose:
+  // on a fresh entry this effect's invalidation must land before the mergeability
+  // effect's own gate is evaluated, or a first entry fires the mergeability GET
+  // once here-triggered and a second time when this effect bumps the seq.
   useEffect(() => {
     if (!open || view.kind !== "detail" || view.item.kind !== "pulls") {
       lastDetailRefreshKeyRef.current = null;
@@ -2523,6 +2688,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     if (lastDetailRefreshKeyRef.current === key) return;
     lastDetailRefreshKeyRef.current = key;
     invalidateMergeability(key);
+    invalidatePullReviewData(key);
     void refreshPullDetail(item);
     // Deliberately omits `invalidateMergeability`/`refreshPullDetail` (and
     // `upsertListItem`, transitively) — none are memoized, so listing them
@@ -2630,6 +2796,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
       .then((payload) => {
         if (requestId !== commentSeq.current) return;
         setComments((cur) => ({ ...cur, [key]: payload.comments }));
+        setCommentsTruncated((cur) => ({ ...cur, [key]: payload.truncated }));
       })
       .catch((e: unknown) => {
         if (requestId !== commentSeq.current) return;
@@ -2651,50 +2818,93 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     // lands (a "View PR" deep link) would cache "no threads" for a GitHub PR.
     if (!providerSettled) return;
 
-    const requestId = ++reviewCommentSeq.current;
+    const requestId = (reviewCommentSeq.current[key] ?? 0) + 1;
+    reviewCommentSeq.current[key] = requestId;
+    const isCurrent = () => reviewCommentSeq.current[key] === requestId;
     setReviewCommentsLoading((cur) => ({ ...cur, [key]: true }));
     setReviewCommentErrors((cur) => ({ ...cur, [key]: undefined }));
-    const noThreads = { threads: [] as GitHubReviewThread[], truncated: false };
+    const noThreads = { threads: [] as GitHubReviewThread[], truncated: false, reviewDecision: null as string | null, failed: false };
     Promise.all([
       api.listGitHubPullReviewComments({ path: expandedItemPath, number }),
       // Threads are supplementary (resolve controls) — degrade to none on
       // failure, and skip the GitHub-only fetch outright (caps.reviewThreads).
       providerSupports(expandedItemProvider, "reviewThreads")
-        ? api.getGitHubPullReviewThreads({ path: expandedItemPath, number }).catch(() => noThreads)
+        ? api.getGitHubPullReviewThreads({ path: expandedItemPath, number }).then((t) => ({ ...t, failed: false })).catch(() => ({ ...noThreads, failed: true }))
         : Promise.resolve(noThreads),
     ])
       .then(([commentsPayload, threadsPayload]) => {
-        if (requestId !== reviewCommentSeq.current) return;
+        if (!isCurrent()) return;
         setReviewComments((cur) => ({ ...cur, [key]: commentsPayload.comments }));
+        setReviewCommentsTruncated((cur) => ({ ...cur, [key]: commentsPayload.truncated }));
         setReviewThreads((cur) => ({ ...cur, [key]: threadsPayload.threads }));
         setReviewThreadsTruncated((cur) => ({ ...cur, [key]: threadsPayload.truncated }));
+        setReviewThreadsFailed((cur) => ({ ...cur, [key]: threadsPayload.failed }));
+        setReviewDecisions((cur) => ({ ...cur, [key]: threadsPayload.reviewDecision ?? null }));
       })
       .catch((e: unknown) => {
-        if (requestId !== reviewCommentSeq.current) return;
+        if (!isCurrent()) return;
         setReviewCommentErrors((cur) => ({ ...cur, [key]: e instanceof Error ? e.message : String(e) }));
       })
       .finally(() => {
-        if (requestId !== reviewCommentSeq.current) return;
+        if (!isCurrent()) return;
         setReviewCommentsLoading((cur) => ({ ...cur, [key]: false }));
       });
   }, [open, projectPath, expandedItem, expandedItemProvider, providerSettled, reviewComments, reviewCommentsLoading, reviewCommentErrors]);
 
-  const submitComment = async (item: GitHubListItem) => {
+  useEffect(() => {
+    if (!open || !projectPath || !expandedItem || expandedItem.kind !== "pulls") return;
+    const number = expandedItem.number;
+    const key = itemKey(expandedItem);
+    if (reviews[key] || reviewsLoading[key] || reviewErrors[key]) return;
+    // Provider-aware route, but its status/verdicts are only meaningful once
+    // the provider lookup has settled (a deep link can open the detail first).
+    if (!providerSettled) return;
+
+    const requestId = (reviewsSeq.current[key] ?? 0) + 1;
+    reviewsSeq.current[key] = requestId;
+    const isCurrent = () => reviewsSeq.current[key] === requestId;
+    setReviewsLoading((cur) => ({ ...cur, [key]: true }));
+    setReviewErrors((cur) => ({ ...cur, [key]: undefined }));
+    api.listGitHubPullReviews({ path: expandedItemPath, number })
+      .then((payload) => {
+        if (!isCurrent()) return;
+        setReviews((cur) => ({ ...cur, [key]: payload.reviews }));
+        setReviewSummaries((cur) => ({ ...cur, [key]: payload.summary }));
+        setReviewsTruncated((cur) => ({ ...cur, [key]: payload.truncated }));
+        setReviewUnavailable((cur) => ({ ...cur, [key]: payload.unavailable ?? null }));
+      })
+      .catch((e: unknown) => {
+        if (!isCurrent()) return;
+        setReviewErrors((cur) => ({ ...cur, [key]: e instanceof Error ? e.message : String(e) }));
+      })
+      .finally(() => {
+        if (!isCurrent()) return;
+        setReviewsLoading((cur) => ({ ...cur, [key]: false }));
+      });
+  }, [open, projectPath, expandedItem, expandedItemProvider, providerSettled, reviews, reviewsLoading, reviewErrors]);
+
+  const submitComment = (item: GitHubListItem) => dialogScope.track(async () => {
     const itemPath = item.sourcePath ?? projectPath;
     const body = (commentDrafts[itemKey(item)] ?? "").trim();
     if (!projectPath || !body || commentSubmitting[itemKey(item)]) return;
+    // The filter reset clears every comment cache; a submission that finishes
+    // after it must not repopulate one (reopening the issue should fetch the
+    // full conversation).
+    const cacheEpoch = commentSeq.current;
     setCommentSubmitting((cur) => ({ ...cur, [itemKey(item)]: true }));
     setCommentErrors((cur) => ({ ...cur, [itemKey(item)]: undefined }));
     try {
       const { comment } = await api.createGitHubComment({ path: itemPath, number: item.number, body, kind: item.kind });
-      setComments((cur) => ({ ...cur, [itemKey(item)]: [...(cur[itemKey(item)] ?? []), comment] }));
+      if (cacheEpoch === commentSeq.current) {
+        setComments((cur) => ({ ...cur, [itemKey(item)]: [...(cur[itemKey(item)] ?? []), comment] }));
+      }
       setCommentDrafts((cur) => ({ ...cur, [itemKey(item)]: "" }));
     } catch (e) {
       setCommentErrors((cur) => ({ ...cur, [itemKey(item)]: e instanceof Error ? e.message : String(e) }));
     } finally {
       setCommentSubmitting((cur) => ({ ...cur, [itemKey(item)]: false }));
     }
-  };
+  });
 
   const submitLineComment = async (item: GitHubListItem, target: LineCommentTarget) => {
     const itemPath = item.sourcePath ?? projectPath;
@@ -2711,7 +2921,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     setReviewCommentErrors((cur) => ({ ...cur, [itemKey(item)]: undefined }));
   };
 
-  const submitReviewReply = async (item: GitHubListItem, commentId: number) => {
+  const submitReviewReply = (item: GitHubListItem, commentId: number) => dialogScope.track(async () => {
     const itemPath = item.sourcePath ?? projectPath;
     const body = (reviewReplyDrafts[commentId] ?? "").trim();
     if (!projectPath || item.kind !== "pulls" || !body || reviewReplySubmitting[commentId]) return;
@@ -2731,7 +2941,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     } finally {
       setReviewReplySubmitting((cur) => ({ ...cur, [commentId]: false }));
     }
-  };
+  });
 
   const applySuggestion = async (item: GitHubListItem, commentId: number) => {
     const itemPath = item.sourcePath ?? projectPath;
@@ -2875,7 +3085,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     patchDetailView(next);
   };
 
-  const runPullReview = async (item: GitHubListItem, event: GitHubPullReviewEvent) => {
+  const runPullReview = (item: GitHubListItem, event: GitHubPullReviewEvent) => dialogScope.track(async () => {
     const itemPath = item.sourcePath ?? projectPath;
     const body = (reviewDrafts[itemKey(item)] ?? "").trim();
     const pending = pendingReview[itemKey(item)] ?? [];
@@ -2908,21 +3118,23 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
           : event === "COMMENT" ? "Review submitted." : "Changes requested."),
       }));
       setReviewDrafts((cur) => ({ ...cur, [itemKey(item)]: "" }));
-      // The pending inline comments were posted with the review — clear them and
-      // refetch the review-comments list so they show up.
+      // The new review/verdict itself must show up in the Code reviews section
+      // (an APPROVE with only a body posts no inline comment at all), and the
+      // decision must be re-read from the threads query. Invalidate the whole
+      // pull-review surface unconditionally, superseding any in-flight fetch
+      // for this PR.
+      invalidatePullReviewData(itemKey(item));
+      // The pending inline comments were posted with the review — clear them.
       if (pending.length > 0) {
         setPendingReview((cur) => ({ ...cur, [itemKey(item)]: [] }));
         setPendingStale((cur) => ({ ...cur, [itemKey(item)]: false }));
-        setReviewComments((cur) => ({ ...cur, [itemKey(item)]: undefined }));
-        setReviewThreads((cur) => ({ ...cur, [itemKey(item)]: undefined }));
-        setReviewCommentErrors((cur) => ({ ...cur, [itemKey(item)]: undefined }));
       }
     } catch (e) {
       setActionErrors((cur) => ({ ...cur, [itemKey(item)]: e instanceof Error ? e.message : String(e) }));
     } finally {
       setActionBusy((cur) => ({ ...cur, [itemKey(item)]: undefined }));
     }
-  };
+  });
 
   const addToReview = (item: GitHubListItem, target: LineCommentTarget) => {
     // A comment queued against the current diff starts a fresh (non-stale) queue.
@@ -2935,7 +3147,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     setPendingReview((cur) => ({ ...cur, [itemKey(item)]: (cur[itemKey(item)] ?? []).filter((_, i) => i !== index) }));
   };
 
-  const runPullMerge = async (item: GitHubListItem) => {
+  const runPullMerge = (item: GitHubListItem) => dialogScope.track(async () => {
     const itemPath = item.sourcePath ?? projectPath;
     if (!projectPath || actionBusy[itemKey(item)]) return;
     const method = mergeMethods[itemKey(item)] ?? "merge";
@@ -2966,7 +3178,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     } finally {
       setActionBusy((cur) => ({ ...cur, [itemKey(item)]: undefined }));
     }
-  };
+  });
 
   const runUpdateBranch = async (item: GitHubListItem) => {
     const itemPath = item.sourcePath ?? projectPath;
@@ -3004,7 +3216,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     }
   };
 
-  const runPullClose = async (item: GitHubListItem) => {
+  const runPullClose = (item: GitHubListItem) => dialogScope.track(async () => {
     const itemPath = item.sourcePath ?? projectPath;
     if (!projectPath || actionBusy[itemKey(item)]) return;
     const comment = (closeDrafts[itemKey(item)] ?? "").trim();
@@ -3026,7 +3238,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     } finally {
       setActionBusy((cur) => ({ ...cur, [itemKey(item)]: undefined }));
     }
-  };
+  });
 
   const runReopenPull = async (item: GitHubListItem) => {
     const itemPath = item.sourcePath ?? projectPath;
@@ -3217,7 +3429,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     });
   };
 
-  const createIssue = async () => {
+  const createIssue = () => dialogScope.track(async () => {
     const title = newIssueTitle.trim();
     if (!projectPath || !title || newIssueSubmitting) return;
     const milestone = parseMilestone(newIssueMilestone);
@@ -3246,7 +3458,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     } finally {
       setNewIssueSubmitting(false);
     }
-  };
+  });
 
   const pushHead = async () => {
     const head = newPullHead.trim();
@@ -3264,7 +3476,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     }
   };
 
-  const createPull = async () => {
+  const createPull = () => dialogScope.track(async () => {
     const title = newPullTitle.trim();
     const head = newPullHead.trim();
     const base = newPullBase.trim();
@@ -3296,7 +3508,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     } finally {
       setNewPullSubmitting(false);
     }
-  };
+  });
 
   const updateIssueState = async (item: GitHubListItem, nextState: "open" | "closed") => {
     const itemPath = item.sourcePath ?? projectPath;
@@ -3357,7 +3569,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     }
   };
 
-  const saveEdit = async (item: GitHubListItem) => {
+  const saveEdit = (item: GitHubListItem) => dialogScope.track(async () => {
     const itemPath = item.sourcePath ?? projectPath;
     if (!projectPath || actionBusy[itemKey(item)]) return;
     const title = (titleDrafts[itemKey(item)] ?? item.title).trim();
@@ -3383,7 +3595,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     } finally {
       setActionBusy((cur) => ({ ...cur, [itemKey(item)]: undefined }));
     }
-  };
+  });
 
   const requestReviewers = async (item: GitHubListItem) => {
     const itemPath = item.sourcePath ?? projectPath;
@@ -3431,6 +3643,104 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
     resetComposers();
   };
 
+  // The side rail's repository sections, in the order a maintainer reaches for them.
+  const railPanels: Array<{ panel: GitHubPanelKind; label: string; disabled?: boolean; title?: string }> = [];
+  if (panelsEnabled) {
+    const off = !projectPath || isAggregate;
+    const title = isAggregate ? AGGREGATE_DISABLED_TITLE : undefined;
+    if (caps.actions) railPanels.push({ panel: "actions", label: PANEL_TITLES.actions, disabled: off, title });
+    if (caps.releases) railPanels.push({ panel: "releases", label: PANEL_TITLES.releases, disabled: off, title });
+    if (caps.labels) railPanels.push({ panel: "labels", label: PANEL_TITLES.labels, disabled: off, title });
+    if (caps.milestones) railPanels.push({ panel: "milestones", label: PANEL_TITLES.milestones, disabled: off, title });
+    if (caps.projects) railPanels.push({ panel: "projects", label: PANEL_TITLES.projects, disabled: off, title });
+    if (caps.discussions) railPanels.push({ panel: "discussions", label: PANEL_TITLES.discussions, disabled: off, title });
+    if (caps.notifications) railPanels.push({ panel: "notifications", label: PANEL_TITLES.notifications, disabled: off, title });
+  }
+  const activeInbox = activeInboxPreset({ kind, createdByMe, assignedToMe, reviewRequested });
+  const listNoun = kind === "pulls" ? caps.pullNounPlural : "Issues";
+  const listHeading = activeInbox
+    ? INBOX_PRESETS.find((p) => p.preset === activeInbox)!.label.replace("pull requests", caps.pullNounPlural.toLowerCase())
+    : listNoun;
+  const listCount = result ? result.items.length : null;
+  const extraFilterCount = (labels.trim() ? 1 : 0) + (assignee.trim() ? 1 : 0) + (sortField !== "best-match" ? 1 : 0)
+    + (activeInbox ? 0 : (createdByMe ? 1 : 0) + (assignedToMe ? 1 : 0) + (reviewRequested ? 1 : 0));
+  const openList = (next: GitHubItemKind) => {
+    setCreatedByMe(false);
+    setAssignedToMe(false);
+    setReviewRequested(false);
+    setKind(next);
+    if (view.kind === "compose") exitCompose();
+    else setView(backToList());
+  };
+  const openInbox = (preset: InboxPreset) => {
+    const f = inboxFilters(preset);
+    setKind(f.kind);
+    setCreatedByMe(f.createdByMe);
+    setAssignedToMe(f.assignedToMe);
+    setReviewRequested(f.reviewRequested);
+    setState("open");
+    if (view.kind === "compose") exitCompose();
+    else setView(backToList());
+  };
+  const items = result?.items ?? [];
+  const selectedIndex = showDetail && expandedItem ? items.findIndex((i) => itemKey(i) === itemKey(expandedItem)) : -1;
+  // j/k and the arrow keys move through the list (and open the row, like a
+  // mail app); `/` jumps to search. Never while typing in a field.
+  // Opens a row from the keyboard and keeps focus on something visible: the
+  // row when the list stays beside the item (from xl), else the item's pane,
+  // as below xl the open item hides the list and the row with it.
+  const openRowFromKeyboard = (item: GitHubListItem) => {
+    openItemDetail(item);
+    if (listBesideDetail()) {
+      rowRefs.current.get(itemKey(item))?.querySelector("button")?.focus();
+    } else {
+      requestAnimationFrame(() => detailPaneRef.current?.focus());
+    }
+  };
+  const onWorkspaceKeyDown = (e: React.KeyboardEvent) => {
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+    const t = e.target as HTMLElement;
+    if (t.closest("input, textarea, select, [contenteditable=''], [contenteditable='true'], [role='tab'], [role='radiogroup'], [data-popover-open]")) return;
+    if (isPanelView || isComposeView) return;
+    if (e.key === "/") {
+      e.preventDefault();
+      // Below xl an open item hides the list: bring the list back first.
+      if (showDetail && !listBesideDetail()) {
+        closeDetail();
+        requestAnimationFrame(() => searchInputRef.current?.focus());
+      } else {
+        searchInputRef.current?.focus();
+      }
+      return;
+    }
+    const next = listKeyTarget(e.key, selectedIndex, items.length);
+    if (next === null || next === selectedIndex) return;
+    e.preventDefault();
+    openRowFromKeyboard(items[next]!);
+  };
+
+  // What a "Fix access" control beside any credential error in this dialog
+  // checks a saved token against, and what it reloads once one works
+  // (docs/architecture/git-workspace.md#credential-errors).
+  const credentialError = classifyCredentialError(error);
+  // In the all-projects view an open item names its own repository; the
+  // list's own error there names none, so it is only saved, not checked.
+  const credentialPath = isAggregate ? (expandedItem?.sourcePath ?? null) : projectPath;
+  const credentialProvider = isAggregate
+    ? (expandedItem?.sourcePath ? providerCache.current.get(expandedItem.sourcePath) ?? null : null)
+    : provider === "mixed" ? null : provider;
+  const credentialScope: GitCredentialsScope = {
+    path: credentialPath,
+    provider: credentialProvider,
+    onFixed: () => {
+      setError(null);
+      viewerResolved.current = false;
+      canPushResolvedFor.current = null;
+      setCredentialsVersion((v) => v + 1);
+      void load({ requestId: ++requestSeq.current });
+    },
+  };
+
   return (
     <Dialog
       open={open}
@@ -3446,204 +3756,32 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
         onClose();
       }}
       labelledBy="github-dialog-title"
-      className="flex max-h-[86vh] w-full max-w-5xl flex-col p-0"
+      className="flex h-[92vh] w-[96vw] max-w-[1680px] flex-col overflow-hidden p-0"
     >
-      <header className="flex items-start justify-between gap-3 border-b border-border/60 p-3">
-        {showDetail && expandedItem ? (
-          <div className="flex min-w-0 items-center gap-2">
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label={t("Back")}
-              title={t("Back to list")}
-              onClick={closeDetail}
-            >
-              <ChevronLeft className="size-4" />
-            </Button>
-            <div className="min-w-0">
-              <div id="github-dialog-title" className="flex items-center gap-2 text-sm font-semibold">
-                {expandedItem.kind === "pulls" ? caps.pullNoun : "Issue"} #{expandedItem.number}
-                {isAggregate && repoLabelFor(expandedItem) && (
-                  <span
-                    className="rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground"
-                    title={t("Repository this item belongs to")}
-                  >
-                    {repoLabelFor(expandedItem)}
-                  </span>
-                )}
-              </div>
-              <div className="mt-0.5 truncate text-xs text-muted-foreground">{expandedItem.title}</div>
-            </div>
+      <div ref={dialogScope.ref} className="contents">
+      <GitCredentialsProvider value={credentialScope}>
+      <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/60 px-4">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground">
+            <GitPullRequest className="size-4" />
+          </span>
+          <div id="github-dialog-title" className="truncate text-sm font-semibold">
+            {provider === "mixed" ? "Git" : caps.providerName}
           </div>
-        ) : isPanelView ? (
-          <div className="flex min-w-0 items-center gap-2">
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label={t("Back")}
-              title={t("Back to list")}
-              onClick={closeDetail}
-            >
-              <ChevronLeft className="size-4" />
-            </Button>
-            <div className="min-w-0">
-              <div id="github-dialog-title" className="text-sm font-semibold">
-                {PANEL_TITLES[view.panel]}
-              </div>
-              <div className="mt-0.5 truncate text-xs text-muted-foreground">
-                {result ? result.repo : caps.providerName}
-              </div>
-            </div>
-          </div>
-        ) : isComposeView ? (
-          <div className="flex min-w-0 items-center gap-2">
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label={t("Back")}
-              title={t("Back to list")}
-              onClick={exitCompose}
-            >
-              <ChevronLeft className="size-4" />
-            </Button>
-            <div className="min-w-0">
-              {/* Same label source as the list's "New <abbrev>" trigger button
-                  below (`caps.pullAbbrev`) rather than `caps.pullNoun`, so the
-                  trigger and this header can never drift to different nouns
-                  for the same provider. */}
-              <div id="github-dialog-title" className="text-sm font-semibold">
-                {kind === "pulls" ? `New ${caps.pullAbbrev}` : "New issue"}
-              </div>
-              <div className="mt-0.5 truncate text-xs text-muted-foreground">
-                {result ? result.repo : caps.providerName}
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div className="min-w-0">
-            <div id="github-dialog-title" className="flex items-center gap-2 text-sm font-semibold">
-              <GitPullRequest className="size-4 shrink-0 text-muted-foreground" />
-              {provider === "mixed" ? "Git" : caps.providerName}
-            </div>
-            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 truncate text-xs text-muted-foreground">
-              {result ? (
-                <>
-                  <span className="truncate">
-                    {result.repo}
-                    {result.auth === "none" && " · unauthenticated"}
-                  </span>
-                  {/* Rate-limit badge is GitHub API-specific (F17) — gate it so a
-                      GitLab/Bitbucket repo never renders a "GitHub API" tooltip. */}
-                  {result.rateLimit && provider === "github" && <RateLimitBadge rateLimit={result.rateLimit} />}
-                </>
-              ) : (
-                `${caps.pullNounPlural} and issues`
-              )}
-            </div>
-          </div>
-        )}
-        <div className="flex shrink-0 items-center gap-2">
-          {showDetail && expandedItem && (
-            <Button
-              size="icon"
-              variant="ghost"
-              title={`Open on ${caps.providerName}`}
-              aria-label={`Open on ${caps.providerName}`}
-              onClick={() => { void api.openExternal(expandedItem.htmlUrl); }}
-            >
-              <ExternalLink className="size-4" />
-            </Button>
+          {result && (
+            <span className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+              <span aria-hidden>/</span>
+              <span className="truncate font-medium text-foreground/80">
+                {result.repo}
+                {result.auth === "none" && " · unauthenticated"}
+              </span>
+              {/* Rate-limit badge is GitHub API-specific (F17) — gate it so a
+                  GitLab/Bitbucket repo never renders a "GitHub API" tooltip. */}
+              {result.rateLimit && provider === "github" && <RateLimitBadge rateLimit={result.rateLimit} />}
+            </span>
           )}
-          {/* Repo-level toolbar (manager panel toggles + "open repository")
-              stays up while browsing the list or a manager panel (the toggles
-              are how panels switch and toggle off) — hidden on the detail and
-              compose subpages, which have their own back-chevron header. */}
-          {!showDetail && !isComposeView && (
-          <>
-          {panelsEnabled && caps.labels && (
-            <Button
-              size="icon"
-              variant={labelManagerOpen ? "secondary" : "ghost"}
-              title={isAggregate ? AGGREGATE_DISABLED_TITLE : "Manage labels"}
-              aria-label={t("Manage labels")}
-              disabled={!projectPath || isAggregate}
-              onClick={() => setView((cur) => togglePanel(cur, "labels"))}
-            >
-              <Tag className="size-4" />
-            </Button>
-          )}
-          {panelsEnabled && caps.milestones && (
-            <Button
-              size="icon"
-              variant={milestoneManagerOpen ? "secondary" : "ghost"}
-              title={isAggregate ? AGGREGATE_DISABLED_TITLE : "Manage milestones"}
-              aria-label={t("Manage milestones")}
-              disabled={!projectPath || isAggregate}
-              onClick={() => setView((cur) => togglePanel(cur, "milestones"))}
-            >
-              <Milestone className="size-4" />
-            </Button>
-          )}
-          {panelsEnabled && caps.releases && (
-            <Button
-              size="icon"
-              variant={releaseManagerOpen ? "secondary" : "ghost"}
-              title={isAggregate ? AGGREGATE_DISABLED_TITLE : "Manage releases"}
-              aria-label={t("Manage releases")}
-              disabled={!projectPath || isAggregate}
-              onClick={() => setView((cur) => togglePanel(cur, "releases"))}
-            >
-              <Rocket className="size-4" />
-            </Button>
-          )}
-          {panelsEnabled && caps.notifications && (
-            <Button
-              size="icon"
-              variant={notificationsOpen ? "secondary" : "ghost"}
-              title={isAggregate ? AGGREGATE_DISABLED_TITLE : "Notifications"}
-              aria-label={t("Notifications")}
-              disabled={!projectPath || isAggregate}
-              onClick={() => setView((cur) => togglePanel(cur, "notifications"))}
-            >
-              <Bell className="size-4" />
-            </Button>
-          )}
-          {panelsEnabled && caps.actions && (
-            <Button
-              size="icon"
-              variant={actionsManagerOpen ? "secondary" : "ghost"}
-              title={isAggregate ? AGGREGATE_DISABLED_TITLE : "Actions"}
-              aria-label={t("Actions")}
-              disabled={!projectPath || isAggregate}
-              onClick={() => setView((cur) => togglePanel(cur, "actions"))}
-            >
-              <Workflow className="size-4" />
-            </Button>
-          )}
-          {panelsEnabled && caps.projects && (
-            <Button
-              size="icon"
-              variant={projectsManagerOpen ? "secondary" : "ghost"}
-              title={isAggregate ? AGGREGATE_DISABLED_TITLE : "Projects"}
-              aria-label={t("Projects")}
-              disabled={!projectPath || isAggregate}
-              onClick={() => setView((cur) => togglePanel(cur, "projects"))}
-            >
-              <Kanban className="size-4" />
-            </Button>
-          )}
-          {panelsEnabled && caps.discussions && (
-            <Button
-              size="icon"
-              variant={discussionsManagerOpen ? "secondary" : "ghost"}
-              title={isAggregate ? AGGREGATE_DISABLED_TITLE : "Discussions"}
-              aria-label={t("Discussions")}
-              disabled={!projectPath || isAggregate}
-              onClick={() => setView((cur) => togglePanel(cur, "discussions"))}
-            >
-              <MessagesSquare className="size-4" />
-            </Button>
-          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
           {result && result.webUrl && (
             <Button
               size="icon"
@@ -3655,11 +3793,8 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
               <ExternalLink className="size-4" />
             </Button>
           )}
-          </>
-          )}
-          {/* Reloads the (hidden) list, so it has no business staying live on
-              the compose subpage — unlike the toggles above it stays visible
-              on the detail subpage, where a refresh is still meaningful. */}
+          {/* Reloads the list, so it has no business staying live on the
+              compose subpage. */}
           {!isComposeView && (
           <Button
             size="icon"
@@ -3685,192 +3820,596 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
         </div>
       </header>
 
-      {/* Filter bar serves the item list, which stays visible below an open
-          manager panel — hidden only on the detail and compose subpages,
-          which replace the list entirely. */}
-      {!showDetail && !isComposeView && (
-      <div className="grid gap-2 border-b border-border/60 p-3 md:grid-cols-[minmax(0,1.2fr)_auto_auto]">
-        <Select
-          value={projectPath}
-          onChange={(e) => setProjectPath(e.target.value)}
-          title={t("Project")}
-          aria-label={t("Project")}
-        >
-          {projectOptions.length === 0 && <option value="">{t("No projects")}</option>}
-          {projectOptions.map((p) => (
-            <option key={p.path} value={p.path}>
-              {p.label}
-            </option>
-          ))}
-        </Select>
-        <div className="flex rounded-md border border-input p-0.5">
-          <Button
-            size="sm"
-            variant={kind === "pulls" ? "secondary" : "ghost"}
-            className="h-7"
-            onClick={() => setKind("pulls")}
-          >
-            {caps.pullAbbrevPlural}
-          </Button>
-          <Button
-            size="sm"
-            variant={kind === "issues" ? "secondary" : "ghost"}
-            className="h-7"
-            onClick={() => setKind("issues")}
-          >
-            {t("Issues")}
-          </Button>
-        </div>
-        <Select
-          value={state}
-          onChange={(e) => setState(e.target.value as GitHubItemState)}
-          title={t("State")}
-          aria-label={t("State")}
-          className="h-8 text-xs"
-        >
-          <option value="open">{t("Open")}</option>
-          <option value="closed">{t("Closed")}</option>
-          <option value="all">{t("All")}</option>
-        </Select>
-        <div className="relative md:col-span-2">
-          <Search className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            {...IDENTIFIER_INPUT_PROPS}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (searchSyntax && e.key === "Enter") {
-                e.preventDefault();
-                setSearchSubmitted(query);
-              }
-            }}
-            placeholder={searchSyntax ? "GitHub search — press Enter (is:open label:bug sort:updated…)" : "Search title, body, number, author…"}
-            className="h-8 pl-8 pr-14 text-xs"
-          />
-          {caps.searchSyntax && (
-            <Button
-              size="sm"
-              variant={searchSyntax ? "secondary" : "ghost"}
-              className="absolute right-1 top-1/2 h-6 -translate-y-1/2 px-2 text-[10px] font-medium uppercase"
-              disabled={result?.auth === "none"}
-              title={
-                result?.auth === "none"
-                  ? "Sign in to GitHub to use search syntax"
-                  : "Toggle GitHub search syntax (is:open author:me label:bug sort:updated…) — runs server-side via the Search API on Enter"
-              }
-              onClick={() => {
-                const next = !searchSyntax;
-                setSearchSyntax(next);
-                if (next) setSearchSubmitted(query);
-              }}
+      <div className="flex min-h-0 flex-1" onKeyDown={onWorkspaceKeyDown}>
+        <GitNavRail
+          projectPicker={
+            <Select
+              value={projectPath}
+              onChange={(e) => setProjectPath(e.target.value)}
+              // A create in flight lands on its item and clears the composer:
+              // switching project under it would show the old project's item
+              // and drop the new project's draft.
+              disabled={newPullSubmitting || newIssueSubmitting}
+              title={newPullSubmitting || newIssueSubmitting ? t("Wait for the create to finish") : t("Project")}
+              aria-label={t("Project")}
+              className="h-8 text-xs"
             >
-              GH
-            </Button>
-          )}
-        </div>
-        {caps.labels && (
-          <Input
-            {...IDENTIFIER_INPUT_PROPS}
-            // Keeps the <datalist> working — see identifier-input.ts.
-            autoComplete={undefined}
-            value={labels}
-            onChange={(e) => setLabels(e.target.value)}
-            placeholder={t("Labels, comma separated")}
-            className="h-8 text-xs"
-            list="github-dialog-labels"
-          />
-        )}
-        <Input
-          {...IDENTIFIER_INPUT_PROPS}
-          value={assignee}
-          onChange={(e) => setAssignee(e.target.value)}
-          placeholder={t("Assignee")}
-          className="h-8 text-xs"
+              {projectOptions.length === 0 && <option value="">{t("No projects")}</option>}
+              {projectOptions.map((p) => (
+                <option key={p.path} value={p.path}>
+                  {p.label}
+                </option>
+              ))}
+            </Select>
+          }
+          pullsLabel={caps.pullNounPlural}
+          activeList={isPanelView ? null : kind}
+          activeInbox={activeInbox}
+          activePanel={view.kind === "panel" ? view.panel : null}
+          pullsCount={kind === "pulls" && !activeInbox ? listCount : null}
+          issuesCount={kind === "issues" && !activeInbox ? listCount : null}
+          inboxDisabled={result?.auth === "none"}
+          inboxTitle={result?.auth === "none" ? "Sign in to your git host to see what's waiting for you" : undefined}
+          inboxLabels={{
+            "review-requested": "Review requests",
+            assigned: "Assigned to me",
+            created: `My ${caps.pullNounPlural.toLowerCase()}`,
+          }}
+          panels={railPanels}
+          onList={openList}
+          onInbox={openInbox}
+          onPanel={(panel) => setView((cur) => togglePanel(cur, panel))}
+          footer={
+            <div className="flex items-center gap-1.5 text-3xs text-muted-foreground">
+              <kbd className="rounded border border-border bg-muted px-1 font-mono">j</kbd>
+              <kbd className="rounded border border-border bg-muted px-1 font-mono">k</kbd>
+              move
+              <kbd className="ml-1.5 rounded border border-border bg-muted px-1 font-mono">/</kbd>
+              search
+              <kbd className="ml-1.5 rounded border border-border bg-muted px-1 font-mono">esc</kbd>
+              back
+            </div>
+          }
         />
-        <div className="flex items-center gap-1.5 md:col-span-2">
-          <span className="text-[11px] text-muted-foreground">{t("Sort:")}</span>
-          <Select
-            value={sortField}
-            onChange={(e) => setSortField(e.target.value as "best-match" | "created" | "updated" | "comments")}
-            title={t("Sort by")}
-            aria-label={t("Sort by")}
-            className="h-8 w-32 text-xs"
-          >
-            <option value="best-match">{t("Best match")}</option>
-            <option value="created">{t("Created")}</option>
-            <option value="updated">{t("Updated")}</option>
-            {caps.commentSort && <option value="comments">{t("Comments")}</option>}
-          </Select>
-          <Button
-            size="icon"
-            variant="ghost"
-            className="size-8"
-            title={sortDirection === "desc" ? "Descending — click for ascending" : "Ascending — click for descending"}
-            aria-label={t("Toggle sort direction")}
-            onClick={() => setSortDirection((d) => (d === "desc" ? "asc" : "desc"))}
-          >
-            {sortDirection === "desc" ? <ArrowDownWideNarrow className="size-3.5" /> : <ArrowUpWideNarrow className="size-3.5" />}
-          </Button>
-        </div>
-        <datalist id="github-dialog-labels">
-          {availableLabels.map((label) => <option key={label} value={label} />)}
-        </datalist>
-        <div className="col-span-full flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] text-muted-foreground">{t("Mine:")}</span>
-          {(() => {
-            const unauth = result?.auth === "none";
-            const hint = unauth ? "Sign in to GitHub to filter by your own involvement" : undefined;
-            return (
-              <>
-                <Button
-                  size="sm"
-                  variant={createdByMe ? "secondary" : "ghost"}
-                  className="h-6 px-2 text-[11px]"
-                  disabled={unauth}
-                  title={hint}
-                  onClick={() => setCreatedByMe((v) => !v)}
-                >
-                  {t("Created")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant={assignedToMe ? "secondary" : "ghost"}
-                  className="h-6 px-2 text-[11px]"
-                  disabled={unauth}
-                  title={hint}
-                  onClick={() => setAssignedToMe((v) => !v)}
-                >
-                  {t("Assigned")}
-                </Button>
-                {kind === "pulls" && (
-                  <Button
-                    size="sm"
-                    variant={reviewRequested ? "secondary" : "ghost"}
-                    className="h-6 px-2 text-[11px]"
-                    disabled={unauth}
-                    title={hint}
-                    onClick={() => setReviewRequested((v) => !v)}
-                  >
-                    {t("Review requested")}
-                  </Button>
-                )}
-              </>
-            );
-          })()}
-        </div>
-      </div>
-      )}
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-3">
+        {isPanelView ? (
+          <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-5">
+            {labelManagerOpen && (
+              <LabelManager
+                labels={repoLabels}
+                authenticated={canPush}
+                onCreate={createLabel}
+                onEdit={editLabel}
+                onDelete={removeLabel}
+                onRefresh={() => { void refreshRepoLabels(); }}
+                onClose={() => setView(backToList())}
+              />
+            )}
+            {milestoneManagerOpen && (
+              <MilestoneManager
+                milestones={repoMilestones}
+                authenticated={canPush}
+                onCreate={createMilestone}
+                onEdit={editMilestone}
+                onDelete={removeMilestone}
+                onRefresh={() => { void refreshRepoMilestones(); }}
+                onClose={() => setView(backToList())}
+              />
+            )}
+            {releaseManagerOpen && (
+              <ReleasesManager
+                releases={repoReleases}
+                tags={repoTags}
+                authenticated={canPush}
+                onCreate={createRelease}
+                onEdit={editRelease}
+                onDelete={removeRelease}
+                onRefresh={() => { void refreshRepoReleases(); }}
+                onClose={() => setView(backToList())}
+              />
+            )}
+            {notificationsOpen && (
+              <NotificationsPanel
+                notifications={notifications}
+                loading={notificationsLoading}
+                error={notificationsError}
+                showAll={notificationsShowAll}
+                onToggleShowAll={() => setNotificationsShowAll((v) => !v)}
+                onRefresh={() => { void refreshNotifications(); }}
+                onMarkAllRead={() => { void markAllNotificationsRead(); }}
+                markAllBusy={notificationsMarkAllBusy}
+                onMarkRead={(id) => { void markNotificationRead(id); }}
+                onIgnore={(id) => { void ignoreNotificationThread(id); }}
+                onUnsubscribe={(id) => { void unsubscribeNotificationThread(id); }}
+                busy={notificationBusy}
+                rowErrors={notificationRowErrors}
+                onClose={() => setView(backToList())}
+              />
+            )}
+            {actionsManagerOpen && (
+              <ActionsPanel
+                runs={workflowRuns}
+                workflows={workflows}
+                loading={actionsLoading}
+                error={actionsError}
+                authenticated={canPush}
+                runBusy={workflowRunBusy}
+                runErrors={workflowRunErrors}
+                onRerun={(runId) => { void rerunWorkflowRun(runId, false); }}
+                onRerunFailed={(runId) => { void rerunWorkflowRun(runId, true); }}
+                onCancel={(runId) => { void cancelWorkflowRun(runId); }}
+                dispatchWorkflowId={dispatchWorkflowId}
+                onDispatchWorkflowIdChange={setDispatchWorkflowId}
+                dispatchRef={dispatchRef}
+                onDispatchRefChange={setDispatchRef}
+                dispatchInputs={dispatchInputs}
+                onAddDispatchInputRow={addDispatchInputRow}
+                onRemoveDispatchInputRow={removeDispatchInputRow}
+                onUpdateDispatchInputRow={updateDispatchInputRow}
+                dispatchBusy={dispatchBusy}
+                dispatchError={dispatchError}
+                dispatchMessage={dispatchMessage}
+                onDispatch={() => { void dispatchWorkflow(); }}
+                onRefresh={() => { void refreshActions(); }}
+                onClose={() => setView(backToList())}
+              />
+            )}
+            {projectsManagerOpen && (
+              <ProjectsPanel
+                projects={projectsV2}
+                loading={projectsLoading}
+                error={projectsError}
+                authenticated={canPush}
+                selectedProjectId={selectedProjectId}
+                onSelectProject={setSelectedProjectId}
+                items={projectItems}
+                statusField={projectStatusField}
+                itemsLoading={projectItemsLoading}
+                itemsError={projectItemsError}
+                itemBusy={projectItemBusy}
+                itemErrors={projectItemErrors}
+                onSetStatus={(itemId, optionId, optionName) => { void setProjectItemStatus(itemId, optionId, optionName); }}
+                onRemoveItem={(itemId) => { void removeProjectItem(itemId); }}
+                addNumber={projectAddNumber}
+                onAddNumberChange={setProjectAddNumber}
+                addKind={projectAddKind}
+                onAddKindChange={setProjectAddKind}
+                addBusy={projectAddBusy}
+                addError={projectAddError}
+                onAddItem={() => { void addProjectItem(); }}
+                onRefresh={() => { void refreshProjects(); }}
+                onRefreshItems={() => { void refreshProjectItems(); }}
+                onClose={() => setView(backToList())}
+              />
+            )}
+            {discussionsManagerOpen && (
+              <DiscussionsPanel
+                discussions={discussions}
+                categories={discussionCategories}
+                auth={discussionsAuth}
+                canPush={canPush}
+                viewerLogin={viewerLogin}
+                loading={discussionsLoading}
+                error={discussionsError}
+                rowBusy={discussionRowBusy}
+                rowErrors={discussionRowErrors}
+                onSelect={toggleDiscussion}
+                onDelete={(discussion) => { void deleteDiscussionRow(discussion); }}
+                selected={selectedDiscussion}
+                detail={discussionDetail}
+                detailLoading={discussionDetailLoading}
+                detailError={discussionDetailError}
+                commentDraft={discussionCommentDraft}
+                onCommentDraftChange={setDiscussionCommentDraft}
+                commentBusy={discussionCommentBusy}
+                commentError={discussionCommentError}
+                onSubmitComment={() => { void submitDiscussionComment(); }}
+                commentBusyMap={discussionCommentBusyMap}
+                commentErrors={discussionCommentErrors}
+                onSetAnswer={(comment, answer) => { void setDiscussionAnswer(comment, answer); }}
+                onDeleteComment={(comment) => { void deleteDiscussionComment(comment); }}
+                createOpen={discussionCreateOpen}
+                onCreateOpenChange={setDiscussionCreateOpen}
+                newCategoryId={newDiscussionCategoryId}
+                onNewCategoryIdChange={setNewDiscussionCategoryId}
+                newTitle={newDiscussionTitle}
+                onNewTitleChange={setNewDiscussionTitle}
+                newBody={newDiscussionBody}
+                onNewBodyChange={setNewDiscussionBody}
+                createBusy={discussionCreateBusy}
+                createError={discussionCreateError}
+                onCreate={() => { void createDiscussion(); }}
+                onRefresh={() => { void refreshDiscussions(); }}
+                onClose={() => setView(backToList())}
+              />
+            )}
+          </div>
+        ) : isComposeView ? (
+          // Compose is its own page: a centered form, never the list beside it.
+          // Which composer shows follows the dialog's pulls/issues `kind`.
+          <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+            <div className="mx-auto max-w-3xl px-6 py-6">
+              <div className="mb-5 flex items-center gap-2">
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  aria-label={t("Back")}
+                  title={t("Back to list")}
+                  onClick={exitCompose}
+                >
+                  <ChevronLeft className="size-4" />
+                </Button>
+                <div className="min-w-0">
+                  {/* Same label source as the list's "New" button
+                      (`caps.pullAbbrev`), so the two can't drift apart. */}
+                  <h2 className="text-lg font-semibold">{kind === "pulls" ? `New ${caps.pullAbbrev}` : "New issue"}</h2>
+                  <div className="truncate text-xs text-muted-foreground">{result ? result.repo : caps.providerName}</div>
+                </div>
+              </div>
+              {kind === "pulls" ? (
+                <PullComposer
+                  caps={caps}
+                  title={newPullTitle}
+                  body={newPullBody}
+                  head={newPullHead}
+                  base={newPullBase}
+                  reviewers={newPullReviewers}
+                  draft={newPullDraft}
+                  submitting={newPullSubmitting}
+                  error={newPullError}
+                  pushing={newPullPushing}
+                  pushError={newPullPushError}
+                  pushMessage={newPullPushMessage}
+                  onTitleChange={setNewPullTitle}
+                  onBodyChange={setNewPullBody}
+                  onHeadChange={setNewPullHead}
+                  onBaseChange={setNewPullBase}
+                  onReviewersChange={setNewPullReviewers}
+                  onDraftChange={setNewPullDraft}
+                  onPushHead={() => { void pushHead(); }}
+                  onCancel={exitCompose}
+                  onSubmit={() => { void createPull(); }}
+                />
+              ) : (
+                <IssueComposer
+                  caps={caps}
+                  title={newIssueTitle}
+                  body={newIssueBody}
+                  labels={newIssueLabels}
+                  assignees={newIssueAssignees}
+                  milestone={newIssueMilestone}
+                  submitting={newIssueSubmitting}
+                  error={newIssueError}
+                  onTitleChange={setNewIssueTitle}
+                  onBodyChange={setNewIssueBody}
+                  onLabelsChange={setNewIssueLabels}
+                  onAssigneesChange={setNewIssueAssignees}
+                  onMilestoneChange={setNewIssueMilestone}
+                  onCancel={exitCompose}
+                  onSubmit={() => { void createIssue(); }}
+                />
+              )}
+            </div>
+          </div>
+        ) : (
+        <>
+        <section
+          aria-label={listHeading}
+          data-testid="git-list-pane"
+          className={cn(
+            "min-h-0 w-[380px] shrink-0 flex-col border-r border-border/60",
+            // On a narrow window the open item takes the whole pane.
+            showDetail && expandedItem ? "hidden xl:flex" : "flex",
+          )}
+        >
+          <div className="shrink-0 space-y-2.5 border-b border-border/60 px-4 pb-3 pt-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="flex min-w-0 items-baseline gap-2 text-base font-semibold">
+                <span className="truncate">{listHeading}</span>
+                {listCount !== null && (
+                  <span className="text-xs font-normal tabular-nums text-muted-foreground">
+                    {listCount}{result?.hasMore ? "+" : ""}
+                  </span>
+                )}
+              </h2>
+              {!isAggregate && (
+                <Button
+                  size="sm"
+                  className="h-7"
+                  onClick={() => setView(openCompose())}
+                  aria-label={kind === "pulls" ? `New ${caps.pullAbbrev}` : "New issue"}
+                >
+                  <Plus className="mr-1.5 size-3.5" />
+                  New
+                </Button>
+              )}
+            </div>
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                ref={searchInputRef}
+                dictate="search"
+                // Room for the "GH" toggle only when it renders.
+                wrapperClassName={caps.searchSyntax ? "[&>div]:right-11 [&>input[data-dictation-kind]]:pr-[4.5rem]" : undefined}
+                {...IDENTIFIER_INPUT_PROPS}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (searchSyntax && e.key === "Enter" && !isImeKey(e)) {
+                    e.preventDefault();
+                    setSearchSubmitted(query);
+                  }
+                  if (e.key === "ArrowDown" && items.length > 0) {
+                    e.preventDefault();
+                    openRowFromKeyboard(items[0]!);
+                  }
+                }}
+                placeholder={searchSyntax ? t("is:open label:bug sort:updated… then Enter") : t("Search title, number, author…")}
+                className="h-8 pl-8 pr-14 text-xs"
+              />
+              {caps.searchSyntax && (
+                <Button
+                  size="sm"
+                  variant={searchSyntax ? "secondary" : "ghost"}
+                  className="absolute right-1 top-1/2 h-6 -translate-y-1/2 px-2 text-3xs font-medium uppercase"
+                  disabled={result?.auth === "none"}
+                  title={
+                    result?.auth === "none"
+                      ? "Sign in to GitHub to use search syntax"
+                      : "Toggle GitHub search syntax (is:open author:me label:bug sort:updated…) — runs server-side via the Search API on Enter"
+                  }
+                  onClick={() => {
+                    const next = !searchSyntax;
+                    setSearchSyntax(next);
+                    if (next) setSearchSubmitted(query);
+                  }}
+                >
+                  GH
+                </Button>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <SegmentedControl
+                size="xs"
+                aria-label={t("State")}
+                value={state}
+                onChange={(v) => setState(v as GitHubItemState)}
+                items={[
+                  { value: "open", label: t("Open") },
+                  { value: "closed", label: t("Closed") },
+                  { value: "all", label: t("All") },
+                ]}
+              />
+              <div className="ml-auto flex items-center gap-1">
+                <Button
+                  size="sm"
+                  variant={filtersOpen || extraFilterCount > 0 ? "secondary" : "ghost"}
+                  className="h-7 px-2 text-xs"
+                  aria-expanded={filtersOpen}
+                  data-testid="git-filters-toggle"
+                  onClick={() => setFiltersOpen((v) => !v)}
+                >
+                  <SlidersHorizontal className="mr-1.5 size-3.5" />
+                  Filters
+                  {extraFilterCount > 0 && (
+                    <span className="ml-1.5 rounded-full bg-primary px-1.5 text-3xs text-primary-foreground">{extraFilterCount}</span>
+                  )}
+                </Button>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="size-7"
+                  title={sortDirection === "desc" ? "Descending — click for ascending" : "Ascending — click for descending"}
+                  aria-label={t("Toggle sort direction")}
+                  onClick={() => setSortDirection((d) => (d === "desc" ? "asc" : "desc"))}
+                >
+                  {sortDirection === "desc" ? <ArrowDownWideNarrow className="size-3.5" /> : <ArrowUpWideNarrow className="size-3.5" />}
+                </Button>
+              </div>
+            </div>
+            {filtersOpen && (
+              <div className="grid gap-2 rounded-md border border-border/60 bg-muted/20 p-2.5" data-testid="git-filters">
+                {caps.labels && (
+                  <Input
+                    {...IDENTIFIER_INPUT_PROPS}
+                    // Keeps the <datalist> working — see identifier-input.ts.
+                    autoComplete={undefined}
+                    value={labels}
+                    onChange={(e) => setLabels(e.target.value)}
+                    placeholder={t("Labels, comma separated")}
+                    className="h-8 text-xs"
+                    list="github-dialog-labels"
+                  />
+                )}
+                <Input
+                  {...IDENTIFIER_INPUT_PROPS}
+                  value={assignee}
+                  onChange={(e) => setAssignee(e.target.value)}
+                  placeholder={t("Assignee")}
+                  className="h-8 text-xs"
+                />
+                <div className="flex items-center gap-2">
+                  <span className="text-2xs text-muted-foreground">Sort</span>
+                  <Select
+                    value={sortField}
+                    onChange={(e) => setSortField(e.target.value as "best-match" | "created" | "updated" | "comments")}
+                    title={t("Sort by")}
+                    aria-label={t("Sort by")}
+                    className="h-8 flex-1 text-xs"
+                  >
+                    <option value="best-match">{t("Best match")}</option>
+                    <option value="created">{t("Created")}</option>
+                    <option value="updated">{t("Updated")}</option>
+                    {caps.commentSort && <option value="comments">{t("Comments")}</option>}
+                  </Select>
+                </div>
+                <datalist id="github-dialog-labels">
+                  {availableLabels.map((label) => <option key={label} value={label} />)}
+                </datalist>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-2xs text-muted-foreground">Mine</span>
+                  {(() => {
+                    const unauth = result?.auth === "none";
+                    const hint = unauth ? "Sign in to GitHub to filter by your own involvement" : undefined;
+                    return (
+                      <>
+                        <Button
+                          size="sm"
+                          variant={createdByMe ? "secondary" : "ghost"}
+                          className="h-6 px-2 text-2xs"
+                          disabled={unauth}
+                          title={hint}
+                          onClick={() => setCreatedByMe((v) => !v)}
+                        >
+                          {t("Created")}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant={assignedToMe ? "secondary" : "ghost"}
+                          className="h-6 px-2 text-2xs"
+                          disabled={unauth}
+                          title={hint}
+                          onClick={() => setAssignedToMe((v) => !v)}
+                        >
+                          {t("Assigned")}
+                        </Button>
+                        {kind === "pulls" && (
+                          <Button
+                            size="sm"
+                            variant={reviewRequested ? "secondary" : "ghost"}
+                            className="h-6 px-2 text-2xs"
+                            disabled={unauth}
+                            title={hint}
+                            onClick={() => setReviewRequested((v) => !v)}
+                          >
+                            {t("Review requested")}
+                          </Button>
+                        )}
+                      </>
+                    );
+                  })()}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="min-h-0 flex-1 overflow-y-auto" data-testid="git-list">
+            {transferNotice && (
+              <div className="m-3 flex items-center justify-between gap-2 rounded-md border border-success/40 bg-success/10 px-3 py-2 text-xs text-success">
+                <span className="flex items-center gap-1">
+                  <CheckCircle2 className="size-3.5" />
+                  {transferNotice.message}
+                </span>
+                <div className="flex shrink-0 items-center gap-2">
+                  <Button size="sm" variant="ghost" className="h-6 px-2" onClick={() => { void api.openExternal(transferNotice.url); }}>
+                    {t("Open")}
+                  </Button>
+                  <Button size="sm" variant="ghost" className="h-6 px-2" onClick={() => setTransferNotice(null)}>
+                    {t("Dismiss")}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {/* A credential error (the adapters' `Settings → Git host tokens`
+                hints, a "<Provider> authentication required" refusal, GitHub's
+                "Bad credentials"; `classifyCredentialError`) gets a panel whose
+                main button opens the Connect flow in place, so the user fixes
+                it without leaving the dialog; every other list-load failure
+                keeps the plain row below. */}
+            {!loading && error && (
+              credentialError ? (
+                <CredentialErrorPanel
+                  error={error}
+                  info={credentialError}
+                  fallbackProvider={provider === "mixed" ? null : provider}
+                  onOpenSettings={onOpenSettings}
+                />
+              ) : (
+                <div className="flex items-center justify-center gap-2 px-4 py-12 text-center text-sm text-danger">
+                  <AlertCircle className="size-4 shrink-0" /> {error}
+                </div>
+              )
+            )}
+
+            {loading && !result && (
+              <div className="space-y-px" aria-label="Loading">
+                {Array.from({ length: 6 }, (_, i) => (
+                  <div key={i} className="flex gap-3 border-b border-border/50 px-4 py-3.5">
+                    <div className="size-4 animate-pulse rounded-full bg-muted" />
+                    <div className="flex-1 space-y-2">
+                      <div className="h-3.5 w-4/5 animate-pulse rounded bg-muted" />
+                      <div className="h-2.5 w-2/5 animate-pulse rounded bg-muted" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {!loading && !error && result && result.items.length === 0 && (
+              <div className="flex flex-col items-center justify-center gap-2 px-6 py-16 text-center text-sm text-muted-foreground">
+                {kind === "pulls" ? <GitPullRequest className="size-7 opacity-40" /> : <CircleDot className="size-7 opacity-40" />}
+                <div className="font-medium text-foreground/80">Nothing here</div>
+                <div className="text-xs">
+                  No {kind === "pulls" ? caps.pullNounPlural.toLowerCase() : "issues"} match these filters.
+                </div>
+              </div>
+            )}
+
+            {result && result.items.length > 0 && (
+              <div role="list" aria-label={listHeading}>
+                {result.items.map((item) => (
+                  <div role="listitem" key={itemKey(item)}>
+                    <GitItemListRow
+                      item={item}
+                      selected={showDetail && !!expandedItem && itemKey(item) === itemKey(expandedItem)}
+                      repoBadge={isAggregate ? repoLabelFor(item) : undefined}
+                      onOpen={() => openItemDetail(item)}
+                      onOpenExternal={() => { void api.openExternal(item.htmlUrl); }}
+                      externalLabel={`Open #${item.number} on ${caps.providerName}`}
+                      rowRef={(el) => {
+                        if (el) rowRefs.current.set(itemKey(item), el);
+                        else rowRefs.current.delete(itemKey(item));
+                      }}
+                    />
+                  </div>
+                ))}
+                {/* "Load more" is disabled in aggregate mode (G8) — each aggregate
+                    fetch already covers page 1 per repo; `result.hasMore` there
+                    means "at least one repo's results were truncated to one page"
+                    rather than "there's a page 2 to fetch". */}
+                {result.hasMore && !isAggregate && (
+                  <div className="flex justify-center py-3">
+                    <Button size="sm" variant="outline" disabled={loadingMore || loading || reloadPending} onClick={loadMore}>
+                      {loadingMore ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : null}
+                      Load more
+                    </Button>
+                  </div>
+                )}
+                {result.hasMore && isAggregate && (
+                  <div className="px-4 py-3 text-2xs text-muted-foreground">
+                    {t("Some repositories have more results than shown here — switch to a single project to see them all.")}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+
+        <section ref={detailPaneRef} tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col outline-none" data-testid="git-detail-pane" aria-label="Details">
         {showDetail && expandedItem ? (
           <GitHubItemDetail
+            key={itemKey(expandedItem)}
             item={expandedItem}
             caps={expandedItemCaps}
             provider={expandedItemProvider ?? provider}
             itemPath={expandedItemPath}
+            repoBadge={isAggregate ? repoLabelFor(expandedItem) : undefined}
+            onBack={closeDetail}
             canPush={canPush}
             viewerLogin={viewerLogin}
             onOpenPipelines={onOpenPipelines}
+            onOpenSettingsAgents={onOpenSettingsAgents}
             diff={expandedItem.kind === "pulls" ? diffs[itemKey(expandedItem)] : undefined}
             diffLoading={expandedItem.kind === "pulls" ? !!diffLoading[itemKey(expandedItem)] : false}
             diffError={expandedItem.kind === "pulls" ? diffErrors[itemKey(expandedItem)] : undefined}
@@ -3889,12 +4428,21 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
             linkedIssues={expandedItem.kind === "pulls" ? linkedIssues[itemKey(expandedItem)] : undefined}
             reviewComments={expandedItem.kind === "pulls" ? reviewComments[itemKey(expandedItem)] : undefined}
             reviewCommentsLoading={expandedItem.kind === "pulls" ? !!reviewCommentsLoading[itemKey(expandedItem)] : false}
+            reviewCommentsTruncated={expandedItem.kind === "pulls" ? !!reviewCommentsTruncated[itemKey(expandedItem)] : false}
             reviewCommentError={expandedItem.kind === "pulls" ? reviewCommentErrors[itemKey(expandedItem)] : undefined}
+            reviews={expandedItem.kind === "pulls" ? reviews[itemKey(expandedItem)] : undefined}
+            reviewsLoading={expandedItem.kind === "pulls" ? !!reviewsLoading[itemKey(expandedItem)] : false}
+            reviewsTruncated={expandedItem.kind === "pulls" ? !!reviewsTruncated[itemKey(expandedItem)] : false}
+            reviewUnavailable={expandedItem.kind === "pulls" ? reviewUnavailable[itemKey(expandedItem)] : undefined}
+            reviewError={expandedItem.kind === "pulls" ? reviewErrors[itemKey(expandedItem)] : undefined}
+            reviewSummary={expandedItem.kind === "pulls" ? reviewSummaries[itemKey(expandedItem)] : undefined}
+            reviewDecision={expandedItem.kind === "pulls" ? reviewDecisions[itemKey(expandedItem)] : undefined}
             reviewReplyDrafts={reviewReplyDrafts}
             reviewReplySubmitting={reviewReplySubmitting}
             applySuggestionBusy={applySuggestionBusy}
             comments={comments[itemKey(expandedItem)]}
             commentsLoading={!!commentsLoading[itemKey(expandedItem)]}
+            commentsTruncated={!!commentsTruncated[itemKey(expandedItem)]}
             commentError={commentErrors[itemKey(expandedItem)]}
             commentDraft={commentDrafts[itemKey(expandedItem)] ?? ""}
             commentSubmitting={!!commentSubmitting[itemKey(expandedItem)]}
@@ -3954,6 +4502,8 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
             onSubmitReviewReply={(commentId) => { void submitReviewReply(expandedItem, commentId); }}
             reviewThreads={expandedItem.kind === "pulls" ? (reviewThreads[itemKey(expandedItem)] ?? []) : []}
             reviewThreadsTruncated={expandedItem.kind === "pulls" ? !!reviewThreadsTruncated[itemKey(expandedItem)] : false}
+            reviewThreadsReported={providerSupports(expandedItemProvider, "reviewThreads")}
+            reviewThreadsFailed={expandedItem.kind === "pulls" ? !!reviewThreadsFailed[itemKey(expandedItem)] : false}
             onToggleThreadResolved={(thread) => toggleThreadResolved(expandedItem, thread)}
             onEditReviewComment={(commentId, body) => editReviewComment(expandedItem, commentId, body)}
             onDeleteReviewComment={(commentId) => deleteReviewComment(expandedItem, commentId)}
@@ -3963,6 +4513,10 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
             onRetryReviewComments={() => {
               if (expandedItem.kind !== "pulls") return;
               setReviewCommentErrors((cur) => ({ ...cur, [itemKey(expandedItem)]: undefined }));
+            }}
+            onRetryReviews={() => {
+              if (expandedItem.kind !== "pulls") return;
+              setReviewErrors((cur) => ({ ...cur, [itemKey(expandedItem)]: undefined }));
             }}
             onLabelDraftChange={(body) => setLabelDrafts((cur) => ({ ...cur, [itemKey(expandedItem)]: body }))}
             onAssigneeDraftChange={(body) => setAssigneeDrafts((cur) => ({ ...cur, [itemKey(expandedItem)]: body }))}
@@ -4025,6 +4579,7 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
               if (expandedItem.kind !== "pulls") return;
               const key = itemKey(expandedItem);
               invalidateMergeability(key);
+              invalidatePullReviewData(key);
               void refreshPullDetail(expandedItem);
             }}
             refreshing={expandedItem.kind === "pulls" ? !!detailRefreshing[itemKey(expandedItem)] : false}
@@ -4033,337 +4588,63 @@ export function GitHubDialog({ open, projects, initialProjectPath, pullPrefill, 
               setCommitsErrors((cur) => ({ ...cur, [itemKey(expandedItem)]: undefined }));
             }}
           />
-        ) : isComposeView ? (
-          // Compose is its own dedicated subpage — render only the composer,
-          // never the manager panels or the item list underneath it. Which
-          // composer shows follows the dialog's existing pulls/issues `kind`
-          // state, exactly like the list body below does.
-          kind === "pulls" ? (
-            <PullComposer
-              caps={caps}
-              title={newPullTitle}
-              body={newPullBody}
-              head={newPullHead}
-              base={newPullBase}
-              reviewers={newPullReviewers}
-              draft={newPullDraft}
-              submitting={newPullSubmitting}
-              error={newPullError}
-              pushing={newPullPushing}
-              pushError={newPullPushError}
-              pushMessage={newPullPushMessage}
-              onTitleChange={setNewPullTitle}
-              onBodyChange={setNewPullBody}
-              onHeadChange={setNewPullHead}
-              onBaseChange={setNewPullBase}
-              onReviewersChange={setNewPullReviewers}
-              onDraftChange={setNewPullDraft}
-              onPushHead={() => { void pushHead(); }}
-              onCancel={exitCompose}
-              onSubmit={() => { void createPull(); }}
-            />
-          ) : (
-            <IssueComposer
-              caps={caps}
-              title={newIssueTitle}
-              body={newIssueBody}
-              labels={newIssueLabels}
-              assignees={newIssueAssignees}
-              milestone={newIssueMilestone}
-              submitting={newIssueSubmitting}
-              error={newIssueError}
-              onTitleChange={setNewIssueTitle}
-              onBodyChange={setNewIssueBody}
-              onLabelsChange={setNewIssueLabels}
-              onAssigneesChange={setNewIssueAssignees}
-              onMilestoneChange={setNewIssueMilestone}
-              onCancel={exitCompose}
-              onSubmit={() => { void createIssue(); }}
-            />
-          )
         ) : (
-        <>
-        {labelManagerOpen && (
-          <LabelManager
-            labels={repoLabels}
-            authenticated={canPush}
-            onCreate={createLabel}
-            onEdit={editLabel}
-            onDelete={removeLabel}
-            onRefresh={() => { void refreshRepoLabels(); }}
-            onClose={() => setView(backToList())}
+          <WorkspaceEmptyState
+            kind={kind}
+            pullNoun={caps.pullNoun.toLowerCase()}
+            count={listCount}
+            canCompose={!isAggregate}
+            onCompose={() => setView(openCompose())}
           />
         )}
-        {milestoneManagerOpen && (
-          <MilestoneManager
-            milestones={repoMilestones}
-            authenticated={canPush}
-            onCreate={createMilestone}
-            onEdit={editMilestone}
-            onDelete={removeMilestone}
-            onRefresh={() => { void refreshRepoMilestones(); }}
-            onClose={() => setView(backToList())}
-          />
-        )}
-        {releaseManagerOpen && (
-          <ReleasesManager
-            releases={repoReleases}
-            tags={repoTags}
-            authenticated={canPush}
-            onCreate={createRelease}
-            onEdit={editRelease}
-            onDelete={removeRelease}
-            onRefresh={() => { void refreshRepoReleases(); }}
-            onClose={() => setView(backToList())}
-          />
-        )}
-        {notificationsOpen && (
-          <NotificationsPanel
-            notifications={notifications}
-            loading={notificationsLoading}
-            error={notificationsError}
-            showAll={notificationsShowAll}
-            onToggleShowAll={() => setNotificationsShowAll((v) => !v)}
-            onRefresh={() => { void refreshNotifications(); }}
-            onMarkAllRead={() => { void markAllNotificationsRead(); }}
-            markAllBusy={notificationsMarkAllBusy}
-            onMarkRead={(id) => { void markNotificationRead(id); }}
-            onIgnore={(id) => { void ignoreNotificationThread(id); }}
-            onUnsubscribe={(id) => { void unsubscribeNotificationThread(id); }}
-            busy={notificationBusy}
-            rowErrors={notificationRowErrors}
-            onClose={() => setView(backToList())}
-          />
-        )}
-        {actionsManagerOpen && (
-          <ActionsPanel
-            runs={workflowRuns}
-            workflows={workflows}
-            loading={actionsLoading}
-            error={actionsError}
-            authenticated={canPush}
-            runBusy={workflowRunBusy}
-            runErrors={workflowRunErrors}
-            onRerun={(runId) => { void rerunWorkflowRun(runId, false); }}
-            onRerunFailed={(runId) => { void rerunWorkflowRun(runId, true); }}
-            onCancel={(runId) => { void cancelWorkflowRun(runId); }}
-            dispatchWorkflowId={dispatchWorkflowId}
-            onDispatchWorkflowIdChange={setDispatchWorkflowId}
-            dispatchRef={dispatchRef}
-            onDispatchRefChange={setDispatchRef}
-            dispatchInputs={dispatchInputs}
-            onAddDispatchInputRow={addDispatchInputRow}
-            onRemoveDispatchInputRow={removeDispatchInputRow}
-            onUpdateDispatchInputRow={updateDispatchInputRow}
-            dispatchBusy={dispatchBusy}
-            dispatchError={dispatchError}
-            dispatchMessage={dispatchMessage}
-            onDispatch={() => { void dispatchWorkflow(); }}
-            onRefresh={() => { void refreshActions(); }}
-            onClose={() => setView(backToList())}
-          />
-        )}
-        {projectsManagerOpen && (
-          <ProjectsPanel
-            projects={projectsV2}
-            loading={projectsLoading}
-            error={projectsError}
-            authenticated={canPush}
-            selectedProjectId={selectedProjectId}
-            onSelectProject={setSelectedProjectId}
-            items={projectItems}
-            statusField={projectStatusField}
-            itemsLoading={projectItemsLoading}
-            itemsError={projectItemsError}
-            itemBusy={projectItemBusy}
-            itemErrors={projectItemErrors}
-            onSetStatus={(itemId, optionId, optionName) => { void setProjectItemStatus(itemId, optionId, optionName); }}
-            onRemoveItem={(itemId) => { void removeProjectItem(itemId); }}
-            addNumber={projectAddNumber}
-            onAddNumberChange={setProjectAddNumber}
-            addKind={projectAddKind}
-            onAddKindChange={setProjectAddKind}
-            addBusy={projectAddBusy}
-            addError={projectAddError}
-            onAddItem={() => { void addProjectItem(); }}
-            onRefresh={() => { void refreshProjects(); }}
-            onRefreshItems={() => { void refreshProjectItems(); }}
-            onClose={() => setView(backToList())}
-          />
-        )}
-        {discussionsManagerOpen && (
-          <DiscussionsPanel
-            discussions={discussions}
-            categories={discussionCategories}
-            auth={discussionsAuth}
-            canPush={canPush}
-            viewerLogin={viewerLogin}
-            loading={discussionsLoading}
-            error={discussionsError}
-            rowBusy={discussionRowBusy}
-            rowErrors={discussionRowErrors}
-            onSelect={toggleDiscussion}
-            onDelete={(discussion) => { void deleteDiscussionRow(discussion); }}
-            selected={selectedDiscussion}
-            detail={discussionDetail}
-            detailLoading={discussionDetailLoading}
-            detailError={discussionDetailError}
-            commentDraft={discussionCommentDraft}
-            onCommentDraftChange={setDiscussionCommentDraft}
-            commentBusy={discussionCommentBusy}
-            commentError={discussionCommentError}
-            onSubmitComment={() => { void submitDiscussionComment(); }}
-            commentBusyMap={discussionCommentBusyMap}
-            commentErrors={discussionCommentErrors}
-            onSetAnswer={(comment, answer) => { void setDiscussionAnswer(comment, answer); }}
-            onDeleteComment={(comment) => { void deleteDiscussionComment(comment); }}
-            createOpen={discussionCreateOpen}
-            onCreateOpenChange={setDiscussionCreateOpen}
-            newCategoryId={newDiscussionCategoryId}
-            onNewCategoryIdChange={setNewDiscussionCategoryId}
-            newTitle={newDiscussionTitle}
-            onNewTitleChange={setNewDiscussionTitle}
-            newBody={newDiscussionBody}
-            onNewBodyChange={setNewDiscussionBody}
-            createBusy={discussionCreateBusy}
-            createError={discussionCreateError}
-            onCreate={() => { void createDiscussion(); }}
-            onRefresh={() => { void refreshDiscussions(); }}
-            onClose={() => setView(backToList())}
-          />
-        )}
-        {/* Trigger buttons for the compose subpage (moved out of the composer
-            components themselves — those now always render in "open" form,
-            only ever mounted on the compose page). */}
-        {kind === "pulls" && !isAggregate && (
-          <div className="mb-3 flex justify-end">
-            <Button size="sm" onClick={() => setView(openCompose())}>
-              <Plus className="mr-2 size-3.5" />
-              New {caps.pullAbbrev}
-            </Button>
-          </div>
-        )}
-
-        {kind === "issues" && !isAggregate && (
-          <div className="mb-3 flex justify-end">
-            <Button size="sm" onClick={() => setView(openCompose())}>
-              <Plus className="mr-2 size-3.5" />
-              New issue
-            </Button>
-          </div>
-        )}
-
-        {transferNotice && (
-          <div className="flex items-center justify-between gap-2 rounded-md border border-success/40 bg-success/10 px-3 py-2 text-xs text-success">
-            <span className="flex items-center gap-1">
-              <CheckCircle2 className="size-3.5" />
-              {transferNotice.message}
-            </span>
-            <div className="flex shrink-0 items-center gap-2">
-              <Button size="sm" variant="ghost" className="h-6 px-2" onClick={() => { void api.openExternal(transferNotice.url); }}>
-                {t("Open")}
-              </Button>
-              <Button size="sm" variant="ghost" className="h-6 px-2" onClick={() => setTransferNotice(null)}>
-                {t("Dismiss")}
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {/* Credential errors are enriched server-side with the marker phrase
-            `Settings → ${GIT_HOST_TOKENS_SECTION}` (github.ts's
-            `privateRepoHint`, gitlab.ts's `authHint`, bitbucket.ts's
-            `bitbucketAccessHint`/`bitbucketViewerAccessHint`) — detecting it
-            via the shared `isCredentialError` helper (rather than a status
-            code we don't have at this layer) is what lets us swap the bare
-            error row for an actionable explainer, while every other
-            list-load failure keeps the plain row below. */}
-        {!loading && error && (
-          isCredentialError(error) ? (
-            <div
-              role="alert"
-              className="mx-auto my-6 flex max-w-md flex-col gap-3 rounded-md border border-warning/40 bg-warning/5 p-4"
-            >
-              <div className="flex items-center gap-2 text-sm font-medium text-foreground">
-                <KeyRound className="size-4 text-warning" />
-                Can&apos;t reach this repository
-              </div>
-              <p className="text-xs text-muted-foreground">{t("This is usually a missing or invalid credential.")}</p>
-              <p className="text-xs text-muted-foreground">{error}</p>
-              <div className="rounded-md border border-border/50 bg-background/40 p-3">
-                <div className="mb-1.5 text-[11px] font-medium text-muted-foreground">{t("If the repository is private:")}</div>
-                <ol className="list-decimal space-y-1 pl-4 text-xs text-muted-foreground">
-                  <li>{credentialSetupStep1(provider)}</li>
-                  <li>In Settings → {GIT_HOST_TOKENS_SECTION}, save it for the host named above.</li>
-                  <li>{t("Reopen this dialog. The Setup guide button inside the Settings section walks through each provider step by step.")}</li>
-                </ol>
-              </div>
-              {onOpenSettings && (
-                <div className="flex justify-end">
-                  <Button size="sm" onClick={onOpenSettings}>
-                    <Settings className="mr-2 size-3.5" />
-                    Open Settings
-                  </Button>
-                </div>
-              )}
-            </div>
-          ) : (
-            <div className="flex items-center justify-center gap-2 py-12 text-sm text-danger">
-              <AlertCircle className="size-4" /> {error}
-            </div>
-          )
-        )}
-
-        {loading && !result && (
-          <div className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground">
-            <Loader2 className="size-4 animate-spin" /> Loading GitHub…
-          </div>
-        )}
-
-        {!loading && !error && result && result.items.length === 0 && (
-          <div className="flex flex-col items-center justify-center gap-2 py-12 text-center text-sm text-muted-foreground">
-            <GitPullRequest className="size-6 opacity-40" />
-            No {kind === "pulls" ? caps.pullNounPlural.toLowerCase() : "issues"} match these filters.
-          </div>
-        )}
-
-        {result && result.items.length > 0 && (
-          <div className="flex flex-col gap-2">
-            <div className="px-1 text-xs text-muted-foreground">
-              {result.items.length} {kind === "pulls" ? caps.pullNounPlural.toLowerCase() : "issues"}
-            </div>
-            {result.items.map((item) => (
-              <GitHubItemRow
-                key={itemKey(item)}
-                item={item}
-                caps={caps}
-                repoBadge={isAggregate ? repoLabelFor(item) : undefined}
-                onToggle={() => openItemDetail(item)}
-              />
-            ))}
-            {/* "Load more" is disabled in aggregate mode (G8) — each aggregate
-                fetch already covers page 1 per repo; `result.hasMore` there
-                means "at least one repo's results were truncated to one page"
-                rather than "there's a page 2 to fetch". */}
-            {result.hasMore && !isAggregate && (
-              <div className="flex justify-center py-1">
-                <Button size="sm" variant="outline" disabled={loadingMore || loading || reloadPending} onClick={loadMore}>
-                  {loadingMore ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : null}
-                  Load more
-                </Button>
-              </div>
-            )}
-            {result.hasMore && isAggregate && (
-              <div className="px-1 text-[11px] text-muted-foreground">
-                {t("Some repositories have more results than shown here — switch to a single project to see them all.")}
-              </div>
-            )}
-          </div>
-        )}
+        </section>
         </>
         )}
       </div>
+      </GitCredentialsProvider>
+      </div>
     </Dialog>
+  );
+}
+
+/** The detail pane before anything is open: what's here and how to move. */
+function WorkspaceEmptyState({
+  kind,
+  pullNoun,
+  count,
+  canCompose,
+  onCompose,
+}: {
+  kind: GitHubItemKind;
+  pullNoun: string;
+  count: number | null;
+  canCompose: boolean;
+  onCompose: () => void;
+}) {
+  const noun = kind === "pulls" ? pullNoun : "issue";
+  return (
+    <div className="flex flex-1 flex-col items-center justify-center gap-4 p-10 text-center" data-testid="git-detail-empty">
+      <span className="flex size-12 items-center justify-center rounded-full bg-muted">
+        {kind === "pulls" ? <GitPullRequest className="size-6 text-muted-foreground" /> : <CircleDot className="size-6 text-muted-foreground" />}
+      </span>
+      <div>
+        <div className="text-base font-semibold">Pick a{noun === "issue" ? "n" : ""} {noun}{" "}{t("to open it here")}</div>
+        <div className="mt-1 max-w-sm text-sm text-muted-foreground">
+          {count === null ? t("Loading…") : count === 0 ? `No ${noun}s match these filters yet.` : t("Read it, review it, merge it or hand it to an agent without leaving the app.")}
+        </div>
+      </div>
+      <div className="flex items-center gap-1.5 text-2xs text-muted-foreground">
+        <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono">↑</kbd>
+        <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono">↓</kbd>
+        {t("to move through the list")}
+      </div>
+      {canCompose && (
+        <Button size="sm" variant="outline" onClick={onCompose}>
+          <Plus className="mr-1.5 size-3.5" />
+          New {noun}
+        </Button>
+      )}
+    </div>
   );
 }
 
@@ -4427,11 +4708,13 @@ function PullComposer({
           <span className="inline-flex items-center gap-1 text-[11px] text-danger">
             <AlertCircle className="size-3.5" />
             {error}
+            <CredentialFixButton error={error} />
           </span>
         )}
       </div>
       <div className="grid gap-2">
         <Input
+          dictate="title"
           value={title}
           onChange={(e) => onTitleChange(e.target.value)}
           placeholder={t("Title")}
@@ -4457,6 +4740,7 @@ function PullComposer({
           />
         </div>
         <Textarea
+          dictate="prose"
           value={body}
           onChange={(e) => onBodyChange(e.target.value)}
           placeholder={t("Markdown body...")}
@@ -4492,6 +4776,7 @@ function PullComposer({
             <span className="inline-flex items-center gap-1 text-[11px] text-danger">
               <AlertCircle className="size-3.5" />
               {pushError}
+              <CredentialFixButton error={pushError} />
             </span>
           )}
         </div>
@@ -4507,7 +4792,7 @@ function PullComposer({
             disabled={submitting}
             onChange={(e) => onDraftChange(e.target.checked)}
           />
-          Draft
+          {t("Draft")}
         </label>
         <div className="flex justify-end gap-2">
           <Button size="sm" variant="ghost" disabled={submitting} onClick={onCancel}>
@@ -4571,11 +4856,13 @@ function IssueComposer({
           <span className="inline-flex items-center gap-1 text-[11px] text-danger">
             <AlertCircle className="size-3.5" />
             {error}
+            <CredentialFixButton error={error} />
           </span>
         )}
       </div>
       <div className="grid gap-2">
         <Input
+          dictate="title"
           value={title}
           onChange={(e) => onTitleChange(e.target.value)}
           placeholder={t("Title")}
@@ -4583,6 +4870,7 @@ function IssueComposer({
           disabled={submitting}
         />
         <Textarea
+          dictate="prose"
           value={body}
           onChange={(e) => onBodyChange(e.target.value)}
           placeholder={t("Markdown body...")}
@@ -4663,7 +4951,8 @@ function LabelManager({
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const create = async () => {
+  const scope = useSubmitScope();
+  const create = () => scope.track(async () => {
     const n = name.trim();
     if (!n || creating) return;
     setCreating(true);
@@ -4678,10 +4967,10 @@ function LabelManager({
     } finally {
       setCreating(false);
     }
-  };
+  });
 
   return (
-    <div className="mb-3 rounded-md border border-border/60 bg-card p-3">
+    <div ref={scope.ref} className="mb-3 rounded-md border border-border/60 bg-card p-3">
       <div className="mb-2 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
           <Tag className="size-3.5" />
@@ -4702,7 +4991,7 @@ function LabelManager({
           <span className="size-4 shrink-0 rounded-full border border-border/60" style={{ backgroundColor: labelSwatch(color) }} />
           <Input {...IDENTIFIER_INPUT_PROPS} value={color} onChange={(e) => setColor(e.target.value)} placeholder="hex" className="h-8 w-20 text-xs" disabled={creating || !authenticated} />
         </div>
-        <Input value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t("Description (optional)")} className="h-8 text-xs" disabled={creating || !authenticated} />
+        <Input dictate="title" value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t("Description (optional)")} className="h-8 text-xs" disabled={creating || !authenticated} />
         <Button
           size="sm"
           disabled={creating || !name.trim() || !authenticated}
@@ -4710,13 +4999,14 @@ function LabelManager({
           onClick={() => { void create(); }}
         >
           {creating ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <Plus className="mr-2 size-3.5" />}
-          Add
+          {t("Add")}
         </Button>
       </div>
       {error && (
         <div className="mb-2 flex items-center gap-1 text-[11px] text-danger">
           <AlertCircle className="size-3.5" />
           {error}
+          <CredentialFixButton error={error} />
         </div>
       )}
       <div className="max-h-56 space-y-1 overflow-y-auto">
@@ -4751,7 +5041,8 @@ function LabelRow({
 
   const reset = () => { setName(label.name); setColor(label.color); setDescription(label.description); setError(null); };
 
-  const save = async () => {
+  const scope = useSubmitScope();
+  const save = () => scope.track(async () => {
     if (busy || !name.trim()) return;
     setBusy("save");
     setError(null);
@@ -4763,7 +5054,7 @@ function LabelRow({
     } finally {
       setBusy(null);
     }
-  };
+  });
 
   const del = async () => {
     if (busy) return;
@@ -4780,19 +5071,20 @@ function LabelRow({
 
   if (editing) {
     return (
-      <div className="rounded border border-border/60 p-2">
+      <div ref={scope.ref} className="rounded border border-border/60 p-2">
         <div className="grid gap-2 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1.4fr)]">
           <Input {...IDENTIFIER_INPUT_PROPS} value={name} onChange={(e) => setName(e.target.value)} className="h-7 text-xs" disabled={busy === "save"} />
           <div className="flex items-center gap-1">
             <span className="size-4 shrink-0 rounded-full border border-border/60" style={{ backgroundColor: labelSwatch(color) }} />
             <Input {...IDENTIFIER_INPUT_PROPS} value={color} onChange={(e) => setColor(e.target.value)} placeholder="hex" className="h-7 w-20 text-xs" disabled={busy === "save"} />
           </div>
-          <Input value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t("Description")} className="h-7 text-xs" disabled={busy === "save"} />
+          <Input dictate="title" value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t("Description")} className="h-7 text-xs" disabled={busy === "save"} />
         </div>
         {error && (
           <div className="mt-1 flex items-center gap-1 text-[11px] text-danger">
             <AlertCircle className="size-3.5" />
             {error}
+            <CredentialFixButton error={error} />
           </div>
         )}
         <div className="mt-1 flex justify-end gap-2">
@@ -4801,7 +5093,7 @@ function LabelRow({
           </Button>
           <Button size="sm" className="h-6 px-2 text-[11px]" disabled={busy === "save" || !name.trim()} onClick={() => { void save(); }}>
             {busy === "save" ? <Loader2 className="mr-1 size-3 animate-spin" /> : <FilePen className="mr-1 size-3" />}
-            Save
+            {t("Save")}
           </Button>
         </div>
       </div>
@@ -4890,7 +5182,8 @@ function MilestoneManager({
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const create = async () => {
+  const scope = useSubmitScope();
+  const create = () => scope.track(async () => {
     const t = title.trim();
     if (!t || creating) return;
     setCreating(true);
@@ -4905,10 +5198,10 @@ function MilestoneManager({
     } finally {
       setCreating(false);
     }
-  };
+  });
 
   return (
-    <div className="mb-3 rounded-md border border-border/60 bg-card p-3">
+    <div ref={scope.ref} className="mb-3 rounded-md border border-border/60 bg-card p-3">
       <div className="mb-2 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
           <Milestone className="size-3.5" />
@@ -4924,9 +5217,9 @@ function MilestoneManager({
         </div>
       </div>
       <div className="mb-2 grid gap-2 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1.4fr)_auto]">
-        <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder={t("Title")} className="h-8 text-xs" disabled={creating || !authenticated} />
+        <Input dictate="title" value={title} onChange={(e) => setTitle(e.target.value)} placeholder={t("Title")} className="h-8 text-xs" disabled={creating || !authenticated} />
         <Input type="date" value={dueOn} onChange={(e) => setDueOn(e.target.value)} title={t("Due date (optional)")} className="h-8 w-36 text-xs" disabled={creating || !authenticated} />
-        <Input value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t("Description (optional)")} className="h-8 text-xs" disabled={creating || !authenticated} />
+        <Input dictate="title" value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t("Description (optional)")} className="h-8 text-xs" disabled={creating || !authenticated} />
         <Button
           size="sm"
           disabled={creating || !title.trim() || !authenticated}
@@ -4934,13 +5227,14 @@ function MilestoneManager({
           onClick={() => { void create(); }}
         >
           {creating ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <Plus className="mr-2 size-3.5" />}
-          Add
+          {t("Add")}
         </Button>
       </div>
       {error && (
         <div className="mb-2 flex items-center gap-1 text-[11px] text-danger">
           <AlertCircle className="size-3.5" />
           {error}
+          <CredentialFixButton error={error} />
         </div>
       )}
       <div className="max-h-56 space-y-1 overflow-y-auto">
@@ -4983,7 +5277,8 @@ function MilestoneRow({
     setError(null);
   };
 
-  const save = async () => {
+  const scope = useSubmitScope();
+  const save = () => scope.track(async () => {
     if (busy || !title.trim()) return;
     setBusy("save");
     setError(null);
@@ -4997,7 +5292,7 @@ function MilestoneRow({
     } finally {
       setBusy(null);
     }
-  };
+  });
 
   const toggleState = async () => {
     if (busy) return;
@@ -5027,16 +5322,17 @@ function MilestoneRow({
 
   if (editing) {
     return (
-      <div className="rounded border border-border/60 p-2">
+      <div ref={scope.ref} className="rounded border border-border/60 p-2">
         <div className="grid gap-2 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1.4fr)]">
-          <Input value={title} onChange={(e) => setTitle(e.target.value)} className="h-7 text-xs" disabled={busy === "save"} />
+          <Input dictate="title" value={title} onChange={(e) => setTitle(e.target.value)} className="h-7 text-xs" disabled={busy === "save"} />
           <Input type="date" value={dueOn} onChange={(e) => setDueOn(e.target.value)} title={t("Due date")} className="h-7 w-36 text-xs" disabled={busy === "save"} />
-          <Input value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t("Description")} className="h-7 text-xs" disabled={busy === "save"} />
+          <Input dictate="title" value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t("Description")} className="h-7 text-xs" disabled={busy === "save"} />
         </div>
         {error && (
           <div className="mt-1 flex items-center gap-1 text-[11px] text-danger">
             <AlertCircle className="size-3.5" />
             {error}
+            <CredentialFixButton error={error} />
           </div>
         )}
         <div className="mt-1 flex justify-end gap-2">
@@ -5045,7 +5341,7 @@ function MilestoneRow({
           </Button>
           <Button size="sm" className="h-6 px-2 text-[11px]" disabled={busy === "save" || !title.trim()} onClick={() => { void save(); }}>
             {busy === "save" ? <Loader2 className="mr-1 size-3 animate-spin" /> : <FilePen className="mr-1 size-3" />}
-            Save
+            {t("Save")}
           </Button>
         </div>
       </div>
@@ -5083,7 +5379,7 @@ function MilestoneRow({
           disabled={!!busy || !authenticated}
           onClick={() => { void toggleState(); }}
         >
-          {busy === "state" ? <Loader2 className="size-3 animate-spin" /> : milestone.state === "open" ? "Close" : "Reopen"}
+          {busy === "state" ? <Loader2 className="size-3 animate-spin" /> : milestone.state === "open" ? t("Close") : "Reopen"}
         </Button>
         {confirm ? (
           <>
@@ -5149,7 +5445,8 @@ function ReleasesManager({
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const create = async () => {
+  const scope = useSubmitScope();
+  const create = () => scope.track(async () => {
     const t = tagName.trim();
     if (!t || creating) return;
     setCreating(true);
@@ -5166,10 +5463,10 @@ function ReleasesManager({
     } finally {
       setCreating(false);
     }
-  };
+  });
 
   return (
-    <div className="mb-3 rounded-md border border-border/60 bg-card p-3">
+    <div ref={scope.ref} className="mb-3 rounded-md border border-border/60 bg-card p-3">
       <div className="mb-2 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
           <Rocket className="size-3.5" />
@@ -5196,26 +5493,28 @@ function ReleasesManager({
           list="github-dialog-release-tags"
           disabled={creating || !authenticated}
         />
-        <Input value={name} onChange={(e) => setName(e.target.value)} placeholder={t("Release title (optional)")} className="h-8 text-xs" disabled={creating || !authenticated} />
+        <Input dictate="title" value={name} onChange={(e) => setName(e.target.value)} placeholder={t("Release title (optional)")} className="h-8 text-xs" disabled={creating || !authenticated} />
         <datalist id="github-dialog-release-tags">
           {tags.map((t) => <option key={t.name} value={t.name} />)}
         </datalist>
       </div>
       <Textarea
+        dictate="prose"
+        wrapperClassName="mb-2"
         value={body}
         onChange={(e) => setBody(e.target.value)}
         placeholder={t("Release notes (optional, markdown)")}
-        className="mb-2 min-h-16 resize-y text-xs"
+        className="min-h-16 resize-y text-xs"
         disabled={creating || !authenticated}
       />
       <div className="mb-2 flex flex-wrap items-center gap-3">
         <label className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
           <input type="checkbox" checked={draft} disabled={creating || !authenticated} onChange={(e) => setDraft(e.target.checked)} />
-          Draft
+          {t("Draft")}
         </label>
         <label className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
           <input type="checkbox" checked={prerelease} disabled={creating || !authenticated} onChange={(e) => setPrerelease(e.target.checked)} />
-          Pre-release
+          {t("Pre-release")}
         </label>
         <Button
           size="sm"
@@ -5225,13 +5524,14 @@ function ReleasesManager({
           onClick={() => { void create(); }}
         >
           {creating ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <Plus className="mr-2 size-3.5" />}
-          Add
+          {t("Add")}
         </Button>
       </div>
       {error && (
         <div className="mb-2 flex items-center gap-1 text-[11px] text-danger">
           <AlertCircle className="size-3.5" />
           {error}
+          <CredentialFixButton error={error} />
         </div>
       )}
       <div className="max-h-56 space-y-1 overflow-y-auto">
@@ -5276,7 +5576,8 @@ function ReleaseRow({
     setError(null);
   };
 
-  const save = async () => {
+  const scope = useSubmitScope();
+  const save = () => scope.track(async () => {
     if (busy) return;
     setBusy("save");
     setError(null);
@@ -5288,7 +5589,7 @@ function ReleaseRow({
     } finally {
       setBusy(null);
     }
-  };
+  });
 
   const del = async () => {
     if (busy) return;
@@ -5305,26 +5606,27 @@ function ReleaseRow({
 
   if (editing) {
     return (
-      <div className="rounded border border-border/60 p-2">
+      <div ref={scope.ref} className="rounded border border-border/60 p-2">
         <div className="grid gap-2 md:grid-cols-[minmax(0,0.6fr)_minmax(0,1fr)]">
           <span className="flex items-center truncate rounded border border-border/60 px-2 text-[11px] text-muted-foreground">{release.tagName}</span>
-          <Input value={name} onChange={(e) => setName(e.target.value)} placeholder={t("Release title")} className="h-7 text-xs" disabled={busy === "save"} />
+          <Input dictate="title" value={name} onChange={(e) => setName(e.target.value)} placeholder={t("Release title")} className="h-7 text-xs" disabled={busy === "save"} />
         </div>
-        <Textarea value={body} onChange={(e) => setBody(e.target.value)} placeholder={t("Release notes")} className="mt-2 min-h-16 resize-y text-xs" disabled={busy === "save"} />
+        <Textarea dictate="prose" wrapperClassName="mt-2" value={body} onChange={(e) => setBody(e.target.value)} placeholder={t("Release notes")} className="min-h-16 resize-y text-xs" disabled={busy === "save"} />
         <div className="mt-2 flex flex-wrap items-center gap-3">
           <label className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
             <input type="checkbox" checked={draft} disabled={busy === "save"} onChange={(e) => setDraft(e.target.checked)} />
-            Draft
+            {t("Draft")}
           </label>
           <label className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
             <input type="checkbox" checked={prerelease} disabled={busy === "save"} onChange={(e) => setPrerelease(e.target.checked)} />
-            Pre-release
+            {t("Pre-release")}
           </label>
         </div>
         {error && (
           <div className="mt-1 flex items-center gap-1 text-[11px] text-danger">
             <AlertCircle className="size-3.5" />
             {error}
+            <CredentialFixButton error={error} />
           </div>
         )}
         <div className="mt-1 flex justify-end gap-2">
@@ -5333,7 +5635,7 @@ function ReleaseRow({
           </Button>
           <Button size="sm" className="h-6 px-2 text-[11px]" disabled={busy === "save"} onClick={() => { void save(); }}>
             {busy === "save" ? <Loader2 className="mr-1 size-3 animate-spin" /> : <FilePen className="mr-1 size-3" />}
-            Save
+            {t("Save")}
           </Button>
         </div>
       </div>
@@ -5478,12 +5780,13 @@ function NotificationsPanel({
         <div className="mb-2 flex items-center gap-1 text-[11px] text-danger">
           <AlertCircle className="size-3.5" />
           {error}
+          <CredentialFixButton error={error} />
         </div>
       )}
       <div className="max-h-72 space-y-1 overflow-y-auto">
         {!error && notifications.length === 0 ? (
           <div className="px-1 py-2 text-[11px] text-muted-foreground">
-            {loading ? "Loading…" : "No notifications."}
+            {loading ? t("Loading…") : "No notifications."}
           </div>
         ) : (
           notifications.map((n) => (
@@ -5592,6 +5895,7 @@ function NotificationRow({
         <div className="mt-0.5 flex items-center gap-1 pl-3.5 text-[11px] text-danger">
           <AlertCircle className="size-3.5" />
           {error}
+          <CredentialFixButton error={error} />
         </div>
       )}
     </div>
@@ -5691,12 +5995,13 @@ function ActionsPanel({
         <div className="mb-2 flex items-center gap-1 text-[11px] text-danger">
           <AlertCircle className="size-3.5" />
           {error}
+          <CredentialFixButton error={error} />
         </div>
       )}
       <div className="mb-3 max-h-56 space-y-1 overflow-y-auto">
         {!error && runs.length === 0 ? (
           <div className="px-1 py-2 text-[11px] text-muted-foreground">
-            {loading ? "Loading…" : "No recent workflow runs."}
+            {loading ? t("Loading…") : "No recent workflow runs."}
           </div>
         ) : (
           runs.map((r) => (
@@ -5788,6 +6093,7 @@ function ActionsPanel({
           <div className="mb-2 flex items-center gap-1 text-[11px] text-danger">
             <AlertCircle className="size-3.5" />
             {dispatchError}
+            <CredentialFixButton error={dispatchError} />
           </div>
         )}
         {dispatchMessage && !dispatchError && (
@@ -5804,7 +6110,7 @@ function ActionsPanel({
             onClick={onDispatch}
           >
             {dispatchBusy ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <Play className="mr-2 size-3.5" />}
-            Run
+            {t("Run")}
           </Button>
         </div>
       </div>
@@ -5906,6 +6212,7 @@ function WorkflowRunRow({
         <div className="mt-0.5 flex items-center gap-1 pl-0.5 text-[11px] text-danger">
           <AlertCircle className="size-3.5" />
           {error}
+          <CredentialFixButton error={error} />
         </div>
       )}
     </div>
@@ -5970,7 +6277,7 @@ function ProjectsPanel({
       <div className="mb-2 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
           <Kanban className="size-3.5" />
-          Projects{projects.length > 0 && ` (${projects.length})`}
+          {t("Projects")}{projects.length > 0 && ` (${projects.length})`}
         </div>
         <div className="flex items-center gap-1">
           <Button size="icon" variant="ghost" className="size-6" title={t("Refresh projects")} aria-label={t("Refresh projects")} disabled={loading} onClick={onRefresh}>
@@ -5985,6 +6292,7 @@ function ProjectsPanel({
         <div className="mb-2 flex items-center gap-1 text-[11px] text-danger">
           <AlertCircle className="size-3.5" />
           {error}
+          <CredentialFixButton error={error} />
         </div>
       )}
       <div className="mb-2">
@@ -6031,12 +6339,13 @@ function ProjectsPanel({
             <div className="mb-2 flex items-center gap-1 text-[11px] text-danger">
               <AlertCircle className="size-3.5" />
               {itemsError}
+              <CredentialFixButton error={itemsError} />
             </div>
           )}
           <div className="mb-3 max-h-56 space-y-1 overflow-y-auto">
             {!itemsError && items.length === 0 ? (
               <div className="px-1 py-2 text-[11px] text-muted-foreground">
-                {itemsLoading ? "Loading…" : "No items on this project board."}
+                {itemsLoading ? t("Loading…") : "No items on this project board."}
               </div>
             ) : (
               items.map((it) => (
@@ -6078,7 +6387,7 @@ function ProjectsPanel({
                 placeholder="#number"
                 className="h-8 flex-1 text-xs"
                 disabled={addBusy || !authenticated}
-                onKeyDown={(e) => { if (e.key === "Enter" && !addDisabled) onAddItem(); }}
+                onKeyDown={(e) => { if (e.key === "Enter" && !isImeKey(e) && !addDisabled) onAddItem(); }}
               />
               <Button
                 size="sm"
@@ -6087,13 +6396,14 @@ function ProjectsPanel({
                 onClick={onAddItem}
               >
                 {addBusy ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <Plus className="mr-2 size-3.5" />}
-                Add
+                {t("Add")}
               </Button>
             </div>
             {addError && (
               <div className="flex items-center gap-1 text-[11px] text-danger">
                 <AlertCircle className="size-3.5" />
                 {addError}
+                <CredentialFixButton error={addError} />
               </div>
             )}
           </div>
@@ -6177,6 +6487,7 @@ function ProjectItemRow({
         <div className="mt-0.5 flex items-center gap-1 pl-0.5 text-[11px] text-danger">
           <AlertCircle className="size-3.5" />
           {error}
+          <CredentialFixButton error={error} />
         </div>
       )}
     </div>
@@ -6272,7 +6583,7 @@ function DiscussionsPanel({
       <div className="mb-2 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
           <MessagesSquare className="size-3.5" />
-          <span>Discussions{discussions.length > 0 && ` (${discussions.length})`}</span>
+          <span>{t("Discussions")}{discussions.length > 0 && ` (${discussions.length})`}</span>
           {!authenticated && <span className="text-[10px]">· unauthenticated</span>}
         </div>
         <div className="flex items-center gap-1">
@@ -6299,6 +6610,7 @@ function DiscussionsPanel({
         <div className="mb-2 flex items-center gap-1 text-[11px] text-danger">
           <AlertCircle className="size-3.5" />
           {error}
+          <CredentialFixButton error={error} />
         </div>
       )}
 
@@ -6319,14 +6631,17 @@ function DiscussionsPanel({
               ))}
             </Select>
             <Input
+              dictate="title"
+              wrapperClassName="flex-1"
               value={newTitle}
               onChange={(e) => onNewTitleChange(e.target.value)}
               placeholder={t("Title")}
-              className="h-8 flex-1 text-xs"
+              className="h-8 text-xs"
               disabled={createBusy}
             />
           </div>
           <Textarea
+            dictate="prose"
             value={newBody}
             onChange={(e) => onNewBodyChange(e.target.value)}
             placeholder={t("Write your discussion…")}
@@ -6343,6 +6658,7 @@ function DiscussionsPanel({
             <div className="mt-1 flex items-center gap-1 text-[11px] text-danger">
               <AlertCircle className="size-3.5" />
               {createError}
+              <CredentialFixButton error={createError} />
             </div>
           )}
         </div>
@@ -6351,7 +6667,7 @@ function DiscussionsPanel({
       <div className="max-h-96 space-y-1 overflow-y-auto">
         {!error && discussions.length === 0 ? (
           <div className="px-1 py-2 text-[11px] text-muted-foreground">
-            {loading ? "Loading…" : "No discussions yet."}
+            {loading ? t("Loading…") : "No discussions yet."}
           </div>
         ) : (
           discussions.map((d) => (
@@ -6465,6 +6781,7 @@ function DiscussionRow({
         <div className="flex items-center gap-1 px-2 pb-1.5 text-[11px] text-danger">
           <AlertCircle className="size-3.5" />
           {error}
+          <CredentialFixButton error={error} />
         </div>
       )}
       {children}
@@ -6516,6 +6833,7 @@ function DiscussionDetailView({
         <div className="flex items-center gap-1 py-2 text-[11px] text-danger">
           <AlertCircle className="size-3.5" />
           {error}
+          <CredentialFixButton error={error} />
         </div>
       )}
       {detail && (
@@ -6524,6 +6842,7 @@ function DiscussionDetailView({
             <div className="agetor-md mb-2 max-h-40 overflow-y-auto rounded border border-border/50 bg-background/40 px-2 py-1.5 text-xs">
               <ReactMarkdown
                 remarkPlugins={[remarkGfm]}
+                rehypePlugins={GH_MD_REHYPE_PLUGINS}
                 components={GH_MD_COMPONENTS}
                 urlTransform={MD_URL_TRANSFORM}
               >
@@ -6552,6 +6871,7 @@ function DiscussionDetailView({
           </div>
           <div className="mt-2 rounded border border-border/50 bg-background/40 p-1.5">
             <Textarea
+              dictate="prose"
               value={commentDraft}
               onChange={(e) => onCommentDraftChange(e.target.value)}
               placeholder={authenticated ? "Add a comment…" : "Sign in to GitHub to comment"}
@@ -6563,6 +6883,7 @@ function DiscussionDetailView({
                 <div className="flex items-center gap-1 text-[11px] text-danger">
                   <AlertCircle className="size-3.5" />
                   {commentError}
+                  <CredentialFixButton error={commentError} />
                 </div>
               )}
               <div className="ml-auto">
@@ -6612,7 +6933,7 @@ function DiscussionCommentRow({
         <span>{fmtDate(comment.createdAt)}</span>
         {comment.isAnswer && (
           <span className="flex items-center gap-0.5 rounded bg-success/10 px-1.5 py-0.5 text-[10px] font-medium text-success">
-            <Check className="size-3" /> Answer
+            <Check className="size-3" />{" "}{t("Answer")}
           </span>
         )}
         <div className="ml-auto flex items-center gap-1">
@@ -6632,7 +6953,7 @@ function DiscussionCommentRow({
             size="icon"
             variant="ghost"
             className="size-5 text-muted-foreground hover:text-danger"
-            title={canDelete ? "Delete comment" : PUSH_ONLY_TITLE}
+            title={canDelete ? t("Delete comment") : PUSH_ONLY_TITLE}
             aria-label={t("Delete comment")}
             disabled={isBusy || !canDelete}
             onClick={onDelete}
@@ -6644,6 +6965,7 @@ function DiscussionCommentRow({
       <div className="agetor-md text-xs">
         <ReactMarkdown
           remarkPlugins={[remarkGfm]}
+          rehypePlugins={GH_MD_REHYPE_PLUGINS}
           components={GH_MD_COMPONENTS}
           urlTransform={MD_URL_TRANSFORM}
         >
@@ -6654,6 +6976,7 @@ function DiscussionCommentRow({
         <div className="mt-1 flex items-center gap-1 text-[11px] text-danger">
           <AlertCircle className="size-3.5" />
           {error}
+          <CredentialFixButton error={error} />
         </div>
       )}
     </div>
@@ -6744,6 +7067,7 @@ function GitHubItemRow({
             <div className="agetor-md mt-2 max-h-28 overflow-hidden text-xs text-muted-foreground">
               <ReactMarkdown
                 remarkPlugins={[remarkGfm]}
+                rehypePlugins={GH_MD_REHYPE_PLUGINS}
                 components={GH_MD_COMPONENTS}
                 urlTransform={MD_URL_TRANSFORM}
               >
@@ -6790,9 +7114,12 @@ function GitHubItemDetail({
   caps,
   provider,
   itemPath,
+  repoBadge,
+  onBack,
   canPush,
   viewerLogin,
   onOpenPipelines,
+  onOpenSettingsAgents,
   diff,
   diffLoading,
   diffError,
@@ -6811,12 +7138,21 @@ function GitHubItemDetail({
   linkedIssues,
   reviewComments,
   reviewCommentsLoading,
+  reviewCommentsTruncated,
   reviewCommentError,
+  reviews,
+  reviewsLoading,
+  reviewsTruncated,
+  reviewUnavailable,
+  reviewError,
+  reviewSummary,
+  reviewDecision,
   reviewReplyDrafts,
   reviewReplySubmitting,
   applySuggestionBusy,
   comments,
   commentsLoading,
+  commentsTruncated,
   commentError,
   commentDraft,
   commentSubmitting,
@@ -6864,6 +7200,8 @@ function GitHubItemDetail({
   onSubmitReviewReply,
   reviewThreads,
   reviewThreadsTruncated,
+  reviewThreadsReported,
+  reviewThreadsFailed,
   onToggleThreadResolved,
   onEditReviewComment,
   onDeleteReviewComment,
@@ -6871,6 +7209,7 @@ function GitHubItemDetail({
   onEditComment,
   onDeleteComment,
   onRetryReviewComments,
+  onRetryReviews,
   onLabelDraftChange,
   onAssigneeDraftChange,
   onMilestoneDraftChange,
@@ -6906,10 +7245,16 @@ function GitHubItemDetail({
   // "unsupported on this provider's core API".
   provider: GitProvider | "mixed" | null;
   itemPath: string;
+  /** Aggregate mode: the repository this item belongs to. */
+  repoBadge?: string;
+  /** Closes the item and returns to the list. */
+  onBack: () => void;
   canPush: boolean;
   viewerLogin: string;
   /** Forwarded to the task-launch dialogs' Pipeline picker manage row. */
   onOpenPipelines?: () => void;
+  /** Settings → Agents: the launch dialogs' "Manage agents…" row (the inner dialog has already closed itself). */
+  onOpenSettingsAgents?: () => void;
   diff?: TaskDiff;
   diffLoading: boolean;
   diffError?: string;
@@ -6928,12 +7273,21 @@ function GitHubItemDetail({
   linkedIssues?: GitHubLinkedIssue[];
   reviewComments?: GitHubPullLineComment[];
   reviewCommentsLoading: boolean;
+  reviewCommentsTruncated: boolean;
   reviewCommentError?: string;
+  reviews?: GitHubPullReview[];
+  reviewsLoading: boolean;
+  reviewsTruncated: boolean;
+  reviewUnavailable?: string | null;
+  reviewError?: string;
+  reviewSummary?: GitHubPullReviewSummary;
+  reviewDecision?: string | null;
   reviewReplyDrafts: Record<number, string | undefined>;
   reviewReplySubmitting: Record<number, boolean | undefined>;
   applySuggestionBusy: Record<number, boolean | undefined>;
   comments?: GitHubComment[];
   commentsLoading: boolean;
+  commentsTruncated: boolean;
   commentError?: string;
   commentDraft: string;
   commentSubmitting: boolean;
@@ -6981,6 +7335,10 @@ function GitHubItemDetail({
   onSubmitReviewReply: (commentId: number) => void;
   reviewThreads: GitHubReviewThread[];
   reviewThreadsTruncated: boolean;
+  /** The provider reports thread resolution (GitHub). */
+  reviewThreadsReported: boolean;
+  /** The thread fetch failed, so resolution is unknown. */
+  reviewThreadsFailed: boolean;
   onToggleThreadResolved: (thread: GitHubReviewThread) => Promise<void>;
   onEditReviewComment: (commentId: number, body: string) => Promise<void>;
   onDeleteReviewComment: (commentId: number) => Promise<void>;
@@ -6988,6 +7346,7 @@ function GitHubItemDetail({
   onEditComment: (commentId: number, body: string) => Promise<void>;
   onDeleteComment: (commentId: number) => Promise<void>;
   onRetryReviewComments: () => void;
+  onRetryReviews: () => void;
   onLabelDraftChange: (body: string) => void;
   onAssigneeDraftChange: (body: string) => void;
   onMilestoneDraftChange: (body: string) => void;
@@ -7023,6 +7382,8 @@ function GitHubItemDetail({
   // wider flag, while genuinely push-only actions (merge, lock, pin, transfer,
   // labels/milestones, reviewers, auto-merge) stay on `canPush` alone.
   const canModifyOwn = canPush || (!!viewerLogin && item.author?.login === viewerLogin);
+  // The sidebar's triage editor, closed until asked for.
+  const [triageOpen, setTriageOpen] = useState(false);
   // Identifies the (repo dir, PR number) a binary diff blob request needs.
   // Null gates PullDiff back to the plain placeholder for a non-PR item, or
   // when `provider` isn't a single concrete provider (`"mixed"` — a batch
@@ -7033,93 +7394,241 @@ function GitHubItemDetail({
     () => (provider !== "mixed" && provider !== null && item.kind === "pulls" ? { repoDir: itemPath, number: item.number } : null),
     [provider, item.kind, item.number, itemPath],
   );
-  return (
-    <div>
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <div className="text-[11px] font-medium uppercase text-muted-foreground">
-          {item.kind === "pulls" ? caps.pullNoun : "Issue"} #{item.number}
-        </div>
-        {!editorOpen && (
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-7"
-            disabled={!canModifyOwn}
-            title={canModifyOwn ? undefined : PUSH_ONLY_TITLE}
-            onClick={() => onEditToggle(true)}
+  // The agent launches on a pull request (Review, Reply, Fix checks, Address
+  // comments): the pull's launch facts, once the mergeability fetch has given
+  // its branches. Null disables every entry point.
+  const agentPull = pullAgentPullOf(item, provider, mergeability);
+  const [agentLaunch, setAgentLaunch] = useState<
+    | { purpose: "review" }
+    | { purpose: "reply"; comment: PullAgentComment }
+    | { purpose: "fix-checks"; failedChecks: PullAgentFailedCheck[] }
+    | { purpose: "address-reviews"; threads: PullAgentComment[] }
+    | null
+  >(null);
+  // What the last agent launch did: created a task, or sent a message to one.
+  const [agentLaunchConfirmed, setAgentLaunchConfirmed] = useState<LaunchOutcome | null>(null);
+  const agentContext: PullAgentTaskContext | null =
+    agentLaunch && agentPull
+      ? {
+          purpose: agentLaunch.purpose,
+          path: itemPath,
+          pull: agentPull,
+          comment: agentLaunch.purpose === "reply" ? agentLaunch.comment : null,
+          failedChecks: agentLaunch.purpose === "fix-checks" ? agentLaunch.failedChecks : null,
+          threads: agentLaunch.purpose === "address-reviews" ? agentLaunch.threads : null,
+        }
+      : null;
+  const onReviewWithAgent = agentPull ? () => setAgentLaunch({ purpose: "review" }) : undefined;
+  const onReplyWithAgent = agentPull ? (comment: PullAgentComment) => setAgentLaunch({ purpose: "reply", comment }) : undefined;
+
+  // "Work on this with Agetor" for an issue: the page's main action.
+  const [issueTaskOpen, setIssueTaskOpen] = useState(false);
+  const [issueTaskConfirmed, setIssueTaskConfirmed] = useState<LaunchOutcome | null>(null);
+  // Stable identity across re-renders (the board's 2s poll re-renders this
+  // whole tree): CreateTaskFromIssueDialog's fetch/reset effect must not see a
+  // new object every render, or it refetches and wipes the user's edits.
+  const issueTaskContext = useMemo(
+    () => ({ path: itemPath, number: item.number, url: item.htmlUrl, title: item.title }),
+    [itemPath, item.number, item.htmlUrl, item.title],
+  );
+
+  const isPull = item.kind === "pulls";
+  const pullOpen = isPull && item.state === "open";
+  const [tab, setTab] = useState<PullTab>("conversation");
+  // Files changed stays mounted once opened (hidden on the other tabs): the
+  // inline comment being typed and its line live in the diff's own state.
+  const [filesMounted, setFilesMounted] = useState(false);
+  useEffect(() => {
+    if (tab === "files") setFilesMounted(true);
+  }, [tab]);
+  // Only statuses of the head the check runs describe: a status cached for an
+  // older head would count its failures against the new one.
+  const headStatus = commitStatus && checks?.sha && commitStatus.ref !== checks.sha ? undefined : commitStatus;
+  const checksSummary = isPull && (checks || headStatus) ? summarizeChecks(checks?.checkRuns, headStatus) : null;
+  const decision = applyReviewDecision(reviewSummary, reviewDecision)?.decision ?? null;
+  const decisionChip = reviewDecisionChip(decision);
+  const mergeView = pullOpen && mergeability ? mergeabilityView(mergeability) : null;
+  // Open review threads: a root comment whose thread isn't resolved (when the
+  // provider reports threads), with its replies folded into the body.
+  const openThreads = useMemo(
+    () => (isPull ? openReviewThreadsForAgent(reviewComments, reviewThreads, reviewThreadsReported) : []),
+    [isPull, reviewComments, reviewThreads, reviewThreadsReported],
+  );
+  // Some threads' state is unknown: they are left out rather than handed to
+  // an agent as open.
+  const threadsPartial = reviewThreadsReported && (reviewThreadsFailed || reviewThreadsTruncated);
+  const failedChecks: PullAgentFailedCheck[] = checksSummary?.failedChecks.map((c) => ({ name: c.name, url: c.url })) ?? [];
+  const onFixChecks = agentPull && failedChecks.length > 0 ? () => setAgentLaunch({ purpose: "fix-checks", failedChecks }) : undefined;
+  const onAddressReviews = agentPull && openThreads.length > 0 ? () => setAgentLaunch({ purpose: "address-reviews", threads: openThreads }) : undefined;
+  const headRef = mergeability?.pullNumber === item.number ? mergeability.headRef : "";
+  const baseRef = mergeability?.pullNumber === item.number ? mergeability.baseRef : "";
+  const checkoutCommand = headRef && mergeability && provider && provider !== "mixed"
+    ? pullCheckoutCommand({
+        provider,
+        number: item.number,
+        htmlUrl: item.htmlUrl || null,
+        repo: mergeability.repo,
+        headRef,
+        crossRepo: mergeability.crossRepo,
+        headRepo: mergeability.headRepo,
+      })
+    : null;
+  const idPrefix = `git-item-${item.number}`;
+
+  const pullTabs: Array<DetailTab<PullTab>> = [
+    { key: "conversation", label: "Conversation", icon: <MessageSquare />, count: (comments?.length ?? 0) + (reviewComments?.length ?? 0) || null },
+    ...(caps.pullCommits ? [{ key: "commits" as const, label: "Commits", icon: <GitCommitHorizontal />, count: commits ? commits.length : null }] : []),
+    {
+      key: "checks",
+      label: "Checks",
+      icon: <ListChecks />,
+      count: checksSummary ? checksSummary.total : null,
+      badgeTone: checksSummary?.overall === "failed" ? "danger" : checksSummary?.overall === "running" ? "info" : undefined,
+    },
+    { key: "files", label: t("Files changed"), icon: <FileDiff />, count: diff ? diff.files.length : null },
+  ];
+
+  const description = editorOpen ? (
+    <ItemEditor
+      title={titleDraft}
+      body={bodyDraft}
+      busy={actionBusy === "edit"}
+      error={actionSource === "edit" ? actionError : undefined}
+      canSave={canModifyOwn}
+      onTitleChange={onTitleDraftChange}
+      onBodyChange={onBodyDraftChange}
+      onCancel={() => onEditToggle(false)}
+      onSave={onSaveEdit}
+    />
+  ) : (
+    <div className="overflow-hidden rounded-lg border border-border/70 bg-card" data-testid="git-item-description">
+      <div className="flex items-center gap-2 border-b border-border/60 bg-muted/30 px-4 py-2 text-xs text-muted-foreground">
+        {item.author && <UserAvatarLine login={item.author.login} />}
+        <span>opened {compactAge(item.createdAt) === "now" ? "just now" : `${compactAge(item.createdAt)} ago`}</span>
+      </div>
+      <div className="agetor-md px-4 py-3 text-sm">
+        {item.body ? (
+          <ReactMarkdown
+            remarkPlugins={[remarkGfm]}
+            rehypePlugins={GH_MD_REHYPE_PLUGINS}
+            components={GH_MD_COMPONENTS}
+            urlTransform={MD_URL_TRANSFORM}
           >
-            <FilePen className="mr-2 size-3.5" />
-            Edit
-          </Button>
+            {item.body}
+          </ReactMarkdown>
+        ) : (
+          <div className="text-sm italic text-muted-foreground">{t("No description.")}</div>
         )}
       </div>
-      {item.kind === "pulls" && caps.linkedIssues && linkedIssues && linkedIssues.length > 0 && (
-        <LinkedIssuesLine issues={linkedIssues} />
-      )}
-      {editorOpen ? (
-        <ItemEditor
-          title={titleDraft}
-          body={bodyDraft}
-          busy={actionBusy === "edit"}
-          error={actionSource === "edit" ? actionError : undefined}
-          canSave={canModifyOwn}
-          onTitleChange={onTitleDraftChange}
-          onBodyChange={onBodyDraftChange}
-          onCancel={() => onEditToggle(false)}
-          onSave={onSaveEdit}
-        />
-      ) : (
-        <div className="agetor-md max-h-64 overflow-y-auto rounded-md border border-border/50 bg-card px-3 py-2 text-sm">
-          {item.body ? (
-            <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
-              components={GH_MD_COMPONENTS}
-              urlTransform={MD_URL_TRANSFORM}
-            >
-              {item.body}
-            </ReactMarkdown>
-          ) : (
-            <div className="text-sm italic text-muted-foreground">{t("No description.")}</div>
-          )}
+      {caps.reactions && (
+        <div className="px-4 pb-3">
+          <Reactions path={itemPath} subject={{ type: "issue", id: item.number }} viewer={viewerLogin} />
         </div>
       )}
-      {caps.reactions && (
-        <Reactions path={itemPath} subject={{ type: "issue", id: item.number }} viewer={viewerLogin} />
+    </div>
+  );
+
+  const conversation = (
+    <Conversation
+      path={itemPath}
+      caps={caps}
+      comments={comments}
+      loading={commentsLoading}
+      truncated={commentsTruncated}
+      error={commentError}
+      draft={commentDraft}
+      submitting={commentSubmitting}
+      viewerLogin={viewerLogin}
+      onEdit={onEditComment}
+      onDelete={onDeleteComment}
+      onDraftChange={onCommentDraftChange}
+      onSubmit={onSubmitComment}
+      onRetry={onRetryComments}
+      onReplyWithAgent={isPull ? onReplyWithAgent : undefined}
+    />
+  );
+
+  const pullSidebar = (
+    <>
+      <SidebarSection title={t("Reviews")}>
+        {reviews && reviews.length > 0 ? (
+          <ul className="space-y-1.5">
+            {latestReviewByUser(reviews).map((r) => (
+              <li key={r.login} className="flex items-center justify-between gap-2">
+                <UserLine user={{ login: r.login }} />
+                <ReviewStateIcon state={r.state} />
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <SidebarEmpty>{reviewsLoading ? t("Loading…") : t("No reviews yet")}</SidebarEmpty>
+        )}
+      </SidebarSection>
+      <SidebarSection title={t("Assignees")}>
+        {item.assignees.length > 0 ? (
+          <ul className="space-y-1.5">{item.assignees.map((a) => <li key={a.login}><UserLine user={a} /></li>)}</ul>
+        ) : (
+          <SidebarEmpty>{t("No one")}</SidebarEmpty>
+        )}
+      </SidebarSection>
+      {caps.labels && (
+        <SidebarSection title={t("Labels")}>
+          {item.labels.length > 0 ? (
+            <div className="flex flex-wrap gap-1">{item.labels.map((l) => <LabelChip key={l.name} label={l} />)}</div>
+          ) : (
+            <SidebarEmpty>{t("None yet")}</SidebarEmpty>
+          )}
+        </SidebarSection>
       )}
-      {item.kind === "pulls" && (
-        <>
-          <PullActions
-            item={item}
-            caps={caps}
-            provider={provider}
-            itemPath={itemPath}
-            reviewDraft={reviewDraft}
-            closeDraft={closeDraft}
-            mergeMethod={mergeMethod}
-            busy={actionBusy}
-            error={actionSource === "actions" ? actionError : undefined}
-            message={actionSource === "actions" ? actionMessage : undefined}
-            mergeability={mergeability}
-            mergeabilityLoading={mergeabilityLoading}
-            mergeabilityError={mergeabilityError}
-            onReviewDraftChange={onReviewDraftChange}
-            onCloseDraftChange={onCloseDraftChange}
-            onMergeMethodChange={onMergeMethodChange}
-            pendingCount={pendingReview.length}
-            onReview={onReview}
-            onMerge={onMerge}
-            onUpdateBranch={onUpdateBranch}
-            onReopenPull={onReopenPull}
-            onToggleDraft={onToggleDraft}
-            onToggleAutoMerge={onToggleAutoMerge}
-            onClosePull={onClosePull}
-            onRefresh={onRefresh}
-            refreshing={refreshing}
-            canPush={canPush}
-            canModifyOwn={canModifyOwn}
-            onOpenPipelines={onOpenPipelines}
-          />
+      {caps.milestones && (
+        <SidebarSection title={t("Milestone")}>
+          {item.milestone ? <div className="flex items-center gap-1.5 text-sm"><Milestone className="size-3.5 text-muted-foreground" />{item.milestone.title}</div> : <SidebarEmpty>No milestone</SidebarEmpty>}
+        </SidebarSection>
+      )}
+      {caps.linkedIssues && (
+        <SidebarSection title="Closes">
+          {linkedIssues && linkedIssues.length > 0 ? (
+            <ul className="space-y-1">
+              {linkedIssues.map((issue) => (
+                <li key={issue.number}>
+                  <button
+                    type="button"
+                    className="flex w-full min-w-0 items-center gap-1.5 text-left text-sm hover:underline"
+                    onClick={() => { void api.openExternal(issue.url); }}
+                  >
+                    {issue.state === "OPEN" ? <CircleDot className="size-3.5 shrink-0 text-success" /> : <CheckCircle2 className="size-3.5 shrink-0 text-merged" />}
+                    <span className="truncate">#{issue.number} {issue.title}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <SidebarEmpty>{t("No linked issues")}</SidebarEmpty>
+          )}
+        </SidebarSection>
+      )}
+      {headRef && (
+        <SidebarSection title={t("Branch")}>
+          <div className="space-y-1.5 text-xs">
+            <div className="truncate font-mono" title={headRef}>{headRef}</div>
+            <div className="text-muted-foreground">into <span className="font-mono">{baseRef}</span></div>
+            {checkoutCommand && (
+              <CopyButton text={checkoutCommand} label={t("Copy checkout command")} testId="git-copy-checkout" />
+            )}
+          </div>
+        </SidebarSection>
+      )}
+      <SidebarSection
+        title="Triage"
+        action={
+          <Button size="sm" variant="ghost" className="h-6 px-2 text-2xs" aria-expanded={triageOpen} onClick={() => setTriageOpen((v) => !v)}>
+            {triageOpen ? t("Done") : t("Edit")}
+          </Button>
+        }
+      >
+        {triageOpen ? (
           <PullTriage
+            layout="stack"
             caps={caps}
             provider={provider}
             repoLabels={repoLabels}
@@ -7143,101 +7652,550 @@ function GitHubItemDetail({
             onRequestReviewers={onRequestReviewers}
             canPush={canPush}
           />
-          <CheckRuns checks={checks} loading={checksLoading} error={checksError} onRetry={onRetryChecks} onRefresh={onRefreshChecks} />
-          {caps.commitStatusPanel && (
-            <CommitStatus status={commitStatus} loading={commitStatusLoading} error={commitStatusError} onRetry={onRetryCommitStatus} onRefresh={onRefreshCommitStatus} />
-          )}
-          {caps.pullCommits && (
-            <PullCommits commits={commits} loading={commitsLoading} error={commitsError} onRetry={onRetryCommits} />
-          )}
-          <ReviewComments
-            path={itemPath}
-            caps={caps}
-            resolveSupported={provider === "github"}
-            comments={reviewComments}
-            loading={reviewCommentsLoading}
-            error={reviewCommentError}
-            replyDrafts={reviewReplyDrafts}
-            replySubmitting={reviewReplySubmitting}
-            viewerLogin={viewerLogin}
-            threads={reviewThreads}
-            threadsTruncated={reviewThreadsTruncated}
-            prOpen={item.state === "open"}
-            applyBusy={applySuggestionBusy}
-            onToggleResolved={onToggleThreadResolved}
-            onEdit={onEditReviewComment}
-            onDelete={onDeleteReviewComment}
-            onApply={onApplySuggestion}
-            onDraftChange={onReviewReplyDraftChange}
-            onSubmitReply={onSubmitReviewReply}
-            onRetry={onRetryReviewComments}
-            canPush={canPush}
-            canResolveThreads={canModifyOwn}
-          />
-        </>
-      )}
-      {item.kind === "issues" && (
-        <IssueActions
-          item={item}
-          caps={caps}
-          path={itemPath}
-          repoLabels={repoLabels}
-          repoAssignees={repoAssignees}
-          repoMilestones={repoMilestones}
-          labelDraft={labelDraft}
-          assigneeDraft={assigneeDraft}
-          milestoneDraft={milestoneDraft}
-          busy={actionBusy}
-          canPush={canPush}
-          canModifyOwn={canModifyOwn}
-          error={actionSource === "actions" || actionSource === "triage" ? actionError : undefined}
-          message={actionSource === "actions" || actionSource === "triage" ? actionMessage : undefined}
-          onLabelDraftChange={onLabelDraftChange}
-          onAssigneeDraftChange={onAssigneeDraftChange}
-          onMilestoneDraftChange={onMilestoneDraftChange}
-          onIssueState={onIssueState}
-          onIssueLabels={onIssueLabels}
-          lockReasonDraft={lockReasonDraft}
-          onLockReasonDraftChange={onLockReasonDraftChange}
-          onToggleLock={onToggleLock}
-          transferDraft={transferDraft}
-          onTransferDraftChange={onTransferDraftChange}
-          transferConfirming={transferConfirming}
-          onTransferIssue={onTransferIssue}
-          onCancelTransfer={onCancelTransfer}
-          onOpenPipelines={onOpenPipelines}
+        ) : (
+          <SidebarEmpty>{t("Labels, assignees, milestone and reviewers.")}</SidebarEmpty>
+        )}
+      </SidebarSection>
+    </>
+  );
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col" data-testid="git-item-detail" data-kind={item.kind}>
+      <header className="shrink-0 border-b border-border/60 px-6 pb-3 pt-4">
+        <div className="flex items-start gap-3">
+          <Button size="icon" variant="ghost" className="-ml-2 mt-0.5 size-8 shrink-0" aria-label={t("Back")} title={t("Back to the list")} onClick={onBack}>
+            <ChevronLeft className="size-4" />
+          </Button>
+          <div className="min-w-0 flex-1">
+            <h2 className="text-xl font-semibold leading-snug">
+              {item.title} <span className="font-normal text-muted-foreground">#{item.number}</span>
+            </h2>
+            <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-sm text-muted-foreground">
+              <GitStatePill item={item} />
+              {isPull ? (
+                <span className="min-w-0">
+                  <span className="font-medium text-foreground">{item.author?.login ?? t("Someone")}</span>
+                  {item.mergedAt ? " merged " : item.state === "open" ? t(" wants to merge ") : " proposed "}
+                  {commits ? `${commits.length} commit${commits.length === 1 ? "" : "s"} ` : ""}
+                  {headRef ? (
+                    <>
+                      into <code className="inline-block max-w-full truncate whitespace-nowrap rounded bg-muted px-1.5 py-0.5 align-middle font-mono text-xs text-foreground">{baseRef}</code> from{" "}
+                      <code className="inline-block max-w-full truncate whitespace-nowrap rounded bg-muted px-1.5 py-0.5 align-middle font-mono text-xs text-foreground">{headRef}</code>
+                    </>
+                  ) : null}
+                </span>
+              ) : (
+                <span>
+                  <span className="font-medium text-foreground">{item.author?.login ?? t("Someone")}</span>{" "}{t("opened this issue")}{" "}{compactAge(item.createdAt)} ago
+                  {" · "}
+                  {item.comments} comment{item.comments === 1 ? "" : "s"}
+                </span>
+              )}
+              {repoBadge && (
+                <span className="rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 text-3xs" title={t("Repository this item belongs to")}>
+                  {repoBadge}
+                </span>
+              )}
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {isPull && item.state === "open" && (
+              <Button
+                size="sm"
+                data-testid="pull-review-with-agent"
+                disabled={!onReviewWithAgent}
+                title={onReviewWithAgent ? `Start an agent task that reviews this ${caps.pullNoun.toLowerCase()}` : t("Waiting for the branch details…")}
+                onClick={onReviewWithAgent}
+              >
+                <ScanSearch className="mr-2 size-3.5" />
+                {t("Review with Agetor")}
+              </Button>
+            )}
+            {!isPull && (
+              <Button size="sm" data-testid="issue-work-with-agetor" onClick={() => setIssueTaskOpen(true)}>
+                <Bot className="mr-2 size-3.5" /> Work on this with Agetor
+              </Button>
+            )}
+            {!editorOpen && (
+              <Button
+                size="icon"
+                variant="ghost"
+                className="size-8"
+                aria-label={t("Edit")}
+                disabled={!canModifyOwn}
+                title={canModifyOwn ? t("Edit title and description") : PUSH_ONLY_TITLE}
+                onClick={() => onEditToggle(true)}
+              >
+                <FilePen className="size-4" />
+              </Button>
+            )}
+            <Button
+              size="icon"
+              variant="ghost"
+              className="size-8"
+              title={`Open on ${caps.providerName}`}
+              aria-label={`Open on ${caps.providerName}`}
+              onClick={() => { void api.openExternal(item.htmlUrl); }}
+            >
+              <ExternalLink className="size-4" />
+            </Button>
+          </div>
+        </div>
+        {(agentLaunchConfirmed || issueTaskConfirmed) && (
+          <div className="mt-2 inline-flex items-center gap-1.5 text-xs text-success" data-testid={isPull ? "pull-agent-started" : undefined}>
+            <CheckCircle2 className="size-3.5" />
+            {(agentLaunchConfirmed ?? issueTaskConfirmed) === "sent"
+              ? t("Sent to the task — check the board")
+              : isPull ? t("Task started — check the board") : "Task created and started"}
+          </div>
+        )}
+        {pullOpen && (
+          <div className="mt-3 flex flex-wrap items-center gap-2" data-testid="pull-status-strip">
+            {(() => {
+              const chip = checksChip(checksSummary, checksLoading || commitStatusLoading);
+              return (
+                <StatusChip tone={chip.tone} icon={chip.icon} onClick={() => setTab("checks")} testId="pull-status-checks">
+                  {chip.text}
+                </StatusChip>
+              );
+            })()}
+            {decisionChip && (
+              <StatusChip
+                tone={decisionChip.tone}
+                icon={decisionChip.tone === "success" ? <CheckCircle2 /> : decisionChip.tone === "danger" ? <XCircle /> : <AlertCircle />}
+                testId="pull-status-review"
+              >
+                {decisionChip.label}
+              </StatusChip>
+            )}
+            {mergeView && (
+              <StatusChip
+                tone={mergeView.tone === "ok" ? "success" : mergeView.tone === "bad" ? "danger" : mergeView.tone === "warn" ? "warning" : "muted"}
+                icon={<GitMerge />}
+                testId="pull-status-merge"
+                title={mergeView.label}
+              >
+                {mergeView.tone === "ok" ? t("Ready to merge") : shortMergeLabel(mergeability!)}
+              </StatusChip>
+            )}
+            <span className="mx-1 hidden h-4 w-px bg-border sm:block" aria-hidden />
+            {failedChecks.length > 0 && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 border-danger/40 text-xs"
+                data-testid="pull-fix-checks-with-agent"
+                disabled={!onFixChecks}
+                title={onFixChecks ? t("Start an agent task that fixes the failing checks") : t("Waiting for the branch details…")}
+                onClick={onFixChecks}
+              >
+                <Wrench className="mr-1.5 size-3.5" />
+                {t("Fix checks with Agetor")}
+              </Button>
+            )}
+            {openThreads.length > 0 && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs"
+                data-testid="pull-address-reviews-with-agent"
+                disabled={!onAddressReviews}
+                title={
+                  !onAddressReviews
+                    ? t("Waiting for the branch details…")
+                    : threadsPartial
+                      ? t("Some threads' state couldn't be read, so only the threads known to be open are included. Refresh to try again.")
+                      : t("Start an agent task that works through the open review threads")
+                }
+                onClick={onAddressReviews}
+              >
+                <MessagesSquare className="mr-1.5 size-3.5" />
+                {t("Address")}{" "}{openThreads.length} comment{openThreads.length === 1 ? "" : "s"} with Agetor
+              </Button>
+            )}
+          </div>
+        )}
+      </header>
+
+      {isPull && <DetailTabs tabs={pullTabs} active={tab} onChange={setTab} idPrefix={idPrefix} />}
+
+      <div
+        className="min-h-0 flex-1 overflow-y-auto"
+        id={`${idPrefix}-panel`}
+        role={isPull ? "tabpanel" : undefined}
+        aria-labelledby={isPull ? `${idPrefix}-tab-${tab}` : undefined}
+        data-testid="git-item-scroll"
+      >
+        {(!isPull || tab === "conversation") && (
+          <div className="grid gap-6 px-6 py-5 2xl:grid-cols-[minmax(0,1fr)_15rem]">
+            <div className="min-w-0 space-y-5">
+              {description}
+              {isPull && (
+                <>
+                  <PullReviews
+                    reviews={reviews}
+                    loading={reviewsLoading}
+                    truncated={reviewsTruncated}
+                    unavailable={reviewUnavailable}
+                    error={reviewError}
+                    summary={reviewSummary}
+                    decision={reviewDecision}
+                    onRetry={onRetryReviews}
+                  />
+                  <ReviewComments
+                    path={itemPath}
+                    caps={caps}
+                    resolveSupported={provider === "github"}
+                    comments={reviewComments}
+                    loading={reviewCommentsLoading}
+                    truncated={reviewCommentsTruncated}
+                    error={reviewCommentError}
+                    replyDrafts={reviewReplyDrafts}
+                    replySubmitting={reviewReplySubmitting}
+                    viewerLogin={viewerLogin}
+                    threads={reviewThreads}
+                    threadsTruncated={reviewThreadsTruncated}
+                    prOpen={item.state === "open"}
+                    applyBusy={applySuggestionBusy}
+                    onToggleResolved={onToggleThreadResolved}
+                    onEdit={onEditReviewComment}
+                    onDelete={onDeleteReviewComment}
+                    onApply={onApplySuggestion}
+                    onDraftChange={onReviewReplyDraftChange}
+                    onSubmitReply={onSubmitReviewReply}
+                    onRetry={onRetryReviewComments}
+                    canPush={canPush}
+                    canResolveThreads={canModifyOwn}
+                    onReplyWithAgent={onReplyWithAgent}
+                  />
+                </>
+              )}
+              {conversation}
+              {isPull && (
+                <PullActions
+                  item={item}
+                  caps={caps}
+                  provider={provider}
+                  itemPath={itemPath}
+                  reviewDraft={reviewDraft}
+                  closeDraft={closeDraft}
+                  mergeMethod={mergeMethod}
+                  busy={actionBusy}
+                  error={actionSource === "actions" ? actionError : undefined}
+                  message={actionSource === "actions" ? actionMessage : undefined}
+                  mergeability={mergeability}
+                  mergeabilityLoading={mergeabilityLoading}
+                  mergeabilityError={mergeabilityError}
+                  onReviewDraftChange={onReviewDraftChange}
+                  onCloseDraftChange={onCloseDraftChange}
+                  onMergeMethodChange={onMergeMethodChange}
+                  pendingCount={pendingReview.length}
+                  onReview={onReview}
+                  onMerge={onMerge}
+                  onUpdateBranch={onUpdateBranch}
+                  onReopenPull={onReopenPull}
+                  onToggleDraft={onToggleDraft}
+                  onToggleAutoMerge={onToggleAutoMerge}
+                  onClosePull={onClosePull}
+                  onRefresh={onRefresh}
+                  refreshing={refreshing}
+                  canPush={canPush}
+                  canModifyOwn={canModifyOwn}
+                  onOpenPipelines={onOpenPipelines}
+                  onOpenSettingsAgents={onOpenSettingsAgents}
+                />
+              )}
+            </div>
+            <aside className="min-w-0 2xl:border-l 2xl:border-border/60 2xl:pl-5" aria-label="Details" data-testid="git-item-sidebar">
+              {isPull ? (
+                pullSidebar
+              ) : (
+                <IssueActions
+                  item={item}
+                  caps={caps}
+                  path={itemPath}
+                  repoLabels={repoLabels}
+                  repoAssignees={repoAssignees}
+                  repoMilestones={repoMilestones}
+                  labelDraft={labelDraft}
+                  assigneeDraft={assigneeDraft}
+                  milestoneDraft={milestoneDraft}
+                  busy={actionBusy}
+                  canPush={canPush}
+                  canModifyOwn={canModifyOwn}
+                  error={actionSource === "actions" || actionSource === "triage" ? actionError : undefined}
+                  message={actionSource === "actions" || actionSource === "triage" ? actionMessage : undefined}
+                  onLabelDraftChange={onLabelDraftChange}
+                  onAssigneeDraftChange={onAssigneeDraftChange}
+                  onMilestoneDraftChange={onMilestoneDraftChange}
+                  onIssueState={onIssueState}
+                  onIssueLabels={onIssueLabels}
+                  lockReasonDraft={lockReasonDraft}
+                  onLockReasonDraftChange={onLockReasonDraftChange}
+                  onToggleLock={onToggleLock}
+                  transferDraft={transferDraft}
+                  onTransferDraftChange={onTransferDraftChange}
+                  transferConfirming={transferConfirming}
+                  onTransferIssue={onTransferIssue}
+                  onCancelTransfer={onCancelTransfer}
+                />
+              )}
+            </aside>
+          </div>
+        )}
+        {isPull && tab === "commits" && (
+          <div className="px-6 py-5">
+            <PullCommits commits={commits} loading={commitsLoading} error={commitsError} onRetry={onRetryCommits} alwaysOpen />
+          </div>
+        )}
+        {isPull && tab === "checks" && (
+          <div className="space-y-5 px-6 py-5">
+            {failedChecks.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-danger/40 bg-danger/5 px-4 py-3">
+                <div className="flex items-center gap-2 text-sm">
+                  <XCircle className="size-4 text-danger" />
+                  <span>
+                    <span className="font-medium">{failedChecks.length} failing check{failedChecks.length === 1 ? "" : "s"}.</span>{" "}
+                    <span className="text-muted-foreground">{t("An agent can read the logs, reproduce the failure and fix it on this branch.")}</span>
+                  </span>
+                </div>
+                <Button size="sm" disabled={!onFixChecks} onClick={onFixChecks}>
+                  <Wrench className="mr-1.5 size-3.5" />
+                  {t("Fix checks with Agetor")}
+                </Button>
+              </div>
+            )}
+            <CheckRuns checks={checks} loading={checksLoading} error={checksError} onRetry={onRetryChecks} onRefresh={onRefreshChecks} />
+            {caps.commitStatusPanel && (
+              <CommitStatus status={headStatus} loading={commitStatusLoading} error={commitStatusError} onRetry={onRetryCommitStatus} onRefresh={onRefreshCommitStatus} />
+            )}
+          </div>
+        )}
+        {isPull && (tab === "files" || filesMounted) && (
+          <div className="px-6 py-5" hidden={tab !== "files"}>
+            {/* `PendingReview` stays glued to the diff: that queue is built by
+             *  clicking diff lines, and its "stale" banner refers to it. */}
+            <PullDiff diff={diff} loading={diffLoading} error={diffError} onRetry={onRetryDiff} onRefresh={onRefreshDiff} onLineComment={onLineComment} onAddToReview={onAddToReview} pending={pendingReview} allowBatchReview={provider === "github"} blobCtx={blobCtx} />
+            {provider === "github" && (
+              <PendingReview comments={pendingReview} stale={pendingStale} onRemove={onRemovePendingReview} />
+            )}
+          </div>
+        )}
+      </div>
+
+      {isPull && (
+        <PullAgentTaskDialog
+          open={agentLaunch !== null}
+          onClose={() => setAgentLaunch(null)}
+          context={agentContext}
+          onCreated={() => {
+            setAgentLaunchConfirmed("created");
+            setTimeout(() => setAgentLaunchConfirmed(null), 5_000);
+          }}
+          onSent={() => {
+            setAgentLaunchConfirmed("sent");
+            setTimeout(() => setAgentLaunchConfirmed(null), 5_000);
+          }}
+          onManagePipelines={onOpenPipelines}
+          onManageAgents={onOpenSettingsAgents}
         />
       )}
-      <Conversation
-        path={itemPath}
-        caps={caps}
-        comments={comments}
-        loading={commentsLoading}
-        error={commentError}
-        draft={commentDraft}
-        submitting={commentSubmitting}
-        viewerLogin={viewerLogin}
-        onEdit={onEditComment}
-        onDelete={onDeleteComment}
-        onDraftChange={onCommentDraftChange}
-        onSubmit={onSubmitComment}
-        onRetry={onRetryComments}
-      />
-      {/* The diff renders LAST, after the conversation. It's by far the tallest
-       *  section, and sitting it mid-detail buried the review/conversation
-       *  comment threads behind a long scroll. `PendingReview` stays glued to
-       *  it — that queue is built by clicking diff lines, and its "stale"
-       *  banner refers to the diff directly above it. */}
-      {item.kind === "pulls" && (
-        <>
-          <PullDiff diff={diff} loading={diffLoading} error={diffError} onRetry={onRetryDiff} onRefresh={onRefreshDiff} onLineComment={onLineComment} onAddToReview={onAddToReview} pending={pendingReview} allowBatchReview={provider === "github"} blobCtx={blobCtx} />
-          {provider === "github" && (
-            <PendingReview comments={pendingReview} stale={pendingStale} onRemove={onRemovePendingReview} />
-          )}
-        </>
+      {!isPull && (
+        <CreateTaskFromIssueDialog
+          open={issueTaskOpen}
+          onClose={() => setIssueTaskOpen(false)}
+          context={issueTaskContext}
+          onCreated={() => {
+            setIssueTaskConfirmed("created");
+            setTimeout(() => setIssueTaskConfirmed(null), 5_000);
+          }}
+          onSent={() => {
+            setIssueTaskConfirmed("sent");
+            setTimeout(() => setIssueTaskConfirmed(null), 5_000);
+          }}
+          onManagePipelines={onOpenPipelines}
+          onManageAgents={onOpenSettingsAgents}
+        />
       )}
     </div>
   );
+}
+
+type PullTab = "conversation" | "commits" | "checks" | "files";
+
+/** What an agent launch from the Git dialog did: created a task, or sent the prompt to an existing one. */
+type LaunchOutcome = "created" | "sent";
+
+/** A short mergeability chip label; the full sentence is the chip's tooltip. */
+function shortMergeLabel(m: GitHubPullMergeability): string {
+  switch (m.mergeableState) {
+    case "dirty":
+      return "Conflicts";
+    case "behind":
+      return "Behind base";
+    case "blocked":
+      return "Blocked";
+    case "unstable":
+      return "Mergeable, checks failing";
+    case "draft":
+      return "Draft";
+    default:
+      return m.mergeable === null ? "Mergeability unknown" : "Not mergeable";
+  }
+}
+
+function UserAvatarLine({ login }: { login: string }) {
+  return <UserLine user={{ login }} />;
+}
+
+/** Each reviewer's latest verdict, newest first. A bare comment doesn't hide an earlier approval. */
+function latestReviewByUser(reviews: GitHubPullReview[]): Array<{ login: string; state: string }> {
+  const byUser = new Map<string, { login: string; state: string; at: string }>();
+  for (const r of reviews) {
+    const login = r.author?.login;
+    if (!login) continue;
+    const state = r.state.toUpperCase();
+    const prev = byUser.get(login);
+    const at = r.submittedAt ?? "";
+    if (prev && state === "COMMENTED" && prev.state !== "COMMENTED") continue;
+    if (!prev || at >= prev.at || (prev.state === "COMMENTED" && state !== "COMMENTED")) byUser.set(login, { login, state, at });
+  }
+  return [...byUser.values()].sort((a, b) => b.at.localeCompare(a.at));
+}
+
+function ReviewStateIcon({ state }: { state: string }) {
+  if (state === "APPROVED") return <CheckCircle2 className="size-4 text-success" aria-label={t("Approved")} />;
+  if (state === "CHANGES_REQUESTED") return <XCircle className="size-4 text-danger" aria-label="Changes requested" />;
+  return <MessageSquare className="size-4 text-muted-foreground" aria-label={t("Commented")} />;
+}
+
+/** A small copy-to-clipboard button that says "Copied" for a moment. */
+function CopyButton({ text, label, testId }: { text: string; label: string; testId?: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <Button
+      size="sm"
+      variant="outline"
+      className="h-7 w-full justify-start text-2xs"
+      data-testid={testId}
+      title={text}
+      onClick={() => {
+        void navigator.clipboard?.writeText(text).then(
+          () => {
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1500);
+          },
+          () => toast.error("Couldn't copy to the clipboard"),
+        );
+      }}
+    >
+      {copied ? <Check className="mr-1.5 size-3.5 text-success" /> : <Copy className="mr-1.5 size-3.5" />}
+      {copied ? "Copied" : label}
+    </Button>
+  );
+}
+
+/**
+ * The open review threads as the agent's comments: each thread's root comment,
+ * with its replies folded into the body. Where the provider reports thread
+ * resolution (`threadsReported`, GitHub), only a root whose thread is known to
+ * be unresolved counts: a root with no thread entry (a failed or truncated
+ * thread fetch) is unknown, never open. With no thread data (GitLab,
+ * Bitbucket) every thread counts.
+ */
+/** Whether the list stays beside an open item (the `xl` breakpoint the list
+ *  pane's `hidden xl:flex` uses). */
+function listBesideDetail(): boolean {
+  return typeof window === "undefined" || typeof window.matchMedia !== "function" || window.matchMedia("(min-width: 1280px)").matches;
+}
+
+export function openReviewThreadsForAgent(
+  comments: GitHubPullLineComment[] | undefined,
+  threads: GitHubReviewThread[],
+  threadsReported = false,
+): PullAgentComment[] {
+  if (!comments || comments.length === 0) return [];
+  const open = new Set(threads.filter((t) => !t.isResolved).map((t) => t.rootCommentId));
+  const resolved = new Set(threads.filter((t) => t.isResolved).map((t) => t.rootCommentId));
+  const roots = comments.filter((c) => c.inReplyToId == null && (threadsReported ? open.has(c.id) : !resolved.has(c.id)));
+  return roots.map((root) => {
+    const replies = comments.filter((c) => c.inReplyToId === root.id);
+    const base = reviewCommentForAgent(root);
+    if (replies.length === 0) return base;
+    const tail = replies.map((r) => `${r.author?.login ?? "Someone"} replied: ${r.body.trim()}`).join("\n\n");
+    return { ...base, body: `${root.body.trim()}\n\n${tail}`, replyToId: root.id };
+  });
+}
+
+/** The launch facts "Review with Agetor" / "Reply with Agetor" need, or null
+ *  while they are unknown: an issue, a closed PR, a mixed or unresolved
+ *  provider, or a mergeability fetch that hasn't answered for this PR. */
+export function pullAgentPullOf(
+  item: Pick<GitHubListItem, "kind" | "state" | "number" | "title" | "htmlUrl">,
+  provider: GitProvider | "mixed" | null,
+  mergeability: GitHubPullMergeability | undefined,
+): PullAgentPull | null {
+  if (item.kind !== "pulls" || item.state !== "open") return null;
+  if (provider === null || provider === "mixed") return null;
+  if (!mergeability || mergeability.pullNumber !== item.number || !mergeability.headRef || !mergeability.baseRef) return null;
+  return {
+    provider,
+    repo: mergeability.repo,
+    number: item.number,
+    title: item.title,
+    url: item.htmlUrl || null,
+    headRef: mergeability.headRef,
+    baseRef: mergeability.baseRef,
+    headSha: mergeability.headSha || null,
+    crossRepo: mergeability.crossRepo,
+    headRepo: mergeability.headRepo,
+  };
+}
+
+function reviewCommentForAgent(comment: GitHubPullLineComment): PullAgentComment {
+  return {
+    id: comment.id,
+    kind: "review",
+    author: comment.author?.login ?? null,
+    body: comment.body,
+    url: comment.htmlUrl || null,
+    createdAt: comment.createdAt,
+    path: comment.path,
+    lineLabel: pullLineCommentRangeLabel(comment),
+    replyToId: comment.inReplyToId ?? null,
+  };
+}
+
+function conversationCommentForAgent(comment: GitHubComment): PullAgentComment {
+  return {
+    id: comment.id,
+    kind: "conversation",
+    author: comment.author?.login ?? null,
+    body: comment.body,
+    url: comment.htmlUrl || null,
+    createdAt: comment.createdAt,
+  };
+}
+
+/** Failed first, then running, then the rest, each group in GitHub's order. */
+function sortChecksFailedFirst(runs: GitHubCheckRun[]): GitHubCheckRun[] {
+  const rank = (r: GitHubCheckRun) => (checkClass(r) === "text-danger" ? 0 : r.status !== "completed" ? 1 : 2);
+  return runs.map((r, i) => ({ r, i })).sort((a, b) => rank(a.r) - rank(b.r) || a.i - b.i).map((x) => x.r);
+}
+
+function CheckRunIcon({ run }: { run: GitHubCheckRun }) {
+  const cls = checkClass(run);
+  if (run.status !== "completed") return <Loader2 className={cn("size-4 shrink-0 animate-spin", cls)} aria-hidden />;
+  if (cls === "text-danger") return <XCircle className={cn("size-4 shrink-0", cls)} aria-hidden />;
+  return <CheckCircle2 className={cn("size-4 shrink-0", cls)} aria-hidden />;
+}
+
+/** `1m 12s` for a finished check, empty while it runs or without timestamps. */
+function checkDuration(run: GitHubCheckRun): string {
+  if (!run.startedAt || !run.completedAt) return "";
+  const s = Math.round((Date.parse(run.completedAt) - Date.parse(run.startedAt)) / 1000);
+  if (!Number.isFinite(s) || s < 0) return "";
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
 }
 
 function checkClass(run: GitHubCheckRun): string {
@@ -7306,7 +8264,6 @@ function IssueActions({
   onCancelTransfer,
   canPush,
   canModifyOwn,
-  onOpenPipelines,
 }: {
   item: GitHubListItem;
   caps: ProviderCaps;
@@ -7337,8 +8294,6 @@ function IssueActions({
   // Push access OR being the issue's own author — gates close/reopen only.
   // Everything else here (triage save, lock, pin, transfer) stays push-only.
   canModifyOwn: boolean;
-  /** Forwards the Pipeline picker's manage row to the task dialog. */
-  onOpenPipelines?: () => void;
 }) {
   const isBusy = !!busy;
   const pushDisabled = isBusy || !canPush;
@@ -7346,162 +8301,136 @@ function IssueActions({
   const ownDisabled = isBusy || !canModifyOwn;
   const ownTitle = canModifyOwn ? undefined : PUSH_ONLY_TITLE;
   const nextState = item.state === "open" ? "closed" : "open";
-  // "Work on this with Agetor" — the issue-tracker sibling of PullActions'
-  // "Resolve with Agetor" (`resolveOpen`/`resolveConfirmed` below it). Shown
-  // for every issue regardless of provider or open/closed state (unlike
-  // conflict-resolution, which is a GitHub-only, open-PR-only affordance).
-  const [taskOpen, setTaskOpen] = useState(false);
-  const [taskConfirmed, setTaskConfirmed] = useState(false);
-  // Stable identity across re-renders (the board's 2s poll re-renders this
-  // whole tree) — an inline object literal here would get a new reference
-  // every render, and CreateTaskFromIssueDialog's fetch/reset effect used to
-  // be keyed on that reference, refetching the thread and wiping the user's
-  // in-progress prompt edits on every poll tick.
-  const taskContext = useMemo(
-    () => ({ path, number: item.number, url: item.htmlUrl, title: item.title }),
-    [path, item.number, item.htmlUrl, item.title],
-  );
+  // The issue page's sidebar: triage first, then state, pin, sub-issues, and
+  // the rarer lock and transfer at the bottom. "Work on this with Agetor" is
+  // the page header's main button (GitHubItemDetail).
   return (
-    <div className="mt-3 rounded-md border border-border/60 bg-card p-3">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
-          <Tag className="size-3.5" />
-          Issue actions
-        </div>
-        {/* Everything after the label is one flex cluster — same rationale as
-            PullActions' header row: with more than two direct children,
-            `justify-between` spreads space evenly across all of them instead
-            of keeping "label" and "controls" as two groups. */}
-        <div className="flex items-center gap-2">
-          <Button size="sm" variant="outline" data-testid="issue-work-with-agetor" onClick={() => setTaskOpen(true)}>
-            <Bot className="mr-2 size-3.5" /> Work on this with Agetor
-          </Button>
-          {taskConfirmed && (
-            <span className="inline-flex items-center gap-1 text-[11px] text-success">
-              <CheckCircle2 className="size-3.5" />
-              Task created and started
-            </span>
-          )}
+    <div className="space-y-0" data-testid="issue-actions">
+      {(message || error) && (
+        <div className="pb-2">
           {message && (
-            <span className="inline-flex items-center gap-1 text-[11px] text-success">
+            <span className="inline-flex items-center gap-1 text-2xs text-success">
               <CheckCircle2 className="size-3.5" />
               {message}
             </span>
           )}
           {error && (
-            <span className="inline-flex items-center gap-1 text-[11px] text-danger">
+            <span className="inline-flex items-center gap-1 text-2xs text-danger">
               <AlertCircle className="size-3.5" />
               {error}
+              <CredentialFixButton error={error} />
             </span>
           )}
         </div>
-      </div>
-      <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,0.7fr)_auto]">
-        <LabelAssigneeMilestoneFields
-          repoLabels={repoLabels}
-          repoAssignees={repoAssignees}
-          repoMilestones={repoMilestones}
-          labelDraft={labelDraft}
-          assigneeDraft={assigneeDraft}
-          milestoneDraft={milestoneDraft}
-          disabled={isBusy}
-          showLabels={caps.labels}
-          showMilestones={caps.milestones}
-          onLabelDraftChange={onLabelDraftChange}
-          onAssigneeDraftChange={onAssigneeDraftChange}
-          onMilestoneDraftChange={onMilestoneDraftChange}
-        />
-        <Button size="sm" variant="outline" disabled={pushDisabled} title={pushTitle} onClick={onIssueLabels}>
-          {busy === "labels" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <Tag className="mr-2 size-3.5" />}
-          Save triage
-        </Button>
-      </div>
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={ownDisabled}
-          title={ownTitle}
-          onClick={() => onIssueState(nextState)}
-        >
-          {busy === nextState ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <XCircle className="mr-2 size-3.5" />}
-          {item.state === "open" ? "Close issue" : "Reopen issue"}
-        </Button>
-        {caps.pinIssue && <IssuePinToggle path={path} number={item.number} canPush={canPush} />}
-      </div>
-
-      {caps.lockConversation && (
-        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/40 pt-3">
-          <Select
-            value={lockReasonDraft}
-            onChange={(e) => onLockReasonDraftChange(e.target.value)}
-            className="h-8 w-40 text-xs"
-            disabled={isBusy || item.locked || !canPush}
-            title={t("Lock reason (optional)")}
-            aria-label={t("Lock reason")}
-          >
-            <option value="">{t("No reason")}</option>
-            <option value="off-topic">{t("Off-topic")}</option>
-            <option value="too heated">{t("Too heated")}</option>
-            <option value="resolved">{t("Resolved")}</option>
-            <option value="spam">{t("Spam")}</option>
-          </Select>
-          <Button size="sm" variant="outline" disabled={pushDisabled} title={pushTitle} onClick={onToggleLock}>
-            {busy === "lock" ? (
-              <Loader2 className="mr-2 size-3.5 animate-spin" />
-            ) : item.locked ? (
-              <Unlock className="mr-2 size-3.5" />
-            ) : (
-              <Lock className="mr-2 size-3.5" />
-            )}
-            {item.locked ? "Unlock conversation" : "Lock conversation"}
+      )}
+      <SidebarSection title="Triage">
+        <div className="grid gap-2.5">
+          <LabelAssigneeMilestoneFields
+            repoLabels={repoLabels}
+            repoAssignees={repoAssignees}
+            repoMilestones={repoMilestones}
+            labelDraft={labelDraft}
+            assigneeDraft={assigneeDraft}
+            milestoneDraft={milestoneDraft}
+            disabled={isBusy}
+            showLabels={caps.labels}
+            showMilestones={caps.milestones}
+            onLabelDraftChange={onLabelDraftChange}
+            onAssigneeDraftChange={onAssigneeDraftChange}
+            onMilestoneDraftChange={onMilestoneDraftChange}
+          />
+          <Button size="sm" variant="outline" disabled={pushDisabled} title={pushTitle} onClick={onIssueLabels}>
+            {busy === "labels" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <Tag className="mr-2 size-3.5" />}
+            Save triage
           </Button>
         </div>
-      )}
-
-      {caps.subIssues && <SubIssues path={path} issueNumber={item.number} canPush={canPush} />}
-
-      {caps.issueTransfer && (
-        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/40 pt-3">
-          <Input
-            {...IDENTIFIER_INPUT_PROPS}
-            value={transferDraft}
-            onChange={(e) => onTransferDraftChange(e.target.value)}
-            placeholder={t("Transfer to owner/repo")}
-            className="h-8 w-48 text-xs"
-            disabled={isBusy || !canPush}
-          />
-          {transferConfirming ? (
-            <>
-              <span className="text-[11px] text-warning">
-                Transfer #{item.number} to {transferDraft.trim() || "…"}? This can't be undone.
-              </span>
-              <Button size="sm" variant="destructive" disabled={pushDisabled || !transferDraft.trim()} title={pushTitle} onClick={onTransferIssue}>
-                {busy === "transfer" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <ArrowRightLeft className="mr-2 size-3.5" />}
-                Confirm transfer
-              </Button>
-              <Button size="sm" variant="ghost" disabled={isBusy} onClick={onCancelTransfer}>
-                {t("Cancel")}
-              </Button>
-            </>
-          ) : (
-            <Button size="sm" variant="outline" disabled={pushDisabled || !transferDraft.trim()} title={pushTitle} onClick={onTransferIssue}>
-              <ArrowRightLeft className="mr-2 size-3.5" />
-              Transfer issue
-            </Button>
-          )}
+      </SidebarSection>
+      <SidebarSection title={t("State")}>
+        <div className="flex flex-col gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            className="justify-start"
+            disabled={ownDisabled}
+            title={ownTitle}
+            onClick={() => onIssueState(nextState)}
+          >
+            {busy === nextState ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : item.state === "open" ? <CheckCircle2 className="mr-2 size-3.5" /> : <CircleDot className="mr-2 size-3.5" />}
+            {item.state === "open" ? "Close issue" : "Reopen issue"}
+          </Button>
+          {caps.pinIssue && <IssuePinToggle path={path} number={item.number} canPush={canPush} />}
+        </div>
+      </SidebarSection>
+      {caps.subIssues && (
+        <div className="border-b border-border/50 py-3">
+          <SubIssues path={path} issueNumber={item.number} canPush={canPush} />
         </div>
       )}
-      <CreateTaskFromIssueDialog
-        open={taskOpen}
-        onClose={() => setTaskOpen(false)}
-        context={taskContext}
-        onCreated={() => {
-          setTaskConfirmed(true);
-          setTimeout(() => setTaskConfirmed(false), 5_000);
-        }}
-        onManagePipelines={onOpenPipelines}
-      />
+      {caps.lockConversation && (
+        <SidebarSection title="Conversation">
+          <div className="flex flex-col gap-2">
+            <Select
+              value={lockReasonDraft}
+              onChange={(e) => onLockReasonDraftChange(e.target.value)}
+              className="h-8 text-xs"
+              disabled={isBusy || item.locked || !canPush}
+              title={t("Lock reason (optional)")}
+              aria-label={t("Lock reason")}
+            >
+              <option value="">{t("No reason")}</option>
+              <option value="off-topic">{t("Off-topic")}</option>
+              <option value="too heated">{t("Too heated")}</option>
+              <option value="resolved">{t("Resolved")}</option>
+              <option value="spam">{t("Spam")}</option>
+            </Select>
+            <Button size="sm" variant="outline" className="justify-start" disabled={pushDisabled} title={pushTitle} onClick={onToggleLock}>
+              {busy === "lock" ? (
+                <Loader2 className="mr-2 size-3.5 animate-spin" />
+              ) : item.locked ? (
+                <Unlock className="mr-2 size-3.5" />
+              ) : (
+                <Lock className="mr-2 size-3.5" />
+              )}
+              {item.locked ? "Unlock conversation" : "Lock conversation"}
+            </Button>
+          </div>
+        </SidebarSection>
+      )}
+      {caps.issueTransfer && (
+        <SidebarSection title="Transfer">
+          <div className="flex flex-col gap-2">
+            <Input
+              {...IDENTIFIER_INPUT_PROPS}
+              value={transferDraft}
+              onChange={(e) => onTransferDraftChange(e.target.value)}
+              placeholder={t("Transfer to owner/repo")}
+              className="h-8 text-xs"
+              disabled={isBusy || !canPush}
+            />
+            {transferConfirming ? (
+              <>
+                <span className="text-2xs text-warning">
+                  Transfer #{item.number} to {transferDraft.trim() || "…"}? This can't be undone.
+                </span>
+                <div className="flex gap-2">
+                  <Button size="sm" variant="destructive" disabled={pushDisabled || !transferDraft.trim()} title={pushTitle} onClick={onTransferIssue}>
+                    {busy === "transfer" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <ArrowRightLeft className="mr-2 size-3.5" />}
+                    Confirm transfer
+                  </Button>
+                  <Button size="sm" variant="ghost" disabled={isBusy} onClick={onCancelTransfer}>
+                    {t("Cancel")}
+                  </Button>
+                </div>
+              </>
+            ) : (
+              <Button size="sm" variant="outline" className="justify-start" disabled={pushDisabled || !transferDraft.trim()} title={pushTitle} onClick={onTransferIssue}>
+                <ArrowRightLeft className="mr-2 size-3.5" />
+                Transfer issue
+              </Button>
+            )}
+          </div>
+        </SidebarSection>
+      )}
     </div>
   );
 }
@@ -7627,7 +8556,7 @@ function SubIssues({ path, issueNumber, canPush }: { path: string; issueNumber: 
   };
 
   return (
-    <div className="mt-3 rounded-md border border-border/60 bg-card p-3">
+    <div>
       <button
         type="button"
         className="flex w-full items-center justify-between gap-2 text-left"
@@ -7649,7 +8578,7 @@ function SubIssues({ path, issueNumber, canPush }: { path: string; issueNumber: 
           {error && (
             <div className="mb-2 flex items-center justify-between gap-2 text-[11px] text-danger">
               <span className="flex items-center gap-1">
-                <AlertCircle className="size-3.5" /> {error}
+                <AlertCircle className="size-3.5" /> {error} <CredentialFixButton error={error} />
               </span>
               <Button size="sm" variant="ghost" className="h-6 px-2" onClick={load}>
                 {t("Retry")}
@@ -7705,7 +8634,7 @@ function SubIssues({ path, issueNumber, canPush }: { path: string; issueNumber: 
               onClick={() => void add()}
             >
               {busy === "add" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <Plus className="mr-2 size-3.5" />}
-              Add
+              {t("Add")}
             </Button>
           </div>
         </div>
@@ -7743,10 +8672,12 @@ function ItemEditor({
         <div className="mb-2 flex items-center gap-1 text-[11px] text-danger">
           <AlertCircle className="size-3.5" />
           {error}
+          <CredentialFixButton error={error} />
         </div>
       )}
       <div className="grid gap-2">
         <Input
+          dictate="title"
           value={title}
           onChange={(e) => onTitleChange(e.target.value)}
           placeholder={t("Title")}
@@ -7754,6 +8685,7 @@ function ItemEditor({
           disabled={busy}
         />
         <Textarea
+          dictate="prose"
           value={body}
           onChange={(e) => onBodyChange(e.target.value)}
           placeholder={t("Markdown body...")}
@@ -7767,7 +8699,7 @@ function ItemEditor({
         </Button>
         <Button size="sm" disabled={busy || !title.trim() || !canSave} title={canSave ? undefined : PUSH_ONLY_TITLE} onClick={onSave}>
           {busy ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <FilePen className="mr-2 size-3.5" />}
-          Save
+          {t("Save")}
         </Button>
       </div>
     </div>
@@ -7797,6 +8729,7 @@ function PullTriage({
   onSaveTriage,
   onRequestReviewers,
   canPush,
+  layout = "row",
 }: {
   caps: ProviderCaps;
   // Reviewer-request UI is GitHub-only (GitLab/Bitbucket reviewer assignment
@@ -7823,7 +8756,10 @@ function PullTriage({
   onSaveTriage: () => void;
   onRequestReviewers: () => void;
   canPush: boolean;
+  /** `stack`: one column, no card chrome, for the page's sidebar. */
+  layout?: "row" | "stack";
 }) {
+  const stack = layout === "stack";
   const isBusy = !!busy;
   const pushDisabled = isBusy || !canPush;
   const pushTitle = canPush ? undefined : PUSH_ONLY_TITLE;
@@ -7831,12 +8767,14 @@ function PullTriage({
     ? "Reviewers can only be requested on open pull requests"
     : pushTitle;
   return (
-    <div className="mt-3 rounded-md border border-border/60 bg-card p-3">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+    <div className={stack ? "" : "mt-3 rounded-md border border-border/60 bg-card p-3"}>
+      <div className={cn("flex flex-wrap items-center justify-between gap-2", stack ? "mb-2" : "mb-3")}>
+        {!stack && (
         <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
           <Tag className="size-3.5" />
           Triage
         </div>
+        )}
         {message && (
           <span className="inline-flex items-center gap-1 text-[11px] text-success">
             <CheckCircle2 className="size-3.5" />
@@ -7847,10 +8785,11 @@ function PullTriage({
           <span className="inline-flex items-center gap-1 text-[11px] text-danger">
             <AlertCircle className="size-3.5" />
             {error}
+            <CredentialFixButton error={error} />
           </span>
         )}
       </div>
-      <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,0.7fr)_auto]">
+      <div className={stack ? "grid gap-2.5" : "grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,0.7fr)_auto]"}>
         <LabelAssigneeMilestoneFields
           repoLabels={repoLabels}
           repoAssignees={repoAssignees}
@@ -7871,12 +8810,12 @@ function PullTriage({
         </Button>
       </div>
       {provider === "github" && (
-        <div className="mt-3 grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+        <div className={stack ? "mt-3 grid gap-2" : "mt-3 grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]"}>
           <Input
             {...IDENTIFIER_INPUT_PROPS}
             value={reviewerDraft}
             onChange={(e) => onReviewerDraftChange(e.target.value)}
-            placeholder={prOpen ? "Reviewers, comma separated" : "Reviewers can only be requested on open PRs"}
+            placeholder={prOpen ? t("Reviewers, comma separated") : "Reviewers can only be requested on open PRs"}
             className="h-8 text-xs"
             disabled={isBusy || !prOpen || !canPush}
           />
@@ -7934,6 +8873,7 @@ function PullActions({
   canPush,
   canModifyOwn,
   onOpenPipelines,
+  onOpenSettingsAgents,
 }: {
   item: GitHubListItem;
   caps: ProviderCaps;
@@ -7971,6 +8911,8 @@ function PullActions({
   canModifyOwn: boolean;
   /** Forwards the Pipeline picker's manage row to the task dialog. */
   onOpenPipelines?: () => void;
+  /** Settings → Agents: the launch dialogs' "Manage agents…" row (the inner dialog has already closed itself). */
+  onOpenSettingsAgents?: () => void;
 }) {
   // A merged PR replaces the mergeability banner + Review/Merge/Close grid
   // below with a single positive card — there's nothing actionable left to
@@ -8022,7 +8964,7 @@ function PullActions({
     !mergeability.crossRepo &&
     !mergeability.merged;
   const [resolveOpen, setResolveOpen] = useState(false);
-  const [resolveConfirmed, setResolveConfirmed] = useState(false);
+  const [resolveConfirmed, setResolveConfirmed] = useState<LaunchOutcome | null>(null);
   const resolveContext: ResolveConflictsContext | null =
     canResolveConflicts && mergeability
       ? {
@@ -8035,11 +8977,11 @@ function PullActions({
         }
       : null;
   return (
-    <div className="mt-3 rounded-md border border-border/60 bg-card p-3">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
-          <GitPullRequest className="size-3.5" />
-          {merged ? "Merge status" : "Actions"}
+    <div className="overflow-hidden rounded-lg border border-border/70 bg-card" data-testid="pull-merge-box">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-muted/30 px-4 py-2.5">
+        <div className="flex items-center gap-2 text-sm font-medium">
+          <GitMerge className="size-4 text-muted-foreground" />
+          {merged ? "Merge status" : item.state === "open" ? t("Merge") : t("Closed")}
         </div>
         {/* Everything after the label is one flex cluster (rather than
             individual siblings of the label under `justify-between`) so the
@@ -8054,12 +8996,6 @@ function PullActions({
               {busy === "draft" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <FilePen className="mr-2 size-3.5" />}
               {item.draft ? "Mark ready for review" : "Convert to draft"}
             </Button>
-          )}
-          {item.state !== "open" && item.mergedAt && (
-            <span className="inline-flex items-center gap-1 text-[11px] text-merged">
-              <GitMerge className="size-3.5" />
-              Merged
-            </span>
           )}
           {item.state !== "open" && !item.mergedAt && (
             <Button size="sm" variant="outline" className="h-7" disabled={reopenDisabled} title={ownTitle} onClick={onReopenPull}>
@@ -8096,16 +9032,18 @@ function PullActions({
             <span className="inline-flex items-center gap-1 text-[11px] text-danger">
               <AlertCircle className="size-3.5" />
               {error}
+              <CredentialFixButton error={error} />
             </span>
           )}
         </div>
       </div>
 
+      <div className="p-4">
       {item.state === "open" && (
-        <div className="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-border/50 bg-background/40 px-3 py-2">
+        <div className="mb-4 flex flex-wrap items-center gap-2 rounded-md border border-border/50 bg-background/40 px-3 py-2.5">
           {mergeabilityError ? (
             <span className="inline-flex items-center gap-1.5 text-[11px] text-danger">
-              <AlertCircle className="size-3.5" /> {mergeabilityError}
+              <AlertCircle className="size-3.5" /> {mergeabilityError} <CredentialFixButton error={mergeabilityError} />
             </span>
           ) : !mergeability ? (
             // Covers both the initial fetch and the brief window right after
@@ -8131,7 +9069,7 @@ function PullActions({
               const bannerView = mergeabilityView(mergeability);
               return (
                 <>
-                  <span className={cn("inline-flex items-center gap-1.5 text-[11px]", MERGE_TONE_CLASS[bannerView.tone])}>
+                  <span className={cn("inline-flex items-center gap-1.5 text-xs font-medium", MERGE_TONE_CLASS[bannerView.tone])}>
                     <span className={cn("size-2 shrink-0 rounded-full bg-current")} />
                     {bannerView.label}
                   </span>
@@ -8144,7 +9082,7 @@ function PullActions({
                   {resolveConfirmed && (
                     <span className="inline-flex items-center gap-1 text-[11px] text-success">
                       <CheckCircle2 className="size-3.5" />
-                      Task created and started — check the board
+                      {resolveConfirmed === "sent" ? t("Sent to the task — check the board") : "Task created and started — check the board"}
                     </span>
                   )}
                 </>
@@ -8193,22 +9131,28 @@ function PullActions({
       )}
 
       {pendingCount > 0 && (
-        <div className="mt-3 flex items-start gap-1.5 text-[11px] text-warning">
+        <div className="mt-3 flex items-start gap-1.5 text-2xs text-warning">
           <AlertCircle className="mt-px size-3.5 shrink-0" />
           {merged
             ? <>{pendingCount} review comment{pendingCount === 1 ? "" : "s"} queued but never submitted — this pull request is merged, so {pendingCount === 1 ? "it" : "they"} can no longer be posted. Discard {pendingCount === 1 ? "it" : "them"} under "Pending review" below.</>
             : <>{pendingCount} review comment{pendingCount === 1 ? "" : "s"} queued — submit via Approve / Comment / Request; merging or closing won't post {pendingCount === 1 ? "it" : "them"}.</>}
         </div>
       )}
+      </div>
       <ResolveConflictsDialog
         open={resolveOpen}
         onClose={() => setResolveOpen(false)}
         context={resolveContext}
         onCreated={() => {
-          setResolveConfirmed(true);
-          setTimeout(() => setResolveConfirmed(false), 5_000);
+          setResolveConfirmed("created");
+          setTimeout(() => setResolveConfirmed(null), 5_000);
+        }}
+        onSent={() => {
+          setResolveConfirmed("sent");
+          setTimeout(() => setResolveConfirmed(null), 5_000);
         }}
         onManagePipelines={onOpenPipelines}
+        onManageAgents={onOpenSettingsAgents}
       />
     </div>
   );
@@ -8269,33 +9213,89 @@ function PullActionGrid({
   ownTitle?: string;
   onClosePull: () => void;
 }) {
+  // Merge is the box's main action, so it leads; the review form follows,
+  // and closing (rare, and final) waits behind a button.
+  const [closeOpen, setCloseOpen] = useState(false);
   return (
-    <div className="grid gap-3 lg:grid-cols-3">
-      <div className="min-w-0">
-        <div className="mb-1 flex items-center justify-between gap-2">
-          <span className="text-[11px] font-medium uppercase text-muted-foreground">Review</span>
+    <div className="divide-y divide-border/60">
+      <div className="pb-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            disabled={mergeDisabled}
+            title={mergeTitle}
+            onClick={onMerge}
+          >
+            {busy === "merge" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <GitMerge className="mr-2 size-3.5" />}
+            {t("Merge")}
+          </Button>
+          <Select
+            value={mergeMethod}
+            onChange={(e) => onMergeMethodChange(e.target.value as GitHubPullMergeMethod)}
+            className="h-9 w-56 text-xs"
+            disabled={disabled}
+            title={t("Merge method")}
+            aria-label={t("Merge method")}
+          >
+            {caps.mergeMethods.map((method) => (
+              <option key={method} value={method}>
+                {mergeMethodLabel(method, provider)}
+              </option>
+            ))}
+          </Select>
+          {item.state === "open" && caps.autoMerge && (
+            mergeability?.autoMerge ? (
+              <span className="flex items-center gap-2">
+                <span className="inline-flex items-center gap-1 text-2xs text-success">
+                  <CheckCircle2 className="size-3.5" /> Auto-merge enabled
+                </span>
+                <Button size="sm" variant="outline" disabled={pushDisabled} title={pushTitle} onClick={onToggleAutoMerge}>
+                  {busy === "auto-merge" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : null}
+                  {t("Disable")}
+                </Button>
+              </span>
+            ) : (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={pushDisabled || !mergeability}
+                title={pushTitle ?? (!mergeability ? "Waiting for mergeability…" : t("Merge automatically once the requirements are met"))}
+                onClick={onToggleAutoMerge}
+              >
+                {busy === "auto-merge" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <GitMerge className="mr-2 size-3.5" />}
+                Enable auto-merge
+              </Button>
+            )
+          )}
+        </div>
+      </div>
+
+      <div className="py-4">
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          <span className="text-xs font-medium">{t("Your review")}</span>
           {pendingCount > 0 && (
-            <span className="inline-flex items-center gap-1 text-[11px] text-info">
+            <span className="inline-flex items-center gap-1 text-2xs text-info">
               <MessageSquare className="size-3 shrink-0" />
               {pendingCount} inline comment{pendingCount === 1 ? "" : "s"} queued
             </span>
           )}
         </div>
         <Textarea
+          dictate="prose"
           value={reviewDraft}
           onChange={(e) => onReviewDraftChange(e.target.value)}
-          placeholder={pendingCount > 0 ? "Optional review summary — submits the queued comments" : "Review note..."}
-          className="min-h-20 resize-y text-xs"
+          placeholder={pendingCount > 0 ? "Optional review summary — submits the queued comments" : t("Leave a review note…")}
+          className="min-h-16 resize-y text-sm"
           disabled={disabled}
         />
         <div className="mt-2 flex flex-wrap gap-2">
           <Button
             size="sm"
             variant="outline"
+            className="border-success/40"
             disabled={disabled}
             onClick={() => onReview("APPROVE")}
           >
-            {busy === "APPROVE" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <CheckCircle2 className="mr-2 size-3.5" />}
+            {busy === "APPROVE" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <CheckCircle2 className="mr-2 size-3.5 text-success" />}
             Approve
           </Button>
           <Button
@@ -8314,87 +9314,53 @@ function PullActionGrid({
               disabled={disabled || (!reviewDraft.trim() && pendingCount === 0)}
               onClick={() => onReview("REQUEST_CHANGES")}
             >
-              {busy === "REQUEST_CHANGES" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <XCircle className="mr-2 size-3.5" />}
-              Request
+              {busy === "REQUEST_CHANGES" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <XCircle className="mr-2 size-3.5 text-danger" />}
+              Request changes
             </Button>
           )}
         </div>
       </div>
 
-      <div className="min-w-0">
-        <div className="mb-1 text-[11px] font-medium uppercase text-muted-foreground">{t("Merge")}</div>
-        <Select
-          value={mergeMethod}
-          onChange={(e) => onMergeMethodChange(e.target.value as GitHubPullMergeMethod)}
-          className="h-8 text-xs"
-          disabled={disabled}
-          title={t("Merge method")}
-          aria-label={t("Merge method")}
-        >
-          {caps.mergeMethods.map((method) => (
-            <option key={method} value={method}>
-              {mergeMethodLabel(method, provider)}
-            </option>
-          ))}
-        </Select>
-        <Button
-          size="sm"
-          className="mt-2"
-          disabled={mergeDisabled}
-          title={mergeTitle}
-          onClick={onMerge}
-        >
-          {busy === "merge" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <GitMerge className="mr-2 size-3.5" />}
-          Merge
-        </Button>
-        {item.state === "open" && caps.autoMerge && (
-          <div className="mt-2 flex items-center gap-2">
-            {mergeability?.autoMerge ? (
-              <>
-                <span className="inline-flex items-center gap-1 text-[11px] text-success">
-                  <CheckCircle2 className="size-3.5" /> Auto-merge enabled
-                </span>
-                <Button size="sm" variant="outline" disabled={pushDisabled} title={pushTitle} onClick={onToggleAutoMerge}>
-                  {busy === "auto-merge" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : null}
-                  Disable
-                </Button>
-              </>
-            ) : (
+      <div className="pt-3">
+        {closeOpen ? (
+          <div>
+            <Textarea
+              dictate="prose"
+              value={closeDraft}
+              onChange={(e) => onCloseDraftChange(e.target.value)}
+              placeholder={t("Optional close comment...")}
+              className="min-h-16 resize-y text-sm"
+              disabled={disabled}
+            />
+            <div className="mt-2 flex gap-2">
               <Button
                 size="sm"
-                variant="outline"
-                disabled={pushDisabled || !mergeability}
-                title={pushTitle ?? (!mergeability ? "Waiting for mergeability…" : undefined)}
-                onClick={onToggleAutoMerge}
+                variant="destructive"
+                disabled={closeDisabled}
+                title={ownTitle}
+                onClick={onClosePull}
               >
-                {busy === "auto-merge" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <GitMerge className="mr-2 size-3.5" />}
-                Enable auto-merge
+                {busy === "close" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <XCircle className="mr-2 size-3.5" />}
+                {t("Close")}{" "}{caps.pullAbbrev}
               </Button>
-            )}
+              <Button size="sm" variant="ghost" onClick={() => setCloseOpen(false)}>
+                {t("Cancel")}
+              </Button>
+            </div>
           </div>
+        ) : (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="text-muted-foreground"
+            disabled={closeDisabled}
+            title={ownTitle}
+            onClick={() => setCloseOpen(true)}
+          >
+            <XCircle className="mr-2 size-3.5" />
+            {t("Close")}{" "}{caps.pullNoun.toLowerCase()}…
+          </Button>
         )}
-      </div>
-
-      <div className="min-w-0">
-        <div className="mb-1 text-[11px] font-medium uppercase text-muted-foreground">{t("Close")}</div>
-        <Textarea
-          value={closeDraft}
-          onChange={(e) => onCloseDraftChange(e.target.value)}
-          placeholder={t("Optional close comment...")}
-          className="min-h-20 resize-y text-xs"
-          disabled={disabled}
-        />
-        <Button
-          size="sm"
-          variant="outline"
-          className="mt-2"
-          disabled={closeDisabled}
-          title={ownTitle}
-          onClick={onClosePull}
-        >
-          {busy === "close" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <XCircle className="mr-2 size-3.5" />}
-          Close PR
-        </Button>
       </div>
     </div>
   );
@@ -8475,15 +9441,20 @@ function PullCommits({
   loading,
   error,
   onRetry,
+  alwaysOpen = false,
 }: {
   commits?: GitHubPullCommit[];
   loading: boolean;
   error?: string;
   onRetry: () => void;
+  /** The Commits tab: no toggle, always shown. */
+  alwaysOpen?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [openState, setOpen] = useState(false);
+  const open = alwaysOpen || openState;
   return (
-    <div className="mt-3">
+    <div className={alwaysOpen ? "" : "mt-3"}>
+      {!alwaysOpen && (
       <button
         type="button"
         className="flex w-full items-center justify-between gap-2 text-xs font-medium text-muted-foreground hover:text-foreground"
@@ -8496,8 +9467,9 @@ function PullCommits({
         </span>
         {loading && <Loader2 className="size-3.5 animate-spin" />}
       </button>
+      )}
       {open && (
-        <div className="mt-2">
+        <div className={alwaysOpen ? "" : "mt-2"}>
           {loading && !commits && (
             <div className="flex items-center justify-center gap-2 rounded-md border border-border/60 py-6 text-sm text-muted-foreground">
               <Loader2 className="size-4 animate-spin" /> Loading commits...
@@ -8506,7 +9478,7 @@ function PullCommits({
           {!loading && error && (
             <div className="flex flex-col items-center justify-center gap-3 rounded-md border border-border/60 py-6 text-center text-sm text-danger">
               <div className="flex items-center gap-2">
-                <AlertCircle className="size-4" /> {error}
+                <AlertCircle className="size-4" /> {error} <CredentialFixButton error={error} />
               </div>
               <Button size="sm" variant="outline" onClick={onRetry}>
                 {t("Retry")}
@@ -8594,7 +9566,7 @@ function CheckRuns({
       {!loading && error && (
         <div className="flex flex-col items-center justify-center gap-3 rounded-md border border-border/60 py-6 text-center text-sm text-danger">
           <div className="flex items-center gap-2">
-            <AlertCircle className="size-4" /> {error}
+            <AlertCircle className="size-4" /> {error} <CredentialFixButton error={error} />
           </div>
           <Button size="sm" variant="outline" onClick={onRetry}>
             {t("Retry")}
@@ -8608,12 +9580,13 @@ function CheckRuns({
       )}
       {!loading && !error && checks && checks.checkRuns.length > 0 && (
         <div className="overflow-hidden rounded-md border border-border/60">
-          {checks.checkRuns.map((run) => (
-            <div key={run.id} className="flex items-center gap-2 border-b border-border/50 px-3 py-2 last:border-b-0">
-              <span className={cn("size-2 shrink-0 rounded-full bg-current", checkClass(run))} />
+          {sortChecksFailedFirst(checks.checkRuns).map((run) => (
+            <div key={run.id} className="flex items-center gap-2.5 border-b border-border/50 px-3 py-2.5 last:border-b-0">
+              <CheckRunIcon run={run} />
               <span className="min-w-0 flex-1 truncate text-sm">{run.name}</span>
+              {checkDuration(run) && <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">{checkDuration(run)}</span>}
               <span className={cn("shrink-0 text-xs", checkClass(run))}>
-                {run.status === "completed" ? run.conclusion ?? "completed" : run.status}
+                {run.status === "completed" ? run.conclusion ?? "completed" : run.status.replace("_", " ")}
               </span>
               {run.htmlUrl && (
                 <Button
@@ -8696,7 +9669,7 @@ function CommitStatus({
       {!loading && error && (
         <div className="flex flex-col items-center justify-center gap-3 rounded-md border border-border/60 py-6 text-center text-sm text-danger">
           <div className="flex items-center gap-2">
-            <AlertCircle className="size-4" /> {error}
+            <AlertCircle className="size-4" /> {error} <CredentialFixButton error={error} />
           </div>
           <Button size="sm" variant="outline" onClick={onRetry}>
             {t("Retry")}
@@ -8812,7 +9785,7 @@ function PullDiff({
       {!loading && error && (
         <div className="flex flex-col items-center justify-center gap-3 rounded-md border border-border/60 py-8 text-center text-sm text-danger">
           <div className="flex items-center gap-2">
-            <AlertCircle className="size-4" /> {error}
+            <AlertCircle className="size-4" /> {error} <CredentialFixButton error={error} />
           </div>
           <Button size="sm" variant="outline" onClick={onRetry}>
             {t("Retry")}
@@ -8893,11 +9866,126 @@ function PendingReview({
   );
 }
 
+const REVIEW_TONE_CLASS: Record<"success" | "danger" | "warning" | "info" | "muted", string> = {
+  success: "border-success/40 bg-success/10 text-success",
+  danger: "border-danger/40 bg-danger/10 text-danger",
+  warning: "border-warning/40 bg-warning/10 text-warning",
+  info: "border-info/40 bg-info/10 text-info",
+  muted: "border-border/60 bg-muted/30 text-muted-foreground",
+};
+
+/** The PR's submitted code reviews: each reviewer's verdict (approved /
+ *  changes requested / commented) with any review-level body, plus the
+ *  overall verdict chip. A review with only a body and a verdict never appears
+ *  in the inline "Review comments" list or the conversation — this is where it
+ *  surfaces. */
+export function PullReviews({
+  reviews,
+  loading,
+  truncated,
+  unavailable,
+  error,
+  summary,
+  decision,
+  onRetry,
+}: {
+  reviews?: GitHubPullReview[];
+  loading: boolean;
+  truncated?: boolean;
+  unavailable?: string | null;
+  error?: string;
+  summary?: GitHubPullReviewSummary;
+  decision?: string | null;
+  onRetry: () => void;
+}) {
+  const effectiveSummary = applyReviewDecision(summary, decision) ?? undefined;
+  const summaryBadge = reviewSummaryBadge(effectiveSummary);
+  const detail = reviewSummaryDetail(effectiveSummary);
+  const ordered = [...(reviews ?? [])].sort((a, b) => (a.submittedAt || "").localeCompare(b.submittedAt || ""));
+  return (
+    <div className="mt-3 rounded-md border border-border/60 bg-card p-3">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+          <MessagesSquare className="size-3.5" />
+          {t("Code reviews")}
+        </div>
+        <div className="flex items-center gap-2">
+          {detail && <span className="text-[11px] text-muted-foreground">{detail}</span>}
+          {summaryBadge && (
+            <span className={cn("inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium", REVIEW_TONE_CLASS[summaryBadge.tone])}>
+              {summaryBadge.label}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {truncated && (
+        <div className="mb-2 flex items-start gap-1.5 text-[11px] text-warning">
+          <AlertCircle className="mt-px size-3.5 shrink-0" />
+          {t("This pull request has more reviews than the fetch cap — the list and verdict cover only the first pages.")}
+        </div>
+      )}
+
+      {loading && (
+        <div className="flex items-center justify-center gap-2 rounded-md border border-border/60 py-6 text-sm text-muted-foreground">
+          <Loader2 className="size-4 animate-spin" />{" "}{t("Loading reviews...")}
+        </div>
+      )}
+      {!loading && error && (
+        <div className="flex flex-col items-center justify-center gap-3 rounded-md border border-border/60 py-6 text-center text-sm text-danger">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="size-4" /> {error} <CredentialFixButton error={error} />
+          </div>
+          <Button size="sm" variant="outline" onClick={onRetry}>
+            {t("Retry")}
+          </Button>
+        </div>
+      )}
+      {!loading && !error && ordered.length === 0 && (
+        <div className="rounded-md border border-border/60 px-3 py-6 text-center text-sm text-muted-foreground">
+          {unavailable ?? t("No reviews yet.")}
+        </div>
+      )}
+      {!loading && !error && ordered.length > 0 && (
+        <div className="flex flex-col gap-2">
+          {ordered.map((review) => {
+            const badge = reviewStateBadge(review.state);
+            return (
+              <div key={review.id} className="rounded-md border border-border/60 bg-background/40">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border/50 px-3 py-2 text-xs text-muted-foreground">
+                  <span className="font-medium text-foreground">{review.author?.login ?? "unknown"}</span>
+                  <span className={cn("inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium", REVIEW_TONE_CLASS[badge.tone])}>
+                    {badge.label}
+                  </span>
+                  {review.submittedAt && <span>{fmtDate(review.submittedAt)}</span>}
+                </div>
+                {review.body.trim() && (
+                  <div className="agetor-md px-3 py-2 text-sm">
+                    <ReactMarkdown
+                      remarkPlugins={[remarkGfm]}
+                      rehypePlugins={GH_MD_REHYPE_PLUGINS}
+                      components={GH_MD_COMPONENTS}
+                      urlTransform={MD_URL_TRANSFORM}
+                    >
+                      {review.body}
+                    </ReactMarkdown>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ReviewComments({
   path,
   caps,
   comments,
   loading,
+  truncated,
   error,
   replyDrafts,
   replySubmitting,
@@ -8916,11 +10004,13 @@ function ReviewComments({
   canPush,
   canResolveThreads,
   resolveSupported,
+  onReplyWithAgent,
 }: {
   path: string;
   caps: ProviderCaps;
   comments?: GitHubPullLineComment[];
   loading: boolean;
+  truncated?: boolean;
   error?: string;
   replyDrafts: Record<number, string | undefined>;
   replySubmitting: Record<number, boolean | undefined>;
@@ -8949,10 +10039,23 @@ function ReviewComments({
   // `canResolveThreads` (which only expresses *who* may resolve, not whether
   // the provider supports resolving at all).
   resolveSupported: boolean;
+  /** Opens "Reply with Agetor" on a comment. Undefined hides the button. */
+  onReplyWithAgent?: (comment: PullAgentComment) => void;
 }) {
   const [busyThread, setBusyThread] = useState<string | null>(null);
   const [threadError, setThreadError] = useState<{ id: string; msg: string } | null>(null);
   const threadByRoot = new Map(threads.map((t) => [t.rootCommentId, t]));
+  // Group the flat list by file and line so the code-review comments read in
+  // diff order even though GitHub returns them chronologically. Replies and
+  // same-line comments stay adjacent via the createdAt tie-break.
+  const orderedComments = useMemo(() => {
+    const lineOf = (c: GitHubPullLineComment) => c.startLine ?? c.line ?? 0;
+    return [...(comments ?? [])].sort((a, b) =>
+      a.path.localeCompare(b.path)
+      || lineOf(a) - lineOf(b)
+      || a.createdAt.localeCompare(b.createdAt),
+    );
+  }, [comments]);
   const toggle = async (thread: GitHubReviewThread) => {
     if (busyThread) return;
     setBusyThread(thread.threadId);
@@ -8986,6 +10089,13 @@ function ReviewComments({
         </div>
       )}
 
+      {truncated && (
+        <div className="mb-2 flex items-start gap-1.5 text-[11px] text-warning">
+          <AlertCircle className="mt-px size-3.5 shrink-0" />
+          {t("This pull request has more review comments than the fetch cap — the list covers only the first pages.")}
+        </div>
+      )}
+
       {loading && (
         <div className="flex items-center justify-center gap-2 rounded-md border border-border/60 py-6 text-sm text-muted-foreground">
           <Loader2 className="size-4 animate-spin" /> Loading review comments...
@@ -8994,7 +10104,7 @@ function ReviewComments({
       {!loading && error && (
         <div className="flex flex-col items-center justify-center gap-3 rounded-md border border-border/60 py-6 text-center text-sm text-danger">
           <div className="flex items-center gap-2">
-            <AlertCircle className="size-4" /> {error}
+            <AlertCircle className="size-4" /> {error} <CredentialFixButton error={error} />
           </div>
           <Button size="sm" variant="outline" onClick={onRetry}>
             {t("Retry")}
@@ -9008,7 +10118,7 @@ function ReviewComments({
       )}
       {!loading && !error && comments && comments.length > 0 && (
         <div className="flex flex-col gap-2">
-          {comments.map((comment) => {
+          {orderedComments.map((comment) => {
             const draft = replyDrafts[comment.id] ?? "";
             const submitting = !!replySubmitting[comment.id];
             const thread = threadByRoot.get(comment.id);
@@ -9016,8 +10126,8 @@ function ReviewComments({
               <div key={comment.id} className="rounded-md border border-border/60 bg-card">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border/50 px-3 py-2 text-xs text-muted-foreground">
                   <span className="font-medium text-foreground">{comment.author?.login ?? "unknown"}</span>
-                  <span>{comment.path}:{comment.line}</span>
-                  <span>{comment.side === "LEFT" ? "old" : "new"} side</span>
+                  <span className="font-mono">{comment.path}:{pullLineCommentRangeLabel(comment)}</span>
+                  <span>{comment.subjectType === "file" ? t("file comment") : comment.side === "LEFT" ? "old side" : "new side"}</span>
                   <span>{fmtDate(comment.createdAt)}</span>
                   {thread?.isResolved && (
                     <span className="inline-flex items-center gap-1 text-success">
@@ -9025,7 +10135,7 @@ function ReviewComments({
                       resolved
                     </span>
                   )}
-                  {thread?.isOutdated && (
+                  {(thread?.isOutdated || comment.outdated) && (
                     <span className="rounded border border-border/60 px-1.5 py-0.5 text-[10px] uppercase">
                       outdated
                     </span>
@@ -9042,7 +10152,7 @@ function ReviewComments({
                       {busyThread === thread.threadId
                         ? <Loader2 className="mr-1 size-3 animate-spin" />
                         : thread.isResolved ? <RefreshCw className="mr-1 size-3" /> : <CheckCircle2 className="mr-1 size-3" />}
-                      {thread.isResolved ? "Reopen" : "Resolve"}
+                      {thread.isResolved ? "Reopen" : t("Resolve")}
                     </Button>
                   )}
                 </div>
@@ -9050,6 +10160,7 @@ function ReviewComments({
                   <div className="flex items-center gap-1 border-b border-border/50 px-3 py-1.5 text-[11px] text-danger">
                     <AlertCircle className="size-3.5" />
                     {threadError.msg}
+                    <CredentialFixButton error={threadError.msg} />
                   </div>
                 )}
                 <EditableCommentBody
@@ -9071,13 +10182,26 @@ function ReviewComments({
                 )}
                 <div className="border-t border-border/50 p-2">
                   <Textarea
+                    dictate="prose"
                     value={draft}
                     onChange={(e) => onDraftChange(comment.id, e.target.value)}
                     placeholder={t("Reply...")}
                     className="min-h-16 resize-y text-sm"
                     disabled={submitting}
                   />
-                  <div className="mt-2 flex justify-end">
+                  <div className="mt-2 flex justify-end gap-2">
+                    {onReplyWithAgent && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        data-testid="review-comment-reply-with-agent"
+                        title={t("Start an agent task that writes a reply to this comment")}
+                        onClick={() => onReplyWithAgent(reviewCommentForAgent(comment))}
+                      >
+                        <MessageSquareReply className="mr-2 size-3.5" />
+                        {t("Reply with Agetor")}
+                      </Button>
+                    )}
                     <Button size="sm" disabled={submitting || !draft.trim()} onClick={() => onSubmitReply(comment.id)}>
                       {submitting ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <MessageSquare className="mr-2 size-3.5" />}
                       Reply
@@ -9098,6 +10222,7 @@ function Conversation({
   caps,
   comments,
   loading,
+  truncated,
   error,
   draft,
   submitting,
@@ -9107,11 +10232,13 @@ function Conversation({
   onDraftChange,
   onSubmit,
   onRetry,
+  onReplyWithAgent,
 }: {
   path: string;
   caps: ProviderCaps;
   comments?: GitHubComment[];
   loading: boolean;
+  truncated?: boolean;
   error?: string;
   draft: string;
   submitting: boolean;
@@ -9121,6 +10248,8 @@ function Conversation({
   onDraftChange: (body: string) => void;
   onSubmit: () => void;
   onRetry: () => void;
+  /** Opens "Reply with Agetor" on a comment (pull requests only). Undefined hides the button. */
+  onReplyWithAgent?: (comment: PullAgentComment) => void;
 }) {
   return (
     <div className="mt-3 border-t border-border/60 pt-3">
@@ -9136,6 +10265,13 @@ function Conversation({
         )}
       </div>
 
+      {truncated && (
+        <div className="mb-2 flex items-start gap-1.5 text-[11px] text-warning">
+          <AlertCircle className="mt-px size-3.5 shrink-0" />
+          {t("This thread has more comments than the fetch cap — only the first pages are shown.")}
+        </div>
+      )}
+
       {loading && (
         <div className="flex items-center justify-center gap-2 rounded-md border border-border/60 py-6 text-sm text-muted-foreground">
           <Loader2 className="size-4 animate-spin" /> Loading comments...
@@ -9145,7 +10281,7 @@ function Conversation({
       {!loading && error && (
         <div className="flex flex-col items-center justify-center gap-3 rounded-md border border-border/60 py-6 text-center text-sm text-danger">
           <div className="flex items-center gap-2">
-            <AlertCircle className="size-4" /> {error}
+            <AlertCircle className="size-4" /> {error} <CredentialFixButton error={error} />
           </div>
           <Button size="sm" variant="outline" onClick={onRetry}>
             {t("Retry")}
@@ -9170,6 +10306,7 @@ function Conversation({
                 canModify={!!viewerLogin && comment.author?.login === viewerLogin}
                 onEdit={(body) => onEdit(comment.id, body)}
                 onDelete={() => onDelete(comment.id)}
+                onReplyWithAgent={onReplyWithAgent ? () => onReplyWithAgent(conversationCommentForAgent(comment)) : undefined}
               />
             ))
           )}
@@ -9178,6 +10315,7 @@ function Conversation({
 
       <div className="mt-3 rounded-md border border-border/60 bg-card p-2">
         <Textarea
+          dictate="prose"
           value={draft}
           onChange={(e) => onDraftChange(e.target.value)}
           placeholder={t("Add a comment...")}
@@ -9207,6 +10345,7 @@ function CommentBlock({
   canModify,
   onEdit,
   onDelete,
+  onReplyWithAgent,
 }: {
   path: string;
   caps: ProviderCaps;
@@ -9215,6 +10354,7 @@ function CommentBlock({
   canModify: boolean;
   onEdit: (body: string) => Promise<void>;
   onDelete: () => Promise<void>;
+  onReplyWithAgent?: () => void;
 }) {
   return (
     <div className="rounded-md border border-border/60 bg-card">
@@ -9222,6 +10362,19 @@ function CommentBlock({
         <span className="font-medium text-foreground">{comment.author?.login ?? "unknown"}</span>
         <span>commented {fmtDate(comment.createdAt)}</span>
         {comment.updatedAt && comment.updatedAt !== comment.createdAt && <span>edited {fmtDate(comment.updatedAt)}</span>}
+        {onReplyWithAgent && (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="ml-auto h-6 px-2 text-[11px]"
+            data-testid="comment-reply-with-agent"
+            title={t("Start an agent task that writes a reply to this comment")}
+            onClick={onReplyWithAgent}
+          >
+            <MessageSquareReply className="mr-1 size-3" />
+            {t("Reply with Agetor")}
+          </Button>
+        )}
       </div>
       <EditableCommentBody body={comment.body} canModify={canModify} onEdit={onEdit} onDelete={onDelete} />
       {caps.reactions && (
@@ -9262,7 +10415,8 @@ function EditableCommentBody({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const save = async () => {
+  const scope = useSubmitScope();
+  const save = () => scope.track(async () => {
     const next = draft.trim();
     if (!next || busy) return;
     setBusy("save");
@@ -9275,7 +10429,7 @@ function EditableCommentBody({
     } finally {
       setBusy(null);
     }
-  };
+  });
 
   const del = async () => {
     if (busy) return;
@@ -9293,8 +10447,9 @@ function EditableCommentBody({
 
   if (editing) {
     return (
-      <div className="px-3 py-2">
+      <div ref={scope.ref} className="px-3 py-2">
         <Textarea
+          dictate="prose"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           className="min-h-20 resize-y text-sm"
@@ -9304,6 +10459,7 @@ function EditableCommentBody({
           <div className="mt-2 flex items-center gap-1 text-xs text-danger">
             <AlertCircle className="size-3.5" />
             {error}
+            <CredentialFixButton error={error} />
           </div>
         )}
         <div className="mt-2 flex justify-end gap-2">
@@ -9312,7 +10468,7 @@ function EditableCommentBody({
           </Button>
           <Button size="sm" disabled={busy === "save" || !draft.trim()} onClick={() => { void save(); }}>
             {busy === "save" ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <FilePen className="mr-2 size-3.5" />}
-            Save
+            {t("Save")}
           </Button>
         </div>
       </div>
@@ -9324,6 +10480,7 @@ function EditableCommentBody({
       {body ? (
         <ReactMarkdown
           remarkPlugins={[remarkGfm]}
+          rehypePlugins={GH_MD_REHYPE_PLUGINS}
           urlTransform={MD_URL_TRANSFORM}
           components={suggestion ? {
             a: ghMdLink,
@@ -9374,6 +10531,7 @@ function EditableCommentBody({
         <div className="mt-2 flex items-center gap-1 text-xs text-danger">
           <AlertCircle className="size-3.5" />
           {error}
+          <CredentialFixButton error={error} />
         </div>
       )}
       {canModify && (
@@ -9386,7 +10544,7 @@ function EditableCommentBody({
             onClick={() => { setDraft(body); setEditing(true); setError(null); }}
           >
             <FilePen className="mr-1 size-3" />
-            Edit
+            {t("Edit")}
           </Button>
           {confirmDelete ? (
             <>
@@ -9420,7 +10578,7 @@ function EditableCommentBody({
               onClick={() => setConfirmDelete(true)}
             >
               <XCircle className="mr-1 size-3" />
-              Delete
+              {t("Delete")}
             </Button>
           )}
         </div>
@@ -9772,7 +10930,8 @@ function DiffBody({
     return suggestMode ? "```suggestion\n" + raw + "\n```" : raw;
   };
 
-  const submit = async (target: Omit<LineCommentTarget, "body">) => {
+  const scope = useSubmitScope();
+  const submit = (target: Omit<LineCommentTarget, "body">) => scope.track(async () => {
     const raw = draft.trim();
     if (!raw || submitting) return;
     setSubmitting(true);
@@ -9788,7 +10947,7 @@ function DiffBody({
     } finally {
       setSubmitting(false);
     }
-  };
+  });
 
   const queue = (target: Omit<LineCommentTarget, "body">) => {
     const raw = draft.trim();
@@ -9801,7 +10960,7 @@ function DiffBody({
   };
 
   return (
-    <div className="overflow-x-auto bg-card font-mono text-xs leading-relaxed">
+    <div ref={scope.ref} className="overflow-x-auto bg-card font-mono text-xs leading-relaxed">
       {rows.map((r, i) => {
         const target = commentTarget(r);
         const rowKey = `${r.kind}-${r.old ?? ""}-${r.neu ?? ""}-${i}`;
@@ -9859,6 +11018,7 @@ function DiffBody({
             {selected && target && (
               <div className="border-y border-border/50 bg-background px-3 py-2 font-sans">
                 <Textarea
+                  dictate={suggestMode ? null : "prose"}
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
                   placeholder={suggestMode
@@ -9888,6 +11048,7 @@ function DiffBody({
                     <div className="flex items-center gap-1 text-xs text-danger">
                       <AlertCircle className="size-3.5" />
                       {error}
+                      <CredentialFixButton error={error} />
                     </div>
                   )}
                 </div>

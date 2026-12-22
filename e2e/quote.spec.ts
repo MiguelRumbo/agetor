@@ -10,18 +10,18 @@ import { gotoApp } from "./helpers";
  * provisioned by the `backend` fixture in e2e/fixtures.ts) — no mocked
  * fetches, no component harness standing in for the actual DOM.
  *
- * Producing a rendered message without a real `claude` CLI or tmux: the
+ * Producing a rendered message without a real `claude` CLI: the
  * backend fixture sets `AGETOR_CLAUDE_DRIVER=fake` (see the comment there),
  * which makes `spawnAgent`'s claude-code branch return an in-process fake
- * agent (`makeFakeAgent` in `src/bun/agents.ts`) instead of shelling out to
- * tmux. That fake emits a plain `stdout` chunk — `"fake response to:
+ * agent (`makeFakeAgent` in `src/bun/agents.ts`) instead of launching a
+ * real agent. That fake emits a plain `stdout` chunk — `"fake response to:
  * <prompt>"` — ~5ms after start, which the run panel renders through the
  * generic `RawText` block (`RunPanel.tsx`'s `case "stdout"`), i.e. plain
- * selectable text inside a `[data-evid]` wrapper. `AGETOR_CLAUDE_BIN` /
- * `AGETOR_TMUX_BIN` point at `/bin/echo` only to satisfy `checkHarness`'s
+ * selectable text inside a `[data-evid]` wrapper. `AGETOR_CLAUDE_BIN`
+ * points at `/bin/echo` only to satisfy `checkHarness`'s
  * start-task pre-flight probe (which is a separate code path from the driver
- * override and always resolves a claude-shaped + tmux binary) — the fake
- * driver never actually spawns either.
+ * override and always resolves a claude-shaped binary) — the fake
+ * driver never actually spawns it.
  *
  * Selection is simulated by building a `Range` over the rendered text node
  * via `page.evaluate` and adding it to `window.getSelection()`, rather than
@@ -165,7 +165,7 @@ test.describe("quote-on-select", () => {
     // matters for `position: fixed` to be viewport-relative.
     expect(await pill.evaluate((el) => el.parentElement === document.body)).toBe(true);
 
-    const pillButton = page.getByRole("button", { name: /Quote/ });
+    const pillButton = page.getByRole("button", { name: "Quote", exact: true });
     await expect(pillButton).toBeVisible();
 
     // --- (2) clicking it inserts a markdown blockquote into the composer -
@@ -198,7 +198,7 @@ test.describe("quote-on-select", () => {
     expect(found2, `no text node containing "${responseMarker}" to select (second pass)`).toBeTruthy();
     await expect(quotePill(page)).toBeVisible();
 
-    await page.getByRole("button", { name: /Quote/ }).click();
+    await page.getByRole("button", { name: "Quote", exact: true }).click();
     await expect(quotePill(page)).toHaveCount(0);
 
     const afterSecond = `${quotedLine}\n\n${quotedLine}\n\n`;

@@ -1,8 +1,8 @@
 import { createReadStream } from "node:fs";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
-import { agentProfiles, dataDir, harnesses, runUsage, runs, subagents } from "./db.ts";
-import { antigravityLogPath } from "./antigravity-tmux.ts";
+import { antigravityTurnUsage } from "./antigravity-turn-usage.ts";
+import { agentProfiles, harnesses, runUsage, runs, subagents } from "./db-async.ts";
 import { claudeConfigDirFor, codexHomeFor } from "./harness-config-root.ts";
 import { isPlainDirBelow, openReadNoFollow, readTextNoFollow } from "./no-follow.ts";
 import type { Run, RunUsage } from "../shared/types.ts";
@@ -147,8 +147,8 @@ async function claudeUsage(run: Run, root: string, end: number): Promise<Sample[
   if (!file) return [];
 
   const dir = path.join(path.dirname(file), path.basename(file, ".jsonl"), "subagents");
-  const profiles = agentProfiles.list().map((p) => p.name).sort((a, b) => b.length - a.length);
-  const known = new Map(subagents.listForTask(run.taskId).map((sub) => [sub.sourcePath, sub]));
+  const profiles = (await agentProfiles.list()).map((p) => p.name).sort((a, b) => b.length - a.length);
+  const known = new Map((await subagents.listForTask(run.taskId)).map((sub) => [sub.sourcePath, sub]));
   const priorIds = new Set<string>();
   const messages = new Map<string, Sample>();
   const read = async (source: string, name: string | null, cutoff: number) => {
@@ -242,52 +242,12 @@ async function codexUsage(run: Run, root: string, end: number): Promise<Sample[]
   return [{ ...delta, model, subagentPersona: null }];
 }
 
-async function antigravityUsage(file: string, session: string | null): Promise<Sample[]> {
-  const steps = new Map<string, Counts & { total: number | null }>();
-  let model: string | null = null;
-  let currentConversation = session;
-  for await (const row of records(file)) {
-    if (row.event === "init") {
-      if (typeof row.init?.model === "string") model = row.init.model;
-      if (typeof row.conversation_id === "string") currentConversation = row.conversation_id;
-    }
-    const step = row.step_update;
-    const conversation = step?.conversation_id ?? row.conversation_id ?? currentConversation;
-    const u = step?.usage;
-    if (step?.state !== "DONE" || !u || typeof conversation !== "string" || count(step.step_index) === null) continue;
-    const sample = {
-      input: count(u.input_tokens),
-      cacheWrite: count(u.cache_write_tokens),
-      cacheRead: count(u.cache_read_tokens),
-      output: count(u.output_tokens),
-      reasoning: count(u.thinking_tokens),
-      total: count(u.total_tokens),
-    };
-    if (!hasCounts(sample) && sample.total === null) continue;
-    const key = JSON.stringify([conversation, step.step_index]);
-    const previous = steps.get(key);
-    if (previous) {
-      for (const field of counters) sample[field] ??= previous[field];
-      sample.total ??= previous.total;
-    }
-    steps.set(key, sample);
-  }
-  if (!steps.size) return [];
-  const total = { ...empty };
-  let providerTotal = 0;
-  for (const step of steps.values()) {
-    add(total, step);
-    providerTotal += step.total ?? counters.reduce((sum, key) => sum + (step[key] ?? 0), 0);
-  }
-  return [{ ...total, providerTotal, model, subagentPersona: null }];
-}
-
 export async function collectRunUsage(runId: string): Promise<RunUsage[]> {
-  const run = runs.get(runId);
-  const context = runUsage.context(runId);
+  const run = await runs.get(runId);
+  const context = await runUsage.context(runId);
   if (!run || !context) return [];
 
-  const harness = harnesses.get(run.agent) ?? { home: null };
+  const harness = (await harnesses.get(run.agent)) ?? { home: null };
   const end = run.endedAt ?? Date.now();
   let samples: Sample[] = [];
   switch (context.kind) {
@@ -298,16 +258,20 @@ export async function collectRunUsage(runId: string): Promise<RunUsage[]> {
       samples = await codexUsage(run, codexHomeFor(harness), end);
       break;
     case "antigravity": {
-      const file = antigravityLogPath(run.id);
-      if (isPlainDirBelow(dataDir, path.dirname(file))) {
-        samples = await antigravityUsage(file, run.antigravitySessionId ?? null);
+      // Fork (MiguelRumbo): counts from each turn's `session/prompt` reply,
+      // noted by the ACP driver (antigravity-turn-usage.ts).
+      const u = antigravityTurnUsage(run.id);
+      if (u) {
+        const { total, ...counts } = u;
+        const providerTotal = total ?? counters.reduce((sum, key) => sum + (counts[key] ?? 0), 0);
+        samples = [{ ...counts, providerTotal, model: null, subagentPersona: null }];
       }
       break;
     }
   }
   if (!samples.length) samples.push({ ...empty, model: null, subagentPersona: null });
   // A terminal collection scheduled while a pause scan was reading will run next.
-  if (!runs.get(runId)) return [];
+  if (!(await runs.get(runId))) return [];
   return runUsage.replace(run, samples.map((sample) => ({
     ...sample,
     model: sample.model ?? context.model,

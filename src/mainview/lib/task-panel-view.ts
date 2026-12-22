@@ -1,0 +1,163 @@
+/**
+ * Pure view helpers for the task panel's header, tabs and Changes tab
+ * (docs/architecture/run-panel.md, "Layout"). No DOM and no React, so the rules
+ * are unit-tested in `task-panel-view.test.ts`.
+ */
+import { escapeCapped } from "../../shared/terminal-text.ts";
+import type { ColumnId, DiffFile, RunStatus, TaskGitStatus } from "../../shared/types.ts";
+import { t } from "@/lib/i18n";
+
+/** What the header's status pill says. */
+export type TaskPanelStatusKind =
+  | "archived"
+  | "waiting"
+  | "running"
+  | "blocked"
+  | "failed"
+  | "stopped"
+  | "review"
+  | "done"
+  | "ready"
+  | "backlog";
+
+export type TaskPanelTone = "info" | "warning" | "success" | "danger" | "muted";
+
+export interface TaskPanelStatus {
+  kind: TaskPanelStatusKind;
+  label: string;
+  tone: TaskPanelTone;
+  /** Epoch ms the live run started, so the header can tick an elapsed time.
+   *  Set only for `running`. */
+  since: number | null;
+}
+
+export interface TaskPanelStatusInput {
+  column: ColumnId;
+  archived: boolean;
+  /** Cards (question, permission, plan) open on the task. */
+  pendingInteractions: number;
+  /** A live turn the user can Stop. */
+  canControl: boolean;
+  /** The newest run, if any. */
+  latestRun: { status: RunStatus; startedAt: number } | null;
+}
+
+/**
+ * One status for the whole task, in the order a person needs it: an archived
+ * task is archived whatever its last run did, a card waiting on the person
+ * beats "running" (the turn is parked on them), and a failed last run is said
+ * out loud only while the task sits back in Ready (a later move to Review or
+ * Done means the person has moved on).
+ */
+export function taskPanelStatus(input: TaskPanelStatusInput): TaskPanelStatus {
+  const { column, archived, pendingInteractions, canControl, latestRun } = input;
+  if (archived) return { kind: "archived", label: t("Archived"), tone: "muted", since: null };
+  if (pendingInteractions > 0) {
+    return { kind: "waiting", label: t("Waiting for you"), tone: "warning", since: null };
+  }
+  if (canControl || column === "running") {
+    const since = latestRun?.status === "running" ? latestRun.startedAt : null;
+    return { kind: "running", label: t("Running"), tone: "info", since };
+  }
+  if (column === "blocked") return { kind: "blocked", label: t("Blocked"), tone: "warning", since: null };
+  if (column === "review") return { kind: "review", label: t("Ready for review"), tone: "success", since: null };
+  if (column === "done") return { kind: "done", label: t("Done"), tone: "success", since: null };
+  if (latestRun?.status === "failed" || latestRun?.status === "orphaned") {
+    return { kind: "failed", label: t("Last run failed"), tone: "danger", since: null };
+  }
+  if (latestRun?.status === "cancelled") {
+    return { kind: "stopped", label: t("Stopped"), tone: "muted", since: null };
+  }
+  if (column === "backlog") return { kind: "backlog", label: latestRun ? t("Backlog") : t("Not started"), tone: "muted", since: null };
+  return { kind: "ready", label: latestRun ? t("Ready") : t("Ready to run"), tone: "muted", since: null };
+}
+
+/** `3m 12s`, `1h 04m`, `45s`. Negative or non-finite input reads `0s`. */
+export function formatElapsed(ms: number): string {
+  const total = Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : 0;
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+  if (m > 0) return `${m}m ${String(s).padStart(2, "0")}s`;
+  return `${s}s`;
+}
+
+/** The panel's tabs, in display order. */
+export const TASK_PANEL_TABS = ["conversation", "changes", "terminal", "runs", "details"] as const;
+export type TaskPanelTab = (typeof TASK_PANEL_TABS)[number];
+
+export const TASK_PANEL_TAB_LABEL: Record<TaskPanelTab, string> = {
+  conversation: t("Conversation"),
+  changes: t("Changes"),
+  terminal: t("Terminal"),
+  runs: t("Runs"),
+  details: t("Details"),
+};
+
+/** The tab after (`+1`) or before (`-1`) `tab`, wrapping, for arrow-key moves
+ *  in the tab list. */
+export function stepTaskPanelTab(tab: TaskPanelTab, delta: 1 | -1): TaskPanelTab {
+  const i = TASK_PANEL_TABS.indexOf(tab);
+  const n = TASK_PANEL_TABS.length;
+  return TASK_PANEL_TABS[(i + delta + n) % n]!;
+}
+
+export interface DiffTotals {
+  files: number;
+  additions: number;
+  deletions: number;
+}
+
+export function diffTotals(files: readonly Pick<DiffFile, "additions" | "deletions">[]): DiffTotals {
+  let additions = 0;
+  let deletions = 0;
+  for (const f of files) {
+    additions += f.additions;
+    deletions += f.deletions;
+  }
+  return { files: files.length, additions, deletions };
+}
+
+/**
+ * One plain line per fact about the task's checkout, for the Changes tab:
+ * uncommitted work, unpushed commits, and whether the branch is on the remote.
+ * Empty when the checkout can't be read.
+ */
+export function gitStateLines(status: Pick<TaskGitStatus, "ignored" | "hasChanges" | "ahead" | "hasUpstream" | "remoteSynced"> | null): string[] {
+  if (!status || status.ignored) return [];
+  const lines: string[] = [];
+  lines.push(status.hasChanges ? t("Uncommitted changes in the working folder") : t("No uncommitted changes"));
+  if (status.ahead > 0) {
+    lines.push((status.ahead === 1 ? t("{count} commit not pushed yet", { count: status.ahead }) : t("{count} commits not pushed yet", { count: status.ahead })));
+  }
+  if (!status.hasUpstream) lines.push(t("Branch not pushed to the remote"));
+  else if (status.remoteSynced) lines.push(t("No local commits left to push"));
+  return lines;
+}
+
+/** What a pending card asks of the person, for the "Waiting for you" bar. */
+export function interactionAsk(
+  items: readonly ({ kind: "ask_questions" } | { kind: "tmux_prompt"; paneText: string } | { kind: "fx_permission" })[],
+  isPlanPrompt: (paneText: string) => boolean,
+): string {
+  if (items.length === 0) return "";
+  if (items.length > 1) return t("The agent is waiting on {count} answers from you", { count: items.length });
+  const it = items[0]!;
+  switch (it.kind) {
+    case "ask_questions":
+      return t("The agent asked you a question");
+    case "fx_permission":
+      return t("The agent needs your permission to continue");
+    case "tmux_prompt":
+      return isPlanPrompt(it.paneText) ? t("The agent wrote a plan for you to approve") : t("The agent needs your answer to continue");
+  }
+}
+
+/** What the MCP servers ask between turns, for the same bar: those requests
+ *  have no card. A server's name is the server's own text, so it is escaped. */
+export function extensionAsk(servers: readonly string[]): string {
+  if (servers.length === 0) return "";
+  if (servers.length > 1) return t("MCP servers are waiting on {count} answers from you", { count: servers.length });
+  return t("The MCP server “{name}” is waiting on your answer", { name: escapeCapped(servers[0]!, 60) });
+}

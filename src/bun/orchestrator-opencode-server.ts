@@ -12,9 +12,10 @@
  * never imports the orchestrator.
  */
 import { randomUUID } from "node:crypto";
-import type { AppendedEvent } from "./db.ts";
-import { backlog, harnesses, opencodeWatchTombstones, runs, subagents, tasks } from "./db.ts";
-import type { AgentKind, ColumnId, GlobalEvent, Harness, RunEvent, Task } from "../shared/types.ts";
+import { harnesses, op, opencodeWatchTombstones, runs, subagents, tasks, type AppendedEvent } from "./db-async.ts";
+import { forgetTodoRows } from "./todo-rows-cache.ts";
+import { appendAndEmit } from "./run-emit-queue.ts";
+import type { AgentKind, ColumnId, GlobalEvent, Harness, Run, RunEvent, Subagent, Task } from "../shared/types.ts";
 import type { OpencodeTransport } from "../shared/opencode.ts";
 import {
   attachOpencodeServerAgent,
@@ -25,8 +26,8 @@ import {
   type SpawnedAgent,
 } from "./agents.ts";
 import { peekCachedCliVersion } from "./agent-status.ts";
-import { cancelPendingForTask, pendingCountsByTask } from "./interactions.ts";
-import { OPENCODE_SERVER_LOST_STATUS_PREFIX, setOpencodeSteerRequeueHandler, type OpencodeServerTurn } from "./opencode-driver.ts";
+import { cancelPendingForTask, pendingCountsByTask, setCardRegisteredListener } from "./interactions.ts";
+import { OPENCODE_SERVER_LOST_STATUS_PREFIX, opencodePromptLanded, setOpencodeSteerRequeueHandler, type OpencodeServerTurn } from "./opencode-driver.ts";
 import { beginLagLabel } from "./event-loop-lag.ts";
 import {
   classifyOpencodeServer,
@@ -41,15 +42,17 @@ import {
   watchOpencodeSessionsForWake,
   type OpencodeWakeInput,
 } from "./opencode-hub.ts";
-import { createOpencodeClient, type OpencodeEnvelope } from "./opencode-http.ts";
+import { createOpencodeClient, OpencodeHttpError, type OpencodeEnvelope } from "./opencode-http.ts";
 import {
   isOpencodeSubagentRow,
   listOpenOpencodeChildSessions,
   noteOpencodeChildStoppedByAgetor,
+  withdrawOpencodeChildStopNote,
   opencodeChildSessionOf,
   opencodeTurnOfRun,
+  opencodeTurnsOfRuns,
   orphanRunningOpencodeChildrenOfTask,
-  ORPHAN_RECHECK_MAX_AGE_MS,
+  ANY_ORPHAN_AGE_SINCE_MS,
   wasOpencodeChildStoppedByAgetor,
 } from "./opencode-subagents.ts";
 
@@ -68,39 +71,48 @@ export interface OpencodeServerOrchestratorDeps {
   active: ReadonlyMap<string, OpencodeActiveRun>;
   /** Tasks with a start or send in flight (`startingTaskIds`); a wake claims it too. */
   startingTaskIds: Set<string>;
-  releaseStartingClaim(taskId: string): void;
+  releaseStartingClaim(taskId: string): Promise<void>;
   /** True once this process is exiting (`freezeLaunches`). */
   launchesFrozen(): boolean;
   isTaskTearingDown(taskId: string): boolean;
   /** A `deleteTask` of the task is in progress (its row is about to go). */
   isTaskBeingDeleted(taskId: string): boolean;
-  resolveHarness(harnessId: string): Harness | null;
+  /** The run left `active` but its done handler has not drained the task's
+   *  follow-up queues yet: a line queued now is still routed by that drain. */
+  followUpDrainPending(runId: string): boolean;
+  resolveHarness(harnessId: string): Promise<Harness | null>;
+  /** Several harness ids resolved in one hop, in the order asked. */
+  resolveHarnesses(harnessIds: string[]): Promise<(Harness | null)[]>;
   taskHarnessId(task: Pick<Task, "agent">): string;
-  findLastSessionIdForHarness(taskId: string, column: "opencode_session_id", harnessId: string): string | null;
+  findLastSessionIdForHarness(taskId: string, column: "opencode_session_id", harnessId: string): string | null | Promise<string | null>;
   makeChunkHandler(runId: string, taskId: string, kind: AgentKind, mode: Task["mode"]): ChunkHandler;
-  registerActiveRun(runId: string, taskId: string, task: Task, agent: SpawnedAgent): void;
+  registerActiveRun(runId: string, taskId: string, task: Pick<Task, "agent" | "mode">, agent: SpawnedAgent): void;
   attachDoneHandler(runId: string, taskId: string, agent: SpawnedAgent): void;
   consumePendingCancel(
     runId: string,
     taskId: string,
     agent: SpawnedAgent,
     onChunk: (stream: "status", data: string) => void,
-    opts: { dropClaudeSession: boolean },
   ): Promise<boolean>;
   adoptPendingTaskCancel(taskId: string, runId: string): boolean;
   emit(e: RunEvent): void;
-  emitGlobal(e: GlobalEvent): void;
-  saveAndEmit(args: { runId: string; taskId: string; stream: RunEvent["stream"]; data: string }): AppendedEvent | null;
-  saveStatusLineQuietly(runId: string, taskId: string, data: string): AppendedEvent | null;
+  /** Resolves once every subscriber has the event; never rejects. */
+  emitGlobal(e: GlobalEvent): Promise<void>;
+  /** Takes the row's place in the run's emit queue at the call. */
+  saveAndEmit(args: { runId: string; taskId: string; stream: RunEvent["stream"]; data: string }): Promise<AppendedEvent | null>;
+  /** Never rejects. */
+  saveStatusLineQuietly(runId: string, taskId: string, data: string): Promise<AppendedEvent | null>;
   normalizeUserText(s: string): string;
   /** `spawnOpencodeTurnNow`: a new resume turn for `line` (`alreadyEchoed`: its bubble is on another run). */
   spawnFollowUpTurn(task: Task, taskId: string, line: string, alreadyEchoed: boolean): Promise<string | null>;
-  /** taskId -> follow-ups for the next OpenCode turn (`opencodeTurnQueue`). */
-  followUpQueue: Map<string, string[]>;
-  /** `drainOpencodeQueue`: start the next queued follow-up of the task, if any. */
+  /** How many follow-ups wait for the task's next OpenCode turn (`queued_inputs`). */
+  waitingFollowUps(taskId: string): Promise<number>;
+  /** Save a follow-up for the task's next OpenCode turn. `front`: ahead of what already waits (messages a Stop took back out of OpenCode's inbox, in the order they were sent). */
+  queueFollowUp(taskId: string, line: string, o?: { front?: boolean }): Promise<boolean>;
+  /** The queue pump: start the next queued follow-up of the task, if any. */
   drainFollowUpQueue(taskId: string): Promise<void>;
-  isPipelineStepTaskId(taskId: string): boolean;
-  stashQueuedFollowUpsOfStoppedStep(taskId: string, runId: string): void;
+  isPipelineStepTaskId(taskId: string): Promise<boolean>;
+  stashQueuedFollowUpsOfStoppedStep(taskId: string, runId: string): Promise<void>;
   opencodeTurnBreadcrumb(harness: Harness, task: Task, cliVersion: string | null, transport?: OpencodeTransport): string;
 }
 
@@ -109,19 +121,22 @@ let deps!: OpencodeServerOrchestratorDeps;
 /** Called once by `orchestrator.ts` at module load, before anything here runs. */
 export function initOpencodeServerOrchestrator(d: OpencodeServerOrchestratorDeps): void {
   deps = d;
+  // Every card registered from now on (a live one, or one a restarted core's driver raises again)
+  // loads its task's harness for the synchronous busy gate.
+  setCardRegisteredListener(loadHarnessOfCardTask);
 }
 
 /**
  * Why a task can't take the next turn for messages a Stop handed back, or null
- * when it can: archived, being torn down, the process exiting, or the run that
- * held them was on another harness than the task's now (a switch). A deleted
+ * when it can: archived, being torn down, or the run that held them was on
+ * another harness than the task's now (a switch). A process that is exiting is
+ * not a blocker: the messages are queued and left for the next owner's boot pump. A deleted
  * task is dropped before this is asked.
  */
-function opencodeRequeueBlocker(task: Task, runId: string): string | null {
+async function opencodeRequeueBlocker(task: Task, runId: string): Promise<string | null> {
   if (task.archivedAt != null) return "the task was archived";
   if (deps.isTaskTearingDown(task.id)) return "the task is being archived";
-  if (deps.launchesFrozen()) return "Agetor stopped before it could run";
-  const run = runs.get(runId);
+  const run = await runs.get(runId);
   if (run && run.agent !== task.agent) return "the task switched harness";
   return null;
 }
@@ -134,17 +149,12 @@ function opencodeRequeueBlocker(task: Task, runId: string): string | null {
  * no line is written. The status line is agetor's own (never sent to the
  * model). Never throws.
  */
-function stashOpencodeTextsInBacklog(taskId: string, runId: string | null, texts: string[], line: string): void {
+async function stashOpencodeTextsInBacklog(taskId: string, runId: string | null, texts: string[], line: string): Promise<void> {
   try {
     if (texts.length === 0) return;
-    let saved = false;
-    for (const text of [...texts].reverse()) {
-      const task = tasks.get(taskId);
-      if (!task) break;
-      if (!task.backlog.some((item) => item.text === text)) backlog.add(taskId, { text });
-      saved = true;
-    }
-    if (saved && runId !== null) deps.saveAndEmit({ runId, taskId, stream: "status", data: line });
+    // One transaction on the database worker: the duplicate check and the writes cannot interleave.
+    const saved = await op("backlog.stashTexts", [taskId, texts]);
+    if (saved && runId !== null) await deps.saveAndEmit({ runId, taskId, stream: "status", data: line });
   } catch (err) {
     console.warn(`[agetor] opencode: couldn't save the undelivered messages of task ${taskId} to its backlog:`, err);
   }
@@ -160,7 +170,7 @@ function stashOpencodeTextsInBacklog(taskId: string, runId: string | null, texts
  *
  * A deleted task (or one being deleted) keeps nothing: it is gone. A task that
  * can't take a turn for them ({@link opencodeRequeueBlocker}: archived, being
- * torn down, the process exiting, switched to another harness) gets all of
+ * torn down, switched to another harness) gets all of
  * them in its backlog tray. Otherwise the proven ones go to the FRONT of the
  * task's follow-up queue, in order, and become the next turn the way a message
  * typed during a Stop does: the stopped run's done handler drains the queue.
@@ -170,16 +180,21 @@ function stashOpencodeTextsInBacklog(taskId: string, runId: string | null, texts
  * step (nothing may run on its behalf: they go to its backlog). Never throws.
  */
 function requeueUndeliveredOpencodeSteers(a: { taskId: string; runId: string; texts: string[]; uncertain: string[] }): void {
+  // The driver's handler is synchronous; the work (never throws) runs on.
+  trackWakeHandler(requeueUndeliveredOpencodeSteersAsync(a));
+}
+
+async function requeueUndeliveredOpencodeSteersAsync(a: { taskId: string; runId: string; texts: string[]; uncertain: string[] }): Promise<void> {
   try {
     const proven = a.texts ?? [];
     const uncertain = a.uncertain ?? [];
     if (proven.length === 0 && uncertain.length === 0) return;
-    const task = tasks.get(a.taskId);
+    const task = await tasks.get(a.taskId);
     if (!task || deps.isTaskBeingDeleted(a.taskId)) return;
-    const blocked = opencodeRequeueBlocker(task, a.runId);
+    const blocked = await opencodeRequeueBlocker(task, a.runId);
     if (blocked) {
       const all = [...proven, ...uncertain];
-      stashOpencodeTextsInBacklog(
+      await stashOpencodeTextsInBacklog(
         a.taskId,
         a.runId,
         all,
@@ -188,7 +203,7 @@ function requeueUndeliveredOpencodeSteers(a: { taskId: string; runId: string; te
       return;
     }
     if (uncertain.length > 0) {
-      stashOpencodeTextsInBacklog(
+      await stashOpencodeTextsInBacklog(
         a.taskId,
         a.runId,
         uncertain,
@@ -196,15 +211,18 @@ function requeueUndeliveredOpencodeSteers(a: { taskId: string; runId: string; te
       );
     }
     if (proven.length === 0) return;
-    deps.followUpQueue.set(a.taskId, [...proven, ...(deps.followUpQueue.get(a.taskId) ?? [])]);
+    // Each goes in front of the one saved before it, so the first of them ends up first.
+    for (const text of [...proven].reverse()) await deps.queueFollowUp(a.taskId, text, { front: true });
+    // The process is exiting (`freezeLaunches`): the queued rows wait for the next owner's boot pump, no turn starts here.
+    if (deps.launchesFrozen()) return;
     if (deps.active.has(a.runId) || deps.startingTaskIds.has(a.taskId) || hasHandleOfTask(a.taskId)) return;
-    if (deps.isPipelineStepTaskId(a.taskId) && runs.get(a.runId)?.status === "cancelled") {
-      deps.stashQueuedFollowUpsOfStoppedStep(a.taskId, a.runId);
+    if (await deps.isPipelineStepTaskId(a.taskId) && (await runs.get(a.runId))?.status === "cancelled") {
+      await deps.stashQueuedFollowUpsOfStoppedStep(a.taskId, a.runId);
       return;
     }
-    void deps.drainFollowUpQueue(a.taskId).catch((err) =>
+    trackWakeHandler(deps.drainFollowUpQueue(a.taskId).catch((err) =>
       console.warn(`[agetor] opencode: couldn't send the undelivered messages of task ${a.taskId}:`, err),
-    );
+    ));
   } catch (err) {
     console.warn(`[agetor] opencode: couldn't requeue the undelivered messages of task ${a.taskId}:`, err);
   }
@@ -238,18 +256,83 @@ const OPENCODE_SERVER_STOP_WAIT_MS = 12_000;
 const OPENCODE_SWEEP_INTERVAL_MS = 60_000;
 const OPENCODE_ACTIVE_PROBE_MS = 5_000;
 
-export function trackOpencodeServerTurn(runId: string, taskId: string, task: Task, agent: SpawnedAgent): void {
+/**
+ * taskId -> the OpenCode harness a server turn of the task last ran on, kept
+ * after the turn ends (insertion-ordered, bounded). The busy gate
+ * ({@link opencodeHarnessBusy}) must stay synchronous (a quit cannot await),
+ * so the harness of a task with a card open comes from here instead of a
+ * database read.
+ */
+const opencodeHarnessOfTask = new Map<string, string>();
+const HARNESS_OF_TASK_MAX = 2000;
+/** Recorded for a card whose task no longer exists: it matches no harness id, so it never holds a server. */
+const NO_OPENCODE_HARNESS = "\u0000no-task";
+
+function noteOpencodeHarnessOfTask(taskId: string, harnessId: string): void {
+  opencodeHarnessOfTask.delete(taskId);
+  opencodeHarnessOfTask.set(taskId, harnessId);
+  if (opencodeHarnessOfTask.size > HARNESS_OF_TASK_MAX) pruneOpencodeHarnessOfTask();
+}
+
+/**
+ * Drop entries until the map is back under its cap, oldest first, but never one
+ * whose task still has an open card or a tracked / lingering turn: an entry
+ * leaves only when the task has neither.
+ */
+function pruneOpencodeHarnessOfTask(): void {
+  const pending = pendingCountsByTask();
+  const tracked = new Set<string>();
+  for (const t of opencodeServerTurns.values()) tracked.add(t.taskId);
+  for (const id of lingeringOpencodeTurns.keys()) tracked.add(id);
+  for (const id of [...opencodeHarnessOfTask.keys()]) {
+    if (opencodeHarnessOfTask.size <= HARNESS_OF_TASK_MAX) break;
+    if ((pending.get(id) ?? 0) > 0 || tracked.has(id)) continue;
+    opencodeHarnessOfTask.delete(id);
+  }
+}
+
+/** Cards registered while their task's harness is still being read: counted busy by {@link opencodeHarnessBusy} until it is known.
+ *  A failed read is retried once. If the retry fails too, the harness stays
+ *  unknown (nothing synchronous knows the task's agent here), so the card keeps
+ *  counting busy, conservatively; that is logged once, and the next card
+ *  registration or turn for the task records the harness. */
+function loadHarnessOfCardTask(taskId: string): void {
+  const read = async (): Promise<void> => {
+    const task = await tasks.get(taskId);
+    // A task that is gone has no OpenCode server to hold: record a sentinel so its card stops counting busy everywhere.
+    noteOpencodeHarnessOfTask(taskId, task ? deps.taskHarnessId(task) : NO_OPENCODE_HARNESS);
+  };
+  void read().catch(() => read()).catch((err: unknown) => {
+    console.warn(`[agetor] opencode: couldn't read the harness of task ${taskId} (retried once); its open card keeps counting as busy:`, err);
+  });
+}
+
+export function trackOpencodeServerTurn(runId: string, taskId: string, task: Pick<Task, "agent">, agent: SpawnedAgent): void {
   const turn = opencodeServerTurnOf(agent);
   if (!turn) return;
-  // The run's own harness: the turn runs on that harness's server even if the
-  // task has been pointed at another one since.
-  opencodeServerTurns.set(runId, { taskId, harnessId: deps.taskHarnessId(runs.get(runId) ?? task), turn });
+  // Registered at once (the caller is synchronous and a later check must see the
+  // turn): on the task's harness now, corrected below to the run's own.
+  const entry: OpencodeServerRun = { taskId, harnessId: deps.taskHarnessId(task), turn };
+  opencodeServerTurns.set(runId, entry);
+  noteOpencodeHarnessOfTask(taskId, entry.harnessId);
   scheduleOpencodeWatchRefresh();
+  // The run's own harness: the turn runs on that harness's server even if the
+  // task has been pointed at another one since. Rarely different from the task's.
+  void runs.get(runId).then((run) => {
+    if (!run || opencodeServerTurns.get(runId) !== entry) return;
+    const own = deps.taskHarnessId(run);
+    if (own === entry.harnessId) return;
+    entry.harnessId = own;
+    noteOpencodeHarnessOfTask(taskId, own);
+  }).catch((err: unknown) => {
+    console.warn(`[agetor] opencode: couldn't read the harness of run ${runId}:`, err);
+  });
 }
 
 
 /** Called by the run's done handler. True when the run was a server-transport turn. */
-export function forgetOpencodeServerTurn(runId: string): boolean {
+export async function forgetOpencodeServerTurn(runId: string): Promise<boolean> {
+  // Everything before the first await runs at the call, so the turn stops counting at once.
   const entry = opencodeServerTurns.get(runId);
   if (!entry) return false;
   opencodeServerTurns.delete(runId);
@@ -263,8 +346,8 @@ export function forgetOpencodeServerTurn(runId: string): boolean {
     // `running`, the next turn would adopt them and the task would stay held
     // (and its server up) until a Stop.
     try {
-      if (runs.hasPriorApiErrorStatus(runId, OPENCODE_SERVER_LOST_STATUS_PREFIX)) {
-        orphanRunningOpencodeChildrenOfTask(entry.taskId);
+      if (await runs.hasPriorApiErrorStatus(runId, OPENCODE_SERVER_LOST_STATUS_PREFIX)) {
+        await orphanRunningOpencodeChildrenOfTask(entry.taskId);
       }
     } catch (err) {
       console.warn(`[agetor] opencode: couldn't retire the subagents of task ${entry.taskId} after a lost server:`, err);
@@ -283,6 +366,18 @@ export function liveLingeringOpencodeTurns(taskId: string): OpencodeServerRun[] 
   else if (live.length !== all.length) lingeringOpencodeTurns.set(taskId, live);
   for (const e of all) if (!live.includes(e)) noteOpencodeHarnessSettled(e.harnessId);
   return live;
+}
+
+/**
+ * True while any task has a settled server turn still following background
+ * children. The keep-awake activity signal counts these: the run has left
+ * `active`, but agent work is still going on (docs/architecture/keep-awake.md).
+ */
+export function hasLingeringOpencodeTurns(): boolean {
+  for (const taskId of [...lingeringOpencodeTurns.keys()]) {
+    if (liveLingeringOpencodeTurns(taskId).length > 0) return true;
+  }
+  return false;
 }
 
 /** End the task's lingering handles (delete, archive, agent switch, Stop with no run active). Bounded; never throws. */
@@ -331,8 +426,9 @@ function opencodeHarnessBusy(harnessId: string, opts: { exceptRunId?: string } =
   }
   for (const [taskId, n] of pendingCountsByTask()) {
     if (n <= 0) continue;
-    const task = tasks.get(taskId);
-    if (task && deps.taskHarnessId(task) === harnessId) return true;
+    const known = opencodeHarnessOfTask.get(taskId);
+    // Harness not read yet (the card was just registered): it may be this one, so the server counts as busy.
+    if (known === undefined || known === harnessId) return true;
   }
   // A wake waiting for its task's turn to settle: the server is running that
   // execution right now, with nobody attached to it yet.
@@ -346,14 +442,23 @@ function opencodeHarnessBusy(harnessId: string, opts: { exceptRunId?: string } =
 
 /** Overwrite a persisted tool_use whose name the mapper learned late, and re-broadcast it under its own row id. */
 function replaceMainEvent(runId: string, taskId: string, lineUuid: string, data: string): void {
-  try {
-    if (!runs.replaceMainEventDataByLineUuid(runId, lineUuid, data)) return;
-    const callId = (JSON.parse(data) as { id?: unknown } | null)?.id;
-    const hit = typeof callId === "string" ? runs.findToolUseEvent(runId, callId) : null;
-    if (hit) deps.emit({ id: hit.id, runId, taskId, stream: "tool_use", data, ts: Date.now() });
-  } catch (err) {
+  // The mapper's hook is synchronous. The rewrite goes through the run's emit
+  // queue, so it lands (and is sent live) behind the appends already queued for
+  // the run, including the line it rewrites. Never throws.
+  void appendAndEmit(
+    runId,
+    async () => {
+      if (!(await runs.replaceMainEventDataByLineUuid(runId, lineUuid, data))) return null;
+      forgetTodoRows(taskId);
+      const callId = (JSON.parse(data) as { id?: unknown } | null)?.id;
+      return typeof callId === "string" ? await runs.findToolUseEvent(runId, callId) : null;
+    },
+    (hit) => {
+      if (hit) deps.emit({ id: hit.id, runId, taskId, stream: "tool_use", data, ts: Date.now() });
+    },
+  ).catch((err: unknown) => {
     console.warn(`[agetor] opencode: couldn't replace event ${lineUuid} of run ${runId}:`, err);
-  }
+  });
 }
 
 /**
@@ -407,10 +512,10 @@ export function opencodeTurnHooksFor(
 }
 
 /** A task whose last turn ran on the agetor-owned server (breadcrumb `server=agetor`). */
-export function isOpencodeServerTask(taskId: string): boolean {
-  const task = tasks.get(taskId);
-  if (!task || deps.resolveHarness(task.agent)?.kind !== "opencode") return false;
-  return opencodeTurnOfRun(task.runId)?.server === "agetor";
+export async function isOpencodeServerTask(taskId: string): Promise<boolean> {
+  const task = await tasks.get(taskId);
+  if (!task || (await deps.resolveHarness(task.agent))?.kind !== "opencode") return false;
+  return (await opencodeTurnOfRun(task.runId))?.server === "agetor";
 }
 
 /**
@@ -428,9 +533,13 @@ export async function steerOpencodeServerTurn(
   turn: OpencodeServerTurn,
   line: string,
 ): Promise<string | null> {
-  const queueEmpty = (deps.followUpQueue.get(taskId)?.length ?? 0) === 0;
+  const queueEmpty = (await deps.waitingFollowUps(taskId)) === 0;
   const stopping = deps.active.get(runId)?.cancelled === true;
-  deps.saveAndEmit({ runId, taskId, stream: "user", data: deps.normalizeUserText(line) });
+  // The bubble takes its place in the run's queue now, ahead of anything the
+  // steer below makes the turn write.
+  // A failed insert is carried to the `await` below, never left unhandled.
+  const echoed = deps.saveAndEmit({ runId, taskId, stream: "user", data: deps.normalizeUserText(line) })
+    .then(() => null, (err: unknown) => ({ err }));
   let outcome: "accepted" | "unavailable" = "unavailable";
   const attempted = queueEmpty && !stopping;
   if (attempted) {
@@ -440,30 +549,29 @@ export async function steerOpencodeServerTurn(
       console.warn(`[agetor] opencode steer failed for task ${taskId}:`, err);
     }
   }
+  const echoFailure = await echoed;
+  if (echoFailure) throw echoFailure.err;
   if (outcome === "accepted") return runId;
-  if (attempted) deps.saveStatusLineQuietly(runId, taskId, OPENCODE_STEER_QUEUED_STATUS);
-  const queue = (): void => {
-    const q = deps.followUpQueue.get(taskId) ?? [];
-    q.push(line);
-    deps.followUpQueue.set(taskId, q);
-  };
-  const task = tasks.get(taskId);
+  if (attempted) await deps.saveStatusLineQuietly(runId, taskId, OPENCODE_STEER_QUEUED_STATUS);
+  const queue = (): Promise<boolean> => deps.queueFollowUp(taskId, line);
+  const task = await tasks.get(taskId);
   if (!task) return runId;
-  // Still live (a Stop may be settling it): its done handler routes the queue —
-  // into the backlog on a stopped pipeline step, else into the next turn.
-  if (deps.active.has(runId)) {
-    queue();
+  // Still live (a Stop may be settling it), or settling with its queue not
+  // drained yet: its done handler routes the queue — into the backlog on a
+  // stopped pipeline step, else into the next turn.
+  if (deps.active.has(runId) || deps.followUpDrainPending(runId)) {
+    await queue();
     return runId;
   }
   // Settled while the steer was in flight (it can wait up to ~20 s for the
   // turn's first prompt): its done handler has run, so route the line the way
   // it would have. The Stop is read afresh: one that landed during the wait
   // counts as much as one already in progress.
-  const stoppedNow = stopping || runs.get(runId)?.status === "cancelled";
-  if (stoppedNow && deps.isPipelineStepTaskId(taskId)) {
+  const stoppedNow = stopping || (await runs.get(runId))?.status === "cancelled";
+  if (stoppedNow && await deps.isPipelineStepTaskId(taskId)) {
     // Nothing may run on a stopped step's behalf (`drainFollowUpQueues`).
-    queue();
-    deps.stashQueuedFollowUpsOfStoppedStep(taskId, runId);
+    await queue();
+    await deps.stashQueuedFollowUpsOfStoppedStep(taskId, runId);
     return runId;
   }
   // Nothing would drain a queue for this line: start it as its own turn,
@@ -475,7 +583,7 @@ export async function steerOpencodeServerTurn(
     if (next !== null) return next;
     // Refused: the task is archived or being torn down meanwhile. Its bubble
     // is on this run; the text goes to the tray rather than nowhere.
-    stashOpencodeTextsInBacklog(
+    await stashOpencodeTextsInBacklog(
       taskId,
       runId,
       [line],
@@ -483,7 +591,7 @@ export async function steerOpencodeServerTurn(
     );
     return runId;
   }
-  queue();
+  await queue();
   return runId;
 }
 
@@ -508,7 +616,7 @@ export async function stopOpencodeServerTurnsOfTask(taskId: string, reason: stri
 
 /**
  * Reattach to a server-transport turn that was running when agetor stopped
- * (boot reconcile). The server lives in its own tmux session and keeps the
+ * (boot reconcile). The server lives on its own agent host and keeps the
  * turn going, so this joins it: null (→ the run is orphaned) when no server
  * was adopted for the harness or it no longer has the session (`probe`, taken
  * for all runs at once by {@link probeOpencodeSessionsAtBoot}). An unreachable
@@ -520,8 +628,10 @@ export function reattachOpencodeServerRun(
   task: Task,
   onChunk: ChunkHandler,
   probe: SessionProbe,
+  harness: Harness | null,
 ): SpawnedAgent | null {
-  const harness = deps.resolveHarness(row.agent);
+  // `harness` is the row's agent resolved (`deps.resolveHarness`), read by the
+  // caller before this synchronous step.
   if (!harness || harness.kind !== "opencode") return null;
   if (!getOpencodeServer(harness.id) || probe === "gone") return null;
   return attachOpencodeServerAgent({
@@ -576,29 +686,28 @@ export async function probeOpencodeSessionsAtBoot(
 /**
  * Tasks to listen for again at boot: on the agetor-owned server, last turn over
  * (no run of theirs is `running`), with OpenCode child sessions still worth
- * following (`listOpenOpencodeChildSessions`: rows `running`, or `orphaned`
- * within `ORPHAN_RECHECK_MAX_AGE_MS` — a restart or a hand-over left them). An
- * older orphan is never a reason to listen, or the linger would keep the
- * server alive on every boot.
+ * following (`listOpenOpencodeChildSessions`: rows `running`, or `orphaned`,
+ * whatever their age — a restart or a hand-over left them). No clock ends the
+ * following (P21, §7.8): an orphan stops being a reason to listen only when
+ * its export reports an outcome or the server no longer lists the child.
  */
-export function opencodeLingerCandidates(
+export async function opencodeLingerCandidates(
   runningTaskIds: string[],
-  now: number = Date.now(),
-): { taskId: string; runId: string; harnessId: string; sessionId: string }[] {
+): Promise<{ taskId: string; runId: string; harnessId: string; sessionId: string }[]> {
   const ids = new Set<string>([
-    ...subagents.taskIdsWithRunning(),
-    ...subagents.opencodeOrphanedTaskIdsSince(now - ORPHAN_RECHECK_MAX_AGE_MS),
+    ...(await subagents.taskIdsWithRunning()),
+    ...(await subagents.opencodeOrphanedTaskIdsSince(ANY_ORPHAN_AGE_SINCE_MS)),
   ]);
   const live = new Set(runningTaskIds);
   const out: { taskId: string; runId: string; harnessId: string; sessionId: string }[] = [];
   for (const taskId of ids) {
     if (live.has(taskId)) continue;
-    if (listOpenOpencodeChildSessions(taskId, now).length === 0) continue;
-    const task = tasks.get(taskId);
-    const harness = task && task.archivedAt == null ? deps.resolveHarness(task.agent) : null;
+    if ((await listOpenOpencodeChildSessions(taskId)).length === 0) continue;
+    const task = await tasks.get(taskId);
+    const harness = task && task.archivedAt == null ? await deps.resolveHarness(task.agent) : null;
     if (!task || !harness || harness.kind !== "opencode") continue;
-    const last = runs.latestForTask(taskId);
-    if (!last?.opencodeSessionId || opencodeTurnOfRun(last.id)?.server !== "agetor") continue;
+    const last = await runs.latestForTask(taskId);
+    if (!last?.opencodeSessionId || (await opencodeTurnOfRun(last.id))?.server !== "agetor") continue;
     out.push({ taskId, runId: last.id, harnessId: harness.id, sessionId: last.opencodeSessionId });
   }
   return out;
@@ -622,12 +731,16 @@ export interface OpencodeServerReconcile {
    * run of the task was reattached already), for the caller's other paths.
    */
   reattach(row: OpencodeBootRunRow, task: Task | null, alreadyReattached: boolean): boolean | null;
+  /** Whether the run is a turn on the agetor-owned server, whatever `reattach` answered: such a run never starts on an agent host. */
+  isServerRun(row: OpencodeBootRunRow): boolean;
+  /** Whether the run's session on the adopted server holds the message with this client id: `unknown` when the server can't be read. */
+  promptLanded(row: OpencodeBootRunRow, clientMessageId: string): Promise<"present" | "absent" | "unknown">;
   /**
    * After the run pass: listen again for the background subagents of the
    * tasks whose last turn is over (a held task). Returns the task ids that got
    * a lingering handle.
    */
-  lingerHeldTasks(reattachedTaskIds: ReadonlySet<string>): Set<string>;
+  lingerHeldTasks(reattachedTaskIds: ReadonlySet<string>): Promise<Set<string>>;
 }
 
 /**
@@ -636,22 +749,38 @@ export interface OpencodeServerReconcile {
  * under one budget, then the per-row reattach and the boot linger.
  */
 export async function reconcileOpencodeServerRuns(stale: OpencodeBootRunRow[]): Promise<OpencodeServerReconcile> {
-  const isServerRun = (r: OpencodeBootRunRow): boolean =>
-    deps.resolveHarness(r.agent)?.kind === "opencode" && !!r.opencode_session_id && opencodeTurnOfRun(r.id)?.server === "agetor";
-  const lingerCandidates = opencodeLingerCandidates(stale.map((r) => r.task_id));
+  // Every row's harness in one hop; the reattach below reads it synchronously.
+  const rowHarnesses = new Map<string, Harness | null>();
+  (await deps.resolveHarnesses(stale.map((r) => r.agent))).forEach((h, i) => rowHarnesses.set(stale[i]!.id, h));
+  const harnessOfRow = (r: OpencodeBootRunRow): Harness | null => rowHarnesses.get(r.id) ?? null;
+  // The rows that might be server runs (an OpenCode harness and a session id), looked up in one call.
+  const maybeServerRuns = stale.filter((r) => harnessOfRow(r)?.kind === "opencode" && !!r.opencode_session_id);
+  const serverRunIds = new Set<string>();
+  (await opencodeTurnsOfRuns(maybeServerRuns.map((r) => r.id))).forEach((turn, i) => {
+    if (turn?.server === "agetor") serverRunIds.add(maybeServerRuns[i]!.id);
+  });
+  const isServerRun = (r: OpencodeBootRunRow): boolean => serverRunIds.has(r.id);
+  const lingerCandidates = await opencodeLingerCandidates(stale.map((r) => r.task_id));
   const sessionProbes = await probeOpencodeSessionsAtBoot([
     ...stale.flatMap((r) => {
-      const harness = deps.resolveHarness(r.agent);
+      const harness = harnessOfRow(r);
       return harness && isServerRun(r) ? [{ key: r.id, harnessId: harness.id, sessionId: r.opencode_session_id! }] : [];
     }),
     ...lingerCandidates.map((c) => ({ key: `task:${c.taskId}`, harnessId: c.harnessId, sessionId: c.sessionId })),
   ]);
   return {
+    isServerRun,
+    async promptLanded(row, clientMessageId) {
+      const harness = harnessOfRow(row);
+      const server = harness ? getOpencodeServer(harness.id) : undefined;
+      if (!server || !row.opencode_session_id) return "unknown";
+      return await opencodePromptLanded(createOpencodeClient(server, { timeoutMs: OPENCODE_BOOT_PROBE_MS }), row.opencode_session_id, clientMessageId);
+    },
     reattach(row, task, alreadyReattached) {
-      // The turn lives in the server's own tmux session, not a per-run one
+      // The turn lives on the server (its own agent host), not a per-run one
       // (plan D9), so it reattaches over HTTP. `shared`/`standalone` runs (a v2
       // turn from before this driver, or the kill switch) keep the caller's
-      // tmux reattach.
+      // reattach.
       if (task === null || alreadyReattached || !isServerRun(row)) return null;
       const endLag = beginLagLabel(`boot reattach · task ${row.task_id}`, { taskId: row.task_id, runId: row.id });
       try {
@@ -661,6 +790,7 @@ export async function reconcileOpencodeServerRuns(stale: OpencodeBootRunRow[]): 
           task,
           onChunk,
           sessionProbes.get(row.id) ?? "unknown",
+          harnessOfRow(row),
         );
         if (!spawned) return false;
         deps.registerActiveRun(row.id, row.task_id, task, spawned);
@@ -671,12 +801,12 @@ export async function reconcileOpencodeServerRuns(stale: OpencodeBootRunRow[]): 
         endLag();
       }
     },
-    lingerHeldTasks(reattachedTaskIds) {
+    async lingerHeldTasks(reattachedTaskIds) {
       const lingered = new Set<string>();
       for (const c of lingerCandidates) {
         if (reattachedTaskIds.has(c.taskId) || sessionProbes.get(`task:${c.taskId}`) !== "ok") continue;
-        const task = tasks.get(c.taskId);
-        const harness = task ? deps.resolveHarness(task.agent) : null;
+        const task = await tasks.get(c.taskId);
+        const harness = task ? await deps.resolveHarness(task.agent) : null;
         if (!task || !harness || harness.id !== c.harnessId) continue;
         try {
           const turn = lingerOpencodeServerAgent({
@@ -822,18 +952,26 @@ async function refreshOpencodeWatchesOnce(): Promise<void> {
   // when it has one: non-archived tasks, and those archived within the last
   // 24 h (their wakes are interrupted: `opencodeWakeBlocker`).
   const now = Date.now();
-  const rows = runs.lastOpencodeSessionRunPerTask({ archivedSinceMs: now - OPENCODE_GONE_WATCH_MS });
+  const allRows = await runs.lastOpencodeSessionRunPerTask({ archivedSinceMs: now - OPENCODE_GONE_WATCH_MS });
+  if (!opencodeDriverStarted) return;
+  // Only the rows of OpenCode harnesses are asked about their turn, all in one
+  // call rather than one round trip per task.
+  const allHarnesses = await deps.resolveHarnesses(allRows.map((row) => row.agent));
+  const rows = allRows.flatMap((row, i) => {
+    const harness = allHarnesses[i];
+    return harness?.kind === "opencode" ? [{ ...row, harness }] : [];
+  });
+  const turns = await opencodeTurnsOfRuns(rows.map((row) => row.runId));
   const next = new Map<string, Map<string, string>>();
   let sliceStart = Date.now();
-  for (const row of rows) {
+  for (const [i, row] of rows.entries()) {
     if (Date.now() - sliceStart > WAKE_SLICE_MS) {
       await new Promise<void>((resolve) => setImmediate(resolve));
       sliceStart = Date.now();
       if (!opencodeDriverStarted) return;
     }
-    const harness = deps.resolveHarness(row.agent);
-    if (!harness || harness.kind !== "opencode") continue;
-    if (opencodeTurnOfRun(row.runId)?.server !== "agetor") continue;
+    const harness = row.harness;
+    if (turns[i]?.server !== "agetor") continue;
     let sessions = next.get(harness.id);
     if (!sessions) next.set(harness.id, (sessions = new Map()));
     sessions.set(row.sessionId, row.taskId);
@@ -841,9 +979,9 @@ async function refreshOpencodeWatchesOnce(): Promise<void> {
   // Sessions a task let go of (deleted, archived, switched): the last run of
   // the task no longer names them (a deleted task has no runs at all), so only
   // the persisted tombstone does.
-  let tombstones: ReturnType<typeof opencodeWatchTombstones.live> = [];
+  let tombstones: Awaited<ReturnType<typeof opencodeWatchTombstones.live>> = [];
   try {
-    tombstones = opencodeWatchTombstones.live(now, OPENCODE_TOMBSTONES_MAX);
+    tombstones = await opencodeWatchTombstones.live(now, OPENCODE_TOMBSTONES_MAX);
   } catch (err) {
     console.warn("[agetor] opencode: couldn't read the watched sessions of dropped tasks:", err);
   }
@@ -868,11 +1006,11 @@ async function refreshOpencodeWatchesOnce(): Promise<void> {
 }
 
 /** The task's OpenCode sessions, newest first: (harness, session) pairs, at most `max`. */
-function opencodeServerSessionsOfTask(taskId: string, max = 4): { harnessId: string; sessionId: string }[] {
+async function opencodeServerSessionsOfTask(taskId: string, max = 4): Promise<{ harnessId: string; sessionId: string }[]> {
   const out: { harnessId: string; sessionId: string }[] = [];
   const seen = new Set<string>();
-  for (const r of runs.sessionIdsForTask(taskId, "opencode_session_id")) {
-    const harness = deps.resolveHarness(r.agent);
+  for (const r of await runs.sessionIdsForTask(taskId, "opencode_session_id")) {
+    const harness = await deps.resolveHarness(r.agent);
     if (!harness || harness.kind !== "opencode") continue;
     const key = `${harness.id}\u0000${r.sessionId}`;
     if (seen.has(key)) continue;
@@ -893,11 +1031,11 @@ function opencodeServerSessionsOfTask(taskId: string, max = 4): { harnessId: str
  * decided from the task's state at the time (`opencodeWakeBlocker`), so a
  * task switched back keeps its own session. Never throws.
  */
-export function tombstoneOpencodeSessionsOfTask(taskId: string, now: number = Date.now()): void {
+export async function tombstoneOpencodeSessionsOfTask(taskId: string, now: number = Date.now()): Promise<void> {
   try {
-    const sessions = opencodeServerSessionsOfTask(taskId, OPENCODE_TOMBSTONE_SESSIONS_PER_TASK);
+    const sessions = await opencodeServerSessionsOfTask(taskId, OPENCODE_TOMBSTONE_SESSIONS_PER_TASK);
     if (sessions.length === 0) return;
-    opencodeWatchTombstones.put(
+    await opencodeWatchTombstones.put(
       sessions.map((x) => ({ sessionId: x.sessionId, harnessId: x.harnessId, taskId })),
       now + OPENCODE_GONE_WATCH_MS,
       now,
@@ -925,9 +1063,9 @@ const OPENCODE_DROP_BUDGET_MS = 8_000;
  */
 export async function interruptOpencodeSessionsOfDroppedTask(taskId: string): Promise<void> {
   try {
-    const targets = opencodeServerSessionsOfTask(taskId);
+    const targets = await opencodeServerSessionsOfTask(taskId);
     if (targets.length === 0) return;
-    const openRows = listOpenOpencodeChildSessions(taskId);
+    const openRows = await listOpenOpencodeChildSessions(taskId);
     const work = Promise.allSettled(
       targets.map(async (t) => {
         const server = getOpencodeServer(t.harnessId);
@@ -954,7 +1092,7 @@ export async function interruptOpencodeSessionsOfDroppedTask(taskId: string): Pr
         }
         await Promise.allSettled(
           candidates.slice(0, OPENCODE_DROP_CHILDREN_MAX).map(async (id) => {
-            noteOpencodeChildStoppedByAgetor({ taskId, childSessionId: id });
+            await noteOpencodeChildStoppedByAgetor({ taskId, childSessionId: id });
             await c.interrupt(id);
           }),
         );
@@ -964,6 +1102,69 @@ export async function interruptOpencodeSessionsOfDroppedTask(taskId: string): Pr
   } catch (err) {
     console.warn(`[agetor] opencode: couldn't interrupt the sessions of task ${taskId}:`, err);
   }
+}
+
+/** The answer of `stopOpencodeSubagent`: the route's own shape (`stopSubagent` in orchestrator.ts returns it as is). */
+export type OpencodeSubagentStopResult = { ok: true } | { ok: false; status: 404 | 409 | 502 | 503; error: string };
+
+/**
+ * Stop one OpenCode 2.x subagent tab (`POST /tasks/:id/subagents/:subId/stop`, docs/specs/session-survival.md, "Stop"): its
+ * child session is interrupted through the agetor-owned server of the run's harness, and the main turn goes on. The child is
+ * noted as stopped by agetor BEFORE the interrupt goes out, so the parent's "subagent cancelled" wake that follows is read as
+ * the tail of this Stop (decision R4), not as a new turn; a Stop the server did not take withdraws the note again.
+ * 409: the row is not running, belongs to an `opencode run` turn (1.x, or the `run` kill switch: no server holds it,
+ * ever), is not a child session, or the server holds nothing executing there; 503: this core has no running server for
+ * the harness (it is reconnecting); 502: the server did not answer the interrupt.
+ */
+export function stopOpencodeSubagent(taskId: string, row: Pick<Subagent, "runId" | "sourcePath" | "status" | "toolUseId">): Promise<OpencodeSubagentStopResult> {
+  // One Stop per child at a time: a second press takes the first one's answer, so it never reads the first's note as an earlier Stop's.
+  const inFlight = opencodeSubagentStops.get(row.sourcePath);
+  if (inFlight) return inFlight;
+  const stopping = stopOpencodeSubagentOnce(taskId, row).finally(() => opencodeSubagentStops.delete(row.sourcePath));
+  opencodeSubagentStops.set(row.sourcePath, stopping);
+  return stopping;
+}
+
+/** The subagent Stops being sent now, by the row's `sourcePath` (the child session). */
+const opencodeSubagentStops = new Map<string, Promise<OpencodeSubagentStopResult>>();
+
+async function stopOpencodeSubagentOnce(taskId: string, row: Pick<Subagent, "runId" | "sourcePath" | "status" | "toolUseId">): Promise<OpencodeSubagentStopResult> {
+  if (row.status !== "running") return { ok: false, status: 409, error: "that subagent is not running" };
+  // Only the `run` transport records the launching tool call on the row (`canStopSubagentTab` hides the button for it).
+  if (row.toolUseId) return { ok: false, status: 409, error: "a subagent of an `opencode run` turn cannot be stopped on its own; Stop the task instead" };
+  const child = opencodeChildSessionOf(row);
+  if (!child) return { ok: false, status: 409, error: "this OpenCode run cannot stop one subagent on its own" };
+  const task = await tasks.get(taskId);
+  if (!task) return { ok: false, status: 404, error: "task not found" };
+  const run = row.runId ? await runs.get(row.runId) : null;
+  const harness = await deps.resolveHarness(run?.agent ?? task.agent);
+  if (!harness || harness.kind !== "opencode") return { ok: false, status: 409, error: "this OpenCode run cannot stop one subagent on its own" };
+  const server = getOpencodeServer(harness.id);
+  if (!server) return { ok: false, status: 503, error: "the OpenCode server is being reconnected — try again in a moment" };
+  const client = createOpencodeClient(server, { timeoutMs: OPENCODE_DROP_CALL_MS });
+  // Noted before the interrupt goes out: the wake can arrive before the answer does.
+  const notedBefore = await wasOpencodeChildStoppedByAgetor(child);
+  const notedAt = Date.now();
+  await noteOpencodeChildStoppedByAgetor({ taskId, childSessionId: child }, notedAt);
+  // Only our own is withdrawn: not an earlier Stop's, and not one another path (a Stop of the run, a delete) made since.
+  const withdraw = async (): Promise<void> => {
+    if (!notedBefore) await withdrawOpencodeChildStopNote(child, notedAt);
+  };
+  let interrupted: boolean;
+  try {
+    interrupted = await client.interrupt(child);
+  } catch (err) {
+    console.warn(`[agetor] opencode: couldn't interrupt subagent session ${child} of task ${taskId}:`, err);
+    // Only a refusal withdraws it. A timeout, a dropped connection or an answer that cannot be read may still have been
+    // acted on, and then the note is what keeps the wake from opening a run.
+    if (err instanceof OpencodeHttpError && err.status >= 400 && err.status < 500) await withdraw();
+    return { ok: false, status: 502, error: "the OpenCode server did not take the stop" };
+  }
+  if (!interrupted) {
+    await withdraw();
+    return { ok: false, status: 409, error: "that subagent is not running" };
+  }
+  return { ok: true };
 }
 
 type OpencodeWakeDecision =
@@ -982,19 +1183,37 @@ const OPENCODE_WAKE_INTERRUPT_MS = 5_000;
  * watched session belongs to can still take a run on this server. The task
  * and its harness when it can; `"interrupt"` when it has no card to pull back.
  */
+interface WakeSnapshot {
+  task: Task | null;
+  /** The task's agent resolved (`deps.resolveHarness`), for the synchronous gates. */
+  harness: Harness | null;
+  /** The task's newest session on the harness its agent resolves to. */
+  lastSessionId: string | null;
+  latestRun: Run | null;
+}
+
+/** The database reads a wake decision needs, taken before any of its (synchronous) gates and the claim. */
+async function readWakeSnapshot(taskId: string): Promise<WakeSnapshot> {
+  const task = await tasks.get(taskId);
+  const harness = task ? await deps.resolveHarness(task.agent) : null;
+  const lastSessionId = harness ? await deps.findLastSessionIdForHarness(taskId, "opencode_session_id", harness.id) : null;
+  return { task, harness, lastSessionId, latestRun: await runs.latestForTask(taskId) };
+}
+
 function opencodeWakeBlocker(
   serverKey: string,
   sessionId: string,
   taskId: string,
+  snap: WakeSnapshot,
 ): { task: Task; harness: Harness } | "interrupt" {
-  const task = tasks.get(taskId);
+  const task = snap.task;
   if (!task || task.archivedAt != null || deps.isTaskTearingDown(taskId)) return "interrupt";
-  const harness = deps.resolveHarness(task.agent);
+  const harness = snap.harness;
   if (!harness || harness.kind !== "opencode" || harness.id !== serverKey || !harness.enabled) return "interrupt";
   // The transport the harness's turns take now (an unknown version reads as
   // the server: only a known 1.x CLI or the kill switch says otherwise).
   if (opencodeTransportOfTurn(peekCachedCliVersion(harness)) !== "server") return "interrupt";
-  if (deps.findLastSessionIdForHarness(taskId, "opencode_session_id", harness.id) !== sessionId) return "interrupt";
+  if (snap.lastSessionId !== sessionId) return "interrupt";
   return { task, harness };
 }
 
@@ -1012,8 +1231,10 @@ function hasLiveHandleOfTask(taskId: string): boolean {
 
 /**
  * Whether the server's own execution on `sessionId` becomes a run now (plan
- * D7, R3). Every check is synchronous (the hub calls the wake handler on its
- * read path), and the caller claims the task before anything awaits. A wake is
+ * D7, R3). The database reads come first ({@link readWakeSnapshot}); every gate
+ * after them is synchronous, and the caller claims the task right after the
+ * last gate with nothing awaited in between (the claim re-checks the database
+ * state, {@link decideOpencodeWakeClaimed}). A wake is
  * never refused because the user stopped the task earlier or parked its card
  * (Done, Backlog, Blocked): the run pulls the card back to Running. It is
  * INTERRUPTED when the task has no card to pull back (gone, archived, tearing
@@ -1025,11 +1246,17 @@ function hasLiveHandleOfTask(taskId: string): boolean {
  * when a start is in flight or one of the task's own runs is still live,
  * settling or being stopped.
  */
-function decideOpencodeWake(serverKey: string, sessionId: string): OpencodeWakeDecision {
+async function decideOpencodeWake(serverKey: string, sessionId: string): Promise<OpencodeWakeDecision> {
+  if (deps.launchesFrozen()) return { kind: "refuse" };
+  const watched = opencodeWakeTargets.get(serverKey)?.get(sessionId);
+  if (!watched) return { kind: "refuse" };
+  const snap = await readWakeSnapshot(watched);
+  // Everything below is synchronous. The watch may have been recomputed, or the
+  // process may have started exiting, while the reads were out.
   if (deps.launchesFrozen()) return { kind: "refuse" };
   const taskId = opencodeWakeTargets.get(serverKey)?.get(sessionId);
-  if (!taskId) return { kind: "refuse" };
-  const ok = opencodeWakeBlocker(serverKey, sessionId, taskId);
+  if (!taskId || taskId !== watched) return { kind: "refuse" };
+  const ok = opencodeWakeBlocker(serverKey, sessionId, taskId, snap);
   if (ok === "interrupt") return { kind: "interrupt", taskId };
   // A start or send holds the task: decide again when it releases the claim.
   if (deps.startingTaskIds.has(taskId)) return { kind: "defer", taskId };
@@ -1044,7 +1271,7 @@ function decideOpencodeWake(serverKey: string, sessionId: string): OpencodeWakeD
   // retry makes it a run (plan R3). OpenCode 2.1.3 does not start an execution
   // for input left pending by an interrupt: it parks it until the next prompt
   // (docs/plans/opencode-server-driver-spikes.md).
-  if (runs.latestForTask(taskId)?.status === "running") return { kind: "defer", taskId };
+  if (snap.latestRun?.status === "running") return { kind: "defer", taskId };
   if (hasHandleOfTask(taskId)) return { kind: "defer", taskId };
   return { kind: "go", taskId, task: ok.task, harness: ok.harness };
 }
@@ -1084,18 +1311,13 @@ function interruptOpencodeWakeExecution(
  * input item must be such a notice: a user message, or any other synthetic
  * item (a child that completed or failed), makes it new work (R3).
  */
-function isTailOfAgetorStop(input: Pick<OpencodeWakeInput, "items">): boolean {
-  return (
-    input.items.length > 0
-    && input.items.every(
-      (i) =>
-        i.synthetic
-        && i.source === "subagent"
-        && i.state === "cancelled"
-        && typeof i.childID === "string"
-        && wasOpencodeChildStoppedByAgetor(i.childID),
-    )
-  );
+async function isTailOfAgetorStop(input: Pick<OpencodeWakeInput, "items">): Promise<boolean> {
+  if (input.items.length === 0) return false;
+  for (const i of input.items) {
+    if (!i.synthetic || i.source !== "subagent" || i.state !== "cancelled" || typeof i.childID !== "string") return false;
+    if (!(await wasOpencodeChildStoppedByAgetor(i.childID))) return false;
+  }
+  return true;
 }
 
 /** Pages of the session's newest messages read to rebuild an execution's input. */
@@ -1244,6 +1466,21 @@ function rememberStoppedOpencodeExecution(taskId: string, sessionId: string, env
   });
 }
 
+/**
+ * Wake handlers (and the steer requeue handler) in flight. The hub and the
+ * driver call them synchronously, but a decision reads the database first, so
+ * it finishes a moment later; this set lets a test (and nothing else) wait for
+ * the ones started so far.
+ */
+const wakeHandlersInFlight = new Set<Promise<unknown>>();
+
+function trackWakeHandler(p: Promise<unknown>): void {
+  const tracked = p.finally(() => wakeHandlersInFlight.delete(tracked));
+  wakeHandlersInFlight.add(tracked);
+  // The handler never throws (it logs); this only keeps the tracked copy from being an unhandled rejection.
+  tracked.catch(() => undefined);
+}
+
 /** Wake input reads in flight per harness (the server is running an execution nobody is attached to yet). */
 const classifyingOpencodeWakes = new Map<string, number>();
 /** Wake runs being minted (task id -> harness): the claim is held, the turn not registered yet. */
@@ -1266,7 +1503,7 @@ function onOpencodeServerWake(
 ): void {
   try {
     if (input.known) {
-      handleOpencodeWake(serverKey, sessionId, envelope, input, false);
+      trackWakeHandler(handleOpencodeWake(serverKey, sessionId, envelope, input, false));
       return;
     }
     const taskId = opencodeWakeTargets.get(serverKey)?.get(sessionId) ?? null;
@@ -1275,34 +1512,48 @@ function onOpencodeServerWake(
     const anchor = typeof envelope.created === "number" ? envelope.created : Date.now();
     const generation = opencodeDriverGeneration;
     classifyingOpencodeWakes.set(serverKey, (classifyingOpencodeWakes.get(serverKey) ?? 0) + 1);
-    void readOpencodeExecutionInput(serverKey, sessionId, anchor)
+    trackWakeHandler(readOpencodeExecutionInput(serverKey, sessionId, anchor)
       .then((items) => {
         if (!opencodeDriverStarted || generation !== opencodeDriverGeneration) return;
         // A lookup that failed is new work; the ordinary gates still apply.
-        handleOpencodeWake(serverKey, sessionId, envelope, { items: items ?? [], known: true }, true);
+        return handleOpencodeWake(serverKey, sessionId, envelope, { items: items ?? [], known: true }, true);
       })
       .catch((err) => console.warn("[agetor] opencode: wake handler failed:", err))
       .finally(() => {
         const n = (classifyingOpencodeWakes.get(serverKey) ?? 1) - 1;
         if (n > 0) classifyingOpencodeWakes.set(serverKey, n);
         else classifyingOpencodeWakes.delete(serverKey);
-      });
+      }));
   } catch (err) {
     console.warn("[agetor] opencode: wake handler failed:", err);
   }
 }
 
-/** A wake whose input is known (from the hub, or rebuilt from the server: `blind`). Every check is synchronous. */
-function handleOpencodeWake(
+/**
+ * A wake whose input is known (from the hub, or rebuilt from the server:
+ * `blind`). The database reads come first; the gates after the last one and the
+ * claim that follows them are synchronous (nothing awaits between a gate and
+ * the claim). Never throws.
+ */
+async function handleOpencodeWake(
   serverKey: string,
   sessionId: string,
   envelope: OpencodeEnvelope,
   input: OpencodeWakeInput,
   blind: boolean,
-): void {
+): Promise<void> {
   try {
+    const generation = opencodeDriverGeneration;
     const taskId = opencodeWakeTargets.get(serverKey)?.get(sessionId) ?? null;
-    if (isTailOfAgetorStop(input)) {
+    // Whether this execution is the one a Stop of the task is interrupting is
+    // read from the live handles at the instant the wake arrives: the stopping
+    // handle leaves `deps.active` once its done handler runs, which can be
+    // before the database reads below finish. (A blind wake was noted already.)
+    if (taskId !== null && !blind) rememberStoppedOpencodeExecution(taskId, sessionId, envelope, false);
+    const tail = await isTailOfAgetorStop(input);
+    // A driver stop or restart while the notes were read: this wake is not this driver's to act on.
+    if (!opencodeDriverStarted || generation !== opencodeDriverGeneration) return;
+    if (tail) {
       if (taskId !== null) {
         // A follow-up is starting: interrupting now could land after its
         // message was steered into this execution, and its driver would read
@@ -1328,8 +1579,9 @@ function handleOpencodeWake(
       );
       return;
     }
-    if (taskId !== null && handleStoppedOpencodeExecution(serverKey, sessionId, envelope, input, taskId, blind)) return;
-    const decision = decideOpencodeWake(serverKey, sessionId);
+    if (taskId !== null && (await handleStoppedOpencodeExecution(serverKey, sessionId, envelope, input, taskId, blind))) return;
+    const decision = await decideOpencodeWake(serverKey, sessionId);
+    if (!opencodeDriverStarted || generation !== opencodeDriverGeneration) return;
     if (decision.kind === "refuse") {
       logWake(taskId, sessionId, "refused");
       return;
@@ -1358,7 +1610,9 @@ function handleOpencodeWake(
         .catch((err) => console.warn(`[agetor] opencode: wake of task ${claimed} failed:`, err))
         .finally(() => {
           mintingOpencodeWakes.delete(claimed);
-          deps.releaseStartingClaim(claimed);
+          void deps.releaseStartingClaim(claimed).catch((err: unknown) => {
+            console.warn(`[agetor] opencode: releasing the wake claim of task ${claimed} failed:`, err);
+          });
         });
     });
   } catch (err) {
@@ -1374,14 +1628,14 @@ function handleOpencodeWake(
  * over: its driver owns it, and the wake goes down the ordinary path. True
  * when handled here.
  */
-function handleStoppedOpencodeExecution(
+async function handleStoppedOpencodeExecution(
   serverKey: string,
   sessionId: string,
   envelope: OpencodeEnvelope,
   input: OpencodeWakeInput,
   taskId: string,
   blind: boolean,
-): boolean {
+): Promise<boolean> {
   const stopped = stoppedOpencodeExecutions.get(taskId);
   if (!stopped) return false;
   if (Date.now() - stopped.at > STOPPED_EXECUTION_TTL_MS) {
@@ -1389,13 +1643,15 @@ function handleStoppedOpencodeExecution(
     return false;
   }
   if (stopped.sessionId !== sessionId || stopped.key !== opencodeExecutionKey(sessionId, envelope)) return false;
-  if (deps.startingTaskIds.has(taskId) || hasHandleOfTask(taskId) || runs.latestForTask(taskId)?.status === "running") {
+  const latest = await runs.latestForTask(taskId);
+  // Another wake handler may have settled this stopped execution while the read was out.
+  if (stoppedOpencodeExecutions.get(taskId) !== stopped) return false;
+  if (deps.startingTaskIds.has(taskId) || hasHandleOfTask(taskId) || latest?.status === "running") {
     deferredOpencodeWakes.set(taskId, { serverKey, sessionId, envelope, input, blind });
     logWake(taskId, sessionId, "deferred");
     return true;
   }
   stoppedOpencodeExecutions.delete(taskId);
-  const latest = runs.latestForTask(taskId);
   const created = typeof envelope.created === "number" ? envelope.created : null;
   if (latest && latest.id !== stopped.runId && created !== null && latest.startedAt > created) return false;
   interruptOpencodeWakeExecution(
@@ -1421,7 +1677,7 @@ async function mintOpencodeWakeRun(
   input: OpencodeWakeInput,
 ): Promise<void> {
   // The claim is held; re-check what could have changed since the handler ran.
-  const decision = decideOpencodeWakeClaimed(serverKey, sessionId, taskId);
+  const decision = await decideOpencodeWakeClaimed(serverKey, sessionId, taskId);
   if (decision === "interrupt") {
     deferredOpencodeWakes.delete(taskId);
     interruptOpencodeWakeExecution(serverKey, sessionId, taskId, "interrupted-no-card");
@@ -1431,7 +1687,7 @@ async function mintOpencodeWakeRun(
   const { task, harness } = decision;
   const newRunId = randomUUID();
   const now = Date.now();
-  runs.insert({
+  await runs.insert({
     id: newRunId,
     taskId,
     agent: task.agent,
@@ -1439,7 +1695,7 @@ async function mintOpencodeWakeRun(
     startedAt: now,
     endedAt: null,
     exitCode: null,
-    // The execution runs inside the server's own tmux session, not one of its own.
+    // The execution runs on the server's own host, not one of its own.
     tmuxSession: null,
     claudeSessionId: null,
     codexSessionId: null,
@@ -1452,10 +1708,10 @@ async function mintOpencodeWakeRun(
   });
   logWake(taskId, sessionId, "minted");
   const prevColumn: ColumnId = task.column;
-  tasks.update(taskId, { column: "running", runId: newRunId });
+  await tasks.update(taskId, { column: "running", runId: newRunId });
   deps.adoptPendingTaskCancel(taskId, newRunId);
   if (prevColumn !== "running") {
-    deps.emitGlobal({ kind: "column", taskId, runId: newRunId, column: "running", prev: prevColumn, ts: now });
+    await deps.emitGlobal({ kind: "column", taskId, runId: newRunId, column: "running", prev: prevColumn, ts: now });
   }
   const onChunk = deps.makeChunkHandler(newRunId, taskId, "opencode", task.mode);
   onChunk("status", deps.opencodeTurnBreadcrumb(harness, task, null, "server"));
@@ -1477,7 +1733,7 @@ async function mintOpencodeWakeRun(
     onChunk,
     hooks: opencodeTurnHooksFor(harness.id, newRunId, taskId, "attach"),
   });
-  if (await deps.consumePendingCancel(newRunId, taskId, agent, onChunk, { dropClaudeSession: false })) return;
+  if (await deps.consumePendingCancel(newRunId, taskId, agent, onChunk)) return;
   deps.registerActiveRun(newRunId, taskId, task, agent);
   deps.attachDoneHandler(newRunId, taskId, agent);
 }
@@ -1488,16 +1744,21 @@ async function mintOpencodeWakeRun(
  * cover. Null: a run of the task took over (it listens to the session), or the
  * session is no longer watched for this task.
  */
-function decideOpencodeWakeClaimed(
+async function decideOpencodeWakeClaimed(
   serverKey: string,
   sessionId: string,
   taskId: string,
-): { task: Task; harness: Harness } | "interrupt" | null {
+): Promise<{ task: Task; harness: Harness } | "interrupt" | null> {
   if (deps.launchesFrozen()) return null;
   if (opencodeWakeTargets.get(serverKey)?.get(sessionId) !== taskId) return null;
-  const ok = opencodeWakeBlocker(serverKey, sessionId, taskId);
+  const snap = await readWakeSnapshot(taskId);
+  // The gates below run after the reads, synchronously (the claim is held, so
+  // nothing else of this task starts meanwhile).
+  if (deps.launchesFrozen()) return null;
+  if (opencodeWakeTargets.get(serverKey)?.get(sessionId) !== taskId) return null;
+  const ok = opencodeWakeBlocker(serverKey, sessionId, taskId, snap);
   if (ok === "interrupt") return "interrupt";
-  if (runs.latestForTask(taskId)?.status === "running") return null;
+  if (snap.latestRun?.status === "running") return null;
   if (hasHandleOfTask(taskId)) return null;
   return ok;
 }
@@ -1515,16 +1776,17 @@ function decideOpencodeWakeClaimed(
 export function retryDeferredOpencodeWake(taskId: string): void {
   const wake = deferredOpencodeWakes.get(taskId);
   if (!wake) return;
+  // Taken out at the call: a second retry of the same wake finds nothing.
   deferredOpencodeWakes.delete(taskId);
-  const created = typeof wake.envelope.created === "number" ? wake.envelope.created : 0;
-  const latest = runs.latestForTask(taskId);
-  if (latest && latest.startedAt > created) {
-    // A run began after the execution did. The tail of a Stop is that run's
-    // now (its driver listens to the session; an interrupt could cut its own
-    // message off). Anything else: wake only if the server still has the
-    // session executing (a drained queue turn may have taken it over).
-    if (isTailOfAgetorStop(wake.input)) return;
-    void (async () => {
+  trackWakeHandler((async () => {
+    const created = typeof wake.envelope.created === "number" ? wake.envelope.created : 0;
+    const latest = await runs.latestForTask(taskId);
+    if (latest && latest.startedAt > created) {
+      // A run began after the execution did. The tail of a Stop is that run's
+      // now (its driver listens to the session; an interrupt could cut its own
+      // message off). Anything else: wake only if the server still has the
+      // session executing (a drained queue turn may have taken it over).
+      if (await isTailOfAgetorStop(wake.input)) return;
       const server = getOpencodeServer(wake.serverKey);
       if (!server) return;
       try {
@@ -1533,11 +1795,9 @@ export function retryDeferredOpencodeWake(taskId: string): void {
       } catch {
         return;
       }
-      handleOpencodeWake(wake.serverKey, wake.sessionId, wake.envelope, wake.input, wake.blind);
-    })().catch((err) => console.warn(`[agetor] opencode: retrying the wake of task ${taskId} failed:`, err));
-    return;
-  }
-  handleOpencodeWake(wake.serverKey, wake.sessionId, wake.envelope, wake.input, wake.blind);
+    }
+    await handleOpencodeWake(wake.serverKey, wake.sessionId, wake.envelope, wake.input, wake.blind);
+  })().catch((err) => console.warn(`[agetor] opencode: retrying the wake of task ${taskId} failed:`, err)));
 }
 
 /* ── Server lifecycle (D6) ─────────────────────────────────────────────── */
@@ -1635,7 +1895,7 @@ async function probeOpencodeServer(
  */
 async function probeOpencodeServers(timeoutMs: number): Promise<{ executing: Set<string>; unreachable: Set<string> }> {
   const out = { executing: new Set<string>(), unreachable: new Set<string>() };
-  const ids = harnesses.list().filter((h) => h.kind === "opencode").map((h) => h.id);
+  const ids = (await harnesses.list()).filter((h) => h.kind === "opencode").map((h) => h.id);
   const lookAll = (list: string[]) =>
     Promise.all(list.map(async (id) => [id, await probeOpencodeServer(id, timeoutMs)] as const));
   const results = new Map(await lookAll(ids));
@@ -1692,7 +1952,7 @@ export async function runOpencodeIdleSweep(now: number = Date.now()): Promise<st
       stopped.push(id);
       if (!opencodeDriverStarted) return stopped;
     }
-    const known = harnesses.list().filter((h) => h.kind === "opencode" && getOpencodeServer(h.id)).map((h) => h.id);
+    const known = (await harnesses.list()).filter((h) => h.kind === "opencode" && getOpencodeServer(h.id)).map((h) => h.id);
     const inUse = (id: string): boolean => probe.executing.has(id) || opencodeHarnessBusy(id);
     for (const id of known) {
       // One server per pass, so its stream closes before the next stop starts.
@@ -1740,8 +2000,8 @@ export function startOpencodeServerDriver(): void {
 
 /**
  * The process is going away or handing over: stop the driver's background
- * parts and close the hub's streams. The servers are left running (they live in
- * their own tmux sessions; the next core adopts them), and so are the turns.
+ * parts and close the hub's streams. The servers are left running (they live on
+ * their own agent hosts; the next core adopts them), and so are the turns.
  */
 export function stopOpencodeServerDriver(): void {
   opencodeDriverStarted = false;
@@ -1798,9 +2058,17 @@ export function stopOpencodeServersOnQuit(quit: { completely: boolean; backgroun
 
 /** Test seam for the server driver's wake and watch state; production code never calls it. */
 export const __opencodeServerForTest = {
-  /** Feed the hub's wake handler directly (what the hub does when OpenCode starts an execution by itself). */
-  wake(serverKey: string, sessionId: string, envelope: OpencodeEnvelope, input: OpencodeWakeInput = { items: [], known: true }): void {
+  /**
+   * Feed the hub's wake handler directly (what the hub does when OpenCode starts an
+   * execution by itself). Resolves once the wake handlers started so far have decided.
+   */
+  async wake(serverKey: string, sessionId: string, envelope: OpencodeEnvelope, input: OpencodeWakeInput = { items: [], known: true }): Promise<void> {
     onOpencodeServerWake(serverKey, sessionId, envelope, input);
+    await this.settleWakes();
+  },
+  /** Resolves once every wake handler (and deferred-wake retry) started so far has finished deciding. */
+  async settleWakes(): Promise<void> {
+    while (wakeHandlersInFlight.size > 0) await Promise.allSettled([...wakeHandlersInFlight]);
   },
   /** The last wake decisions, oldest first (bounded). */
   wakeLog(): { taskId: string | null; sessionId: string; outcome: string }[] {
@@ -1823,7 +2091,11 @@ export const __opencodeServerForTest = {
   /** The input classification a wake the hub could not see enqueued gets. */
   async classifyUnknown(serverKey: string, sessionId: string, anchor: number = Date.now()): Promise<"tail" | "unknown"> {
     const items = await readOpencodeExecutionInput(serverKey, sessionId, anchor);
-    return items !== null && isTailOfAgetorStop({ items }) ? "tail" : "unknown";
+    return items !== null && (await isTailOfAgetorStop({ items })) ? "tail" : "unknown";
+  },
+  /** The synchronous busy gate (the server restart and idle-stop gate) for a harness. */
+  harnessBusy(harnessId: string): boolean {
+    return opencodeHarnessBusy(harnessId);
   },
   /** Wakes waiting for their task's own run to settle. */
   deferredWakes(): number {
@@ -1836,12 +2108,12 @@ export const __opencodeServerForTest = {
     sessions.set(sessionId, taskId);
   },
   /** The tasks a boot would listen for again (background subagents still worth following). */
-  lingerCandidates(runningTaskIds: string[] = [], now?: number): { taskId: string; runId: string; harnessId: string; sessionId: string }[] {
-    return opencodeLingerCandidates(runningTaskIds, now);
+  lingerCandidates(runningTaskIds: string[] = []): Promise<{ taskId: string; runId: string; harnessId: string; sessionId: string }[]> {
+    return opencodeLingerCandidates(runningTaskIds);
   },
   /** Follow-ups queued for the task's next OpenCode turn. */
-  queuedFollowUps(taskId: string): number {
-    return deps.followUpQueue.get(taskId)?.length ?? 0;
+  queuedFollowUps(taskId: string): Promise<number> {
+    return deps.waitingFollowUps(taskId);
   },
   /** The task a watched session belongs to, or null when the session is not watched. */
   watchedTask(serverKey: string, sessionId: string): string | null {
@@ -1867,6 +2139,7 @@ export function opencodeServerTurnForRun(runId: string): OpencodeServerRun | nul
 
 /** Keep a handle that only listens for a settled session's background subagents (the boot linger). */
 export function addLingeringOpencodeTurn(entry: OpencodeServerRun): void {
+  noteOpencodeHarnessOfTask(entry.taskId, entry.harnessId);
   lingeringOpencodeTurns.set(entry.taskId, [...(lingeringOpencodeTurns.get(entry.taskId) ?? []), entry]);
 }
 

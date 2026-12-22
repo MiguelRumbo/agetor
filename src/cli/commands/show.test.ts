@@ -12,7 +12,7 @@ const realOutputSnapshot = { ...realOutput };
 let currentClient: AgetorClient | null = null;
 const outputs: string[] = [];
 
-mock.module("../context.ts", () => ({
+void mock.module("../context.ts", () => ({
   ...realContextSnapshot,
   getClient: async () => {
     if (!currentClient) throw new Error("no fake client set for this test");
@@ -20,7 +20,7 @@ mock.module("../context.ts", () => ({
   },
 }));
 
-mock.module("../output.ts", () => ({
+void mock.module("../output.ts", () => ({
   ...realOutputSnapshot,
   isTTY: false,
   c: {
@@ -42,8 +42,8 @@ mock.module("../output.ts", () => ({
 }));
 
 afterAll(() => {
-  mock.module("../context.ts", () => realContextSnapshot);
-  mock.module("../output.ts", () => realOutputSnapshot);
+  void mock.module("../context.ts", () => realContextSnapshot);
+  void mock.module("../output.ts", () => realOutputSnapshot);
 });
 
 const { cmdShow, promptSummary } = await import("./show.ts");
@@ -231,6 +231,7 @@ test("harnessNoticeLines: one escaped line per notice, none when absent", async 
   expect(harnessNoticeLines("codex", {})).toEqual([]);
   expect(harnessNoticeLines("codex", undefined)).toEqual([]);
   expect(harnessShellLoginHint("opencode", "opencode")).toBe("run opencode auth login to authenticate");
+  expect(harnessShellLoginHint("rovo", "rovo")).toBe("run rovo login to authenticate");
   expect(harnessShellLoginHint("claude-code", "claude")).toBe("run claude /login to authenticate");
   expect(harnessShellLoginHint("gemini", "gemini")).toBe("log in to gemini here");
 });

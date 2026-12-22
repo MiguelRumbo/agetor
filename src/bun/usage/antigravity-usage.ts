@@ -1,176 +1,225 @@
-import os from "node:os";
-import path from "node:path";
+/**
+ * Antigravity quota reader (docs/architecture/harness-antigravity.md).
+ *
+ * The one source is the unmodified `agy` binary: `agy usage --json`. Agetor
+ * never calls a Google endpoint and never reads an OAuth token. Unlike the
+ * other providers this one spawns the CLI, which in turn asks Google, so it is
+ * read only on demand: `pollAllUsage` skips the kind (`USAGE_ON_DEMAND_KINDS`)
+ * and every trigger goes through `refreshOne` and its freshness floor.
+ *
+ * Fails soft like its siblings: `fetchAntigravityQuota` always resolves. Every
+ * failure has a fixed reason and stderr is never read, so nothing the CLI
+ * prints about the account can reach the UI.
+ */
+
+import type { Subprocess } from "bun";
+import { cliVersionSatisfies } from "../../shared/cli-version.ts";
+import { sanitizeCliLabel } from "../../shared/model-display.ts";
 import type { Harness, HarnessQuota, QuotaMeter } from "../../shared/types.ts";
-import { parseCliVersion } from "../../shared/cli-version.ts";
-import { ANTIGRAVITY_QUOTA_POOLS } from "../../shared/antigravity-quota.ts";
-import { readAccountFileText } from "../no-follow.ts";
-import { readLinuxKeyringSecret } from "./linux-keyring.ts";
+import { cachedCliVersion } from "../agent-status.ts";
+import { harnessEnv, resolveBin } from "../agents.ts";
+import { childEnv, coreSpawn } from "../core-spawn.ts";
+import { dataDir } from "../db-path.ts";
+
+/** The first `agy` with the `usage` subcommand. An older one is never asked. */
+export const ANTIGRAVITY_USAGE_MIN_VERSION = "1.5.22";
+
+/** Budget for one `agy usage --json` (about 2.5 s on a healthy network). */
+const DEFAULT_TIMEOUT_MS = 20_000;
+let timeoutMs = DEFAULT_TIMEOUT_MS;
+
+/** Far above a real reply (about 2 KB); past it the child is killed. */
+const STDOUT_CAP_BYTES = 256 * 1024;
+
+const UPDATE_REASON = `Update agy to ${ANTIGRAVITY_USAGE_MIN_VERSION} or newer to see usage.`;
+const VERSION_UNKNOWN_REASON = "Couldn't read the agy version.";
+const READ_FAILED_REASON = "`agy usage` failed. Check that agy is signed in.";
+const BAD_REPLY_REASON = "`agy usage` returned a reply that couldn't be read.";
+const NO_LIMITS_REASON = "agy reported no usage limits for this account.";
+
+/** `window` values `agy` reports, named like the other providers' meters. */
+const WINDOW_LABELS: Record<string, string> = { weekly: "Weekly", "5h": "Session (5h)" };
 
 /**
- * Antigravity (`agy`) usage provider (docs/architecture/harness-antigravity.md,
- * "Usage"). Reads the Google OAuth token agy keeps in
- * `<HOME>/.gemini/antigravity-cli/antigravity-oauth-token` — or, for the
- * default unpinned account on Linux, in the D-Bus Secret Service keyring
- * (`service="gemini"`, `username="antigravity"`, `agy`'s `ChainedAuth`
- * primary store) — and calls `retrieveUserQuotaSummary` for each pool's
- * weekly and five-hour windows.
- *
- * The access token lives about an hour and agy refreshes it only while it
- * runs; Agetor does not hold agy's OAuth client, so it never refreshes it.
- * An expired token yields `unavailable` with a hint to run agy. Never throws.
- *
- * Verified with agy 1.5.12+: the summary accepts an empty JSON object on the
- * daily Cloud Code host with Antigravity's user-agent.
+ * Plan name per harness, as the ACP session reported it. `agy usage --json`
+ * carries no plan or account field, so this is the only source. Memory only:
+ * after a restart the plan is unknown until the harness's next turn.
  */
+const tiers = new Map<string, string>();
 
-const FETCH_TIMEOUT_MS = 10_000;
-const TOKEN_MAX_BYTES = 64 * 1024;
-const ENDPOINT = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
-const EXPIRED_REASON = "Antigravity login token expired — run agy once to refresh it";
-const GO_KEYRING_B64_PREFIX = "go-keyring-base64:";
+/** Reads in progress, so turns that settle together share one child. */
+const inFlight = new Map<string, Promise<HarnessQuota>>();
 
-function nonBlank(v: string | null | undefined): string | null {
-  if (typeof v !== "string") return null;
-  const t = v.trim();
-  return t.length > 0 ? t : null;
+/** Remember the plan name (`_meta.antigravity.tier.name`) a session of this harness reported. */
+export function noteAntigravityTier(harnessId: string, tier: string): void {
+  const name = sanitizeCliLabel(tier);
+  if (name) tiers.set(harnessId, name);
 }
 
-/** agy has no config-dir env var; an additional account is a HOME override
- *  (`harnessEnv` in agents.ts writes HOME from `harness.home`, and the env
- *  map may overwrite it). */
-export function antigravityTokenPath(harness: Harness, defaultHome = os.homedir()): string {
-  const home = nonBlank(harness.env?.HOME) ?? nonBlank(harness.home) ?? defaultHome;
-  return path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+export function fetchAntigravityQuota(h: Harness): Promise<HarnessQuota> {
+  const running = inFlight.get(h.id);
+  if (running) return running;
+  const read = readQuota(h).finally(() => inFlight.delete(h.id));
+  inFlight.set(h.id, read);
+  return read;
 }
 
-/** Go writes RFC 3339 with nanoseconds; trim the fraction to ms for Date.parse. */
-function parseExpiry(v: unknown): number | null {
-  if (typeof v !== "string") return null;
-  const ms = Date.parse(v.replace(/(\.\d{3})\d+/, "$1"));
-  return Number.isFinite(ms) ? ms : null;
-}
+async function readQuota(h: Harness): Promise<HarnessQuota> {
+  const snapshot = (
+    status: HarnessQuota["status"],
+    reason: string | null,
+    meters: QuotaMeter[] = [],
+  ): HarnessQuota => ({
+    harnessId: h.id,
+    kind: h.kind,
+    // Read when the snapshot is built: a turn may report the plan mid-read.
+    planType: tiers.get(h.id) ?? null,
+    status,
+    source: "api",
+    fetchedAtMs: Date.now(),
+    meters,
+    reason,
+  });
 
-function parseAntigravityTokenPayload(raw: string): { accessToken: string; expiresAtMs: number | null } | null {
+  let version: string | null = null;
   try {
-    const jsonText = raw.startsWith(GO_KEYRING_B64_PREFIX)
-      ? Buffer.from(raw.slice(GO_KEYRING_B64_PREFIX.length), "base64").toString("utf8")
-      : raw;
-    const parsed = JSON.parse(jsonText) as {
-      token?: { access_token?: unknown; expiry?: unknown };
-    };
-    const t = parsed?.token;
-    if (!t || typeof t.access_token !== "string" || !t.access_token) return null;
-    return { accessToken: t.access_token, expiresAtMs: parseExpiry(t.expiry) };
+    version = await cachedCliVersion(h);
+  } catch {
+    version = null;
+  }
+  // `usage` runs only on a version known to have it: what an older `agy` does
+  // with the word is untested, so an unknown version is never guessed.
+  const supported = cliVersionSatisfies(version, ANTIGRAVITY_USAGE_MIN_VERSION);
+  if (supported === false) return snapshot("unavailable", UPDATE_REASON);
+  if (supported === null) return snapshot("error", VERSION_UNKNOWN_REASON);
+
+  const stdout = await runUsage(h);
+  if (stdout === null) return snapshot("error", READ_FAILED_REASON);
+  const meters = parseUsage(stdout);
+  if (meters === null) return snapshot("error", BAD_REPLY_REASON);
+  if (meters.length === 0) return snapshot("unavailable", NO_LIMITS_REASON);
+  return snapshot("ok", null, meters);
+}
+
+/** `agy usage --json` with the harness's own env and `HOME`; `null` on a spawn
+ *  failure, a non-zero exit, the time budget or the size cap. */
+async function runUsage(h: Harness): Promise<string | null> {
+  let proc: Subprocess<"ignore", "pipe", "ignore">;
+  try {
+    proc = coreSpawn([resolveBin(h), "usage", "--json"], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+      cwd: dataDir,
+      env: childEnv(harnessEnv(h)),
+      // Its own process group, so the budget takes down whatever `agy` started.
+      detached: true,
+    }) as Subprocess<"ignore", "pipe", "ignore">;
   } catch {
     return null;
   }
-}
-
-export function readAntigravityToken(
-  harness: Harness,
-  defaultHome = os.homedir(),
-): { accessToken: string; expiresAtMs: number | null } | null {
+  const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+  let aborted = false;
+  const abort = (): void => {
+    aborted = true;
+    // The group first: a grandchild outlives a direct child that already
+    // exited. `proc.kill` covers a group that is gone or was never made.
+    try { process.kill(-proc.pid, "SIGKILL"); } catch { /* no such group */ }
+    try { proc.kill("SIGKILL"); } catch { /* already exited */ }
+    // A grandchild that left the group would otherwise hold the read open.
+    void reader.cancel().catch(() => {});
+  };
+  const timer = setTimeout(abort, timeoutMs);
   try {
-    // Agent-writable file under HOME: no-follow read (no-follow.ts).
-    return parseAntigravityTokenPayload(readAccountFileText(antigravityTokenPath(harness, defaultHome), TOKEN_MAX_BYTES));
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > STDOUT_CAP_BYTES) {
+        abort();
+        break;
+      }
+      chunks.push(value);
+    }
+    // Still under the timer: a child can close stdout and linger.
+    const code = await proc.exited;
+    return !aborted && code === 0 ? Buffer.concat(chunks).toString("utf8") : null;
   } catch {
+    abort();
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-/**
- * Resolve the OAuth token for `harness`: first from the on-disk token file,
- * then — for the main unpinned account only — from Linux's Secret Service
- * keyring (`service="gemini"`, `username="antigravity"`). An alias with a
- * custom `HOME` never falls back to the shared keyring so it cannot leak the
- * main account's quota numbers.
- */
-export async function resolveAntigravityToken(
-  harness: Harness,
-  defaultHome = os.homedir(),
-): Promise<{ accessToken: string; expiresAtMs: number | null } | null> {
-  const fromFile = readAntigravityToken(harness, defaultHome);
-  if (fromFile) return fromFile;
-  if (nonBlank(harness.home) || nonBlank(harness.env?.HOME)) return null;
-  const keyringRaw = await readLinuxKeyringSecret("gemini", "antigravity");
-  return keyringRaw ? parseAntigravityTokenPayload(keyringRaw) : null;
+function record(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
-/** Only reported buckets become meters. The UI can show missing windows explicitly. */
-export function parseAntigravityQuotaSummary(body: unknown): QuotaMeter[] {
-  const groups = (body as { groups?: unknown } | null)?.groups;
-  if (!Array.isArray(groups)) return [];
-  const buckets = new Map<string, QuotaMeter>();
-  for (const group of groups) {
-    if (!Array.isArray(group?.buckets)) continue;
-    const scopeModels = typeof group.description === "string"
-      ? /^Models within this group:\s*([^\r\n]{1,512})$/i.exec(group.description.trim())?.[1]
-      : undefined;
-    for (const bucket of group.buckets) {
-      const id = bucket?.bucketId;
-      const fraction = bucket?.remainingFraction;
-      if (typeof id !== "string" || typeof fraction !== "number" ||
-          !Number.isFinite(fraction) || fraction < 0 || fraction > 1) continue;
-      const pool = ANTIGRAVITY_QUOTA_POOLS.find((p) => p.windows.some((window) => window.id === id));
-      const window = pool?.windows.find((window) => window.id === id);
-      if (!pool || !window) continue;
-      buckets.set(id, {
+/**
+ * One meter per `command.data.groups[].buckets[]`, scoped to its group. `null`
+ * for a reply of another shape; `[]` for a well-formed one with no buckets.
+ * A bucket with no `remaining_fraction` is left out rather than guessed: how
+ * `agy` writes an exhausted window has not been observed.
+ */
+function parseUsage(stdout: string): QuotaMeter[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  const root = record(parsed);
+  if (!root || (root.status !== undefined && root.status !== "SUCCESS")) return null;
+  const groups = record(record(root.command)?.data)?.groups;
+  if (!Array.isArray(groups)) return null;
+
+  const meters: QuotaMeter[] = [];
+  const seen = new Set<string>();
+  let buckets = 0;
+  for (const rawGroup of groups) {
+    const group = record(rawGroup);
+    if (!group || !Array.isArray(group.buckets)) continue;
+    const scope = typeof group.name === "string" ? sanitizeCliLabel(group.name) : "";
+    for (const rawBucket of group.buckets) {
+      buckets++;
+      const bucket = record(rawBucket);
+      if (!bucket) continue;
+      const id = typeof bucket.id === "string" ? sanitizeCliLabel(bucket.id) : "";
+      const remaining = bucket.remaining_fraction;
+      if (!id || seen.has(id) || typeof remaining !== "number" || !Number.isFinite(remaining)) continue;
+      seen.add(id);
+
+      const window = typeof bucket.window === "string" ? bucket.window : "";
+      // `agy` names a bucket for what is left ("Weekly Limit Remaining");
+      // the meter shows what is used.
+      const named = typeof bucket.name === "string"
+        ? sanitizeCliLabel(bucket.name).replace(/\s+Remaining$/i, "")
+        : "";
+      // An untouched window reports the epoch as its reset: there is none.
+      const reset = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : NaN;
+      meters.push({
         id,
-        label: window.label,
-        scope: pool.label,
-        ...(scopeModels ? { scopeModels } : {}),
-        // Keep positive headroom below 100 even with floating-point cancellation.
-        usedPercent: fraction === 0 ? 100 : Math.min(99.999999, (1 - fraction) * 100),
-        resetsAtMs: parseExpiry(bucket.resetTime),
+        label: WINDOW_LABELS[window] ?? (named || id),
+        usedPercent: Math.round((1 - Math.min(1, Math.max(0, remaining))) * 100),
+        resetsAtMs: reset > 0 ? reset : null,
+        ...(scope ? { scope } : {}),
       });
     }
   }
-  return ANTIGRAVITY_QUOTA_POOLS.flatMap((pool) =>
-    pool.windows.flatMap(({ id }) => {
-      const meter = buckets.get(id);
-      return meter ? [meter] : [];
-    }),
-  );
+  return buckets > 0 && meters.length === 0 ? null : meters;
 }
 
-export async function fetchAntigravityQuota(harness: Harness, cliVersion?: string | null): Promise<HarnessQuota> {
-  const fetchedAtMs = Date.now();
-  const base = { harnessId: harness.id, kind: harness.kind, planType: null, source: "api" as const, fetchedAtMs };
-  const token = await resolveAntigravityToken(harness);
-  if (!token) {
-    return { ...base, status: "unavailable", meters: [], reason: "No Antigravity login found (run agy and sign in)" };
-  }
-  if (token.expiresAtMs !== null && token.expiresAtMs <= fetchedAtMs) {
-    return { ...base, status: "unavailable", meters: [], reason: EXPIRED_REASON };
-  }
-  const version = cliVersion ? parseCliVersion(cliVersion) : null;
-  const userAgent = version ? `antigravity/cli/${version.major}.${version.minor}.${version.patch}` : "antigravity/cli";
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  try {
-    const res = await fetch(ENDPOINT, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${token.accessToken}`,
-        "content-type": "application/json",
-        "user-agent": userAgent,
-      },
-      body: "{}",
-      signal: controller.signal,
-    });
-    if (res.status === 401) return { ...base, status: "unavailable", meters: [], reason: EXPIRED_REASON };
-    if (!res.ok) return { ...base, status: "error", meters: [], reason: `Cloud Code answered HTTP ${res.status}` };
-    const meters = parseAntigravityQuotaSummary(await res.json().catch(() => null));
-    return {
-      ...base,
-      status: meters.length > 0 ? "ok" : "unavailable",
-      meters,
-      reason: meters.length > 0 ? null : "Antigravity reported no quota windows",
-    };
-  } catch (err) {
-    const reason = controller.signal.aborted ? "Cloud Code request timed out" : err instanceof Error ? err.message : String(err);
-    return { ...base, status: "error", meters: [], reason };
-  } finally {
-    clearTimeout(timeoutId);
-  }
-}
+export const __testing = {
+  /** `null` restores the 20 s budget. */
+  setTimeoutMs(ms: number | null): void {
+    timeoutMs = ms ?? DEFAULT_TIMEOUT_MS;
+  },
+  reset(): void {
+    timeoutMs = DEFAULT_TIMEOUT_MS;
+    tiers.clear();
+    inFlight.clear();
+  },
+};

@@ -13,11 +13,26 @@
 // pass accepts it.
 //
 // Idempotent: skips when the built exe is newer than both sources AND was
-// signed with the identity we'd use now (mirrors fetch-tmux.ts).
+// signed with the identity we'd use now (mirrors build-disclaim.ts).
 
 import { existsSync, statSync } from "node:fs";
 import { mkdir, writeFile, readFile, copyFile, rm } from "node:fs/promises";
 import path from "node:path";
+
+if (process.platform === "win32") {
+  // Windows' WinRT-toast helper is bundled as a TS string inside the Bun main
+  // bundle (src/bun/windows-notifier-script.ts) and run with
+  // `powershell -EncodedCommand`; there is no `.ps1` file to vendor or sign.
+  // See notifier.ts.
+  console.log("[build-notifier] Windows notifier is inlined in the Bun bundle — nothing to vendor");
+  process.exit(0);
+}
+if (process.platform !== "darwin") {
+  // Linux has no native notification helper; Electrobun's plain notification
+  // is the fallback (see src/bun/notifier.ts).
+  console.log("[build-notifier] non-darwin host — skipping the macOS notifier bundle");
+  process.exit(0);
+}
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const SRC = path.join(REPO_ROOT, "native", "notifier", "notifier.swift");
@@ -51,7 +66,7 @@ async function run(cmd: string[], opts: { silent?: boolean } = {}): Promise<stri
 
 async function main() {
   if (process.platform !== "darwin") {
-    // Same reasoning as fetch-tmux.ts: electrobun's dev watcher fs.watch()es
+    // Same reasoning as build-disclaim.ts: electrobun's dev watcher fs.watch()es
     // every `copy` source dir (including vendor/notifier) unconditionally,
     // so a missing dir crashes `bun run dev` with ENOENT on non-macOS.
     await mkdir(OUT_DIR, { recursive: true });

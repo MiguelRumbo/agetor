@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterAll } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,10 +13,9 @@ import type { Task } from "../shared/types.ts";
 // db.ts captures AGETOR_DATA_DIR at first import — set before any import of
 // ./db.ts or ./orchestrator.ts (same convention as orchestrator-cursor-plan.test.ts).
 process.env.AGETOR_DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-claude-plan-"));
-// Drive claude through the in-process fake (no tmux, no real CLI).
+// Drive claude through the in-process fake (no real CLI).
 process.env.AGETOR_CLAUDE_DRIVER = "fake";
 process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
-process.env.AGETOR_TMUX_BIN = "/bin/echo"; // tmux probe in agent-status passes
 process.env.AGETOR_CLAUDE_ARGS = "";
 // Unique port, distinct from every other *.test.ts file's AGETOR_API_PORT.
 process.env.AGETOR_API_PORT = "4518";
@@ -27,7 +31,7 @@ let tasks: typeof import("./db.ts").tasks;
 let db: typeof import("./db.ts").db;
 let runs: typeof import("./db.ts").runs;
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   ({ createTask, startTask, __dispatchChunkForTest } = await import("./orchestrator.ts"));
   ({ tasks, db, runs } = await import("./db.ts"));
   const { startApiServer, API_TOKEN } = await import("./server.ts");
@@ -35,7 +39,7 @@ beforeAll(async () => {
   token = API_TOKEN;
 });
 
-afterAll(() => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
   server?.stop?.();
 });
 
@@ -95,11 +99,11 @@ function toolResult(toolUseId: string, content: string): string {
 
 // --- Claude plan history: ExitPlanMode lifecycle ----------------------------
 
-test("ExitPlanMode tool_use lands a pending plan on the task", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("ExitPlanMode tool_use lands a pending plan on the task", async () => {
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
 
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
@@ -120,18 +124,18 @@ test("ExitPlanMode tool_use lands a pending plan on the task", async () => {
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("plain approval tool_result resolves the plan to approved, no edited content", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("plain approval tool_result resolves the plan to approved, no edited content", async () => {
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
 
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
     "tool_use",
     toolUse("toolu_01", "ExitPlanMode", { plan: "# Plan", allowedPrompts: [] }),
   );
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
@@ -151,18 +155,18 @@ test("plain approval tool_result resolves the plan to approved, no edited conten
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("approval tool_result with the edited-plan marker stores the edited content and approvedEdited=true", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("approval tool_result with the edited-plan marker stores the edited content and approvedEdited=true", async () => {
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
 
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
     "tool_use",
     toolUse("toolu_01", "ExitPlanMode", { plan: "# Original Plan\n\n- step one", allowedPrompts: [] }),
   );
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
@@ -186,18 +190,18 @@ test("approval tool_result with the edited-plan marker stores the edited content
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("a non-approval tool_result (rejection/interrupt) resolves the plan to rejected", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a non-approval tool_result (rejection/interrupt) resolves the plan to rejected", async () => {
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
 
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
     "tool_use",
     toolUse("toolu_01", "ExitPlanMode", { plan: "# Plan", allowedPrompts: [] }),
   );
-  __dispatchChunkForTest(runId, id, "claude-code", "tool_result", toolResult("toolu_01", "The user rejected your plan."));
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_result", toolResult("toolu_01", "The user rejected your plan."));
 
   const task = tasks.get(id)!;
   const plan = task.plans[0]!;
@@ -208,12 +212,12 @@ test("a non-approval tool_result (rejection/interrupt) resolves the plan to reje
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("a second ExitPlanMode supersedes a still-pending first plan", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a second ExitPlanMode supersedes a still-pending first plan", async () => {
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
 
-  __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_01", "ExitPlanMode", { plan: "plan one" }));
-  __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_02", "ExitPlanMode", { plan: "plan two" }));
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_01", "ExitPlanMode", { plan: "plan one" }));
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_02", "ExitPlanMode", { plan: "plan two" }));
 
   const task = tasks.get(id)!;
   expect(task.plans.length).toBe(2);
@@ -225,11 +229,11 @@ test("a second ExitPlanMode supersedes a still-pending first plan", async () => 
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("plan detection is scoped to claude-code — a cursor-kind chunk with the same shape is ignored", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("plan detection is scoped to claude-code — a cursor-kind chunk with the same shape is ignored", async () => {
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
 
-  __dispatchChunkForTest(runId, id, "cursor", "tool_use", toolUse("toolu_01", "ExitPlanMode", { plan: "should be ignored" }));
+  await __dispatchChunkForTest(runId, id, "cursor", "tool_use", toolUse("toolu_01", "ExitPlanMode", { plan: "should be ignored" }));
 
   const task = tasks.get(id)!;
   expect(task.plans.length).toBe(0);
@@ -240,40 +244,40 @@ test("plan detection is scoped to claude-code — a cursor-kind chunk with the s
 
 // --- Board todo-progress summary --------------------------------------------
 
-test("TaskCreate + TaskUpdate chunk sequence lands the right todo_progress summary", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("TaskCreate + TaskUpdate chunk sequence lands the right todo_progress summary", async () => {
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
 
   expect(tasks.get(id)!.todoProgress).toBeNull();
 
   // 2x TaskCreate, with tool_results carrying the task numbers.
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
     "tool_use",
     toolUse("toolu_c1", "TaskCreate", { subject: "Write the plan", description: "…", activeForm: "Writing the plan" }),
   );
-  __dispatchChunkForTest(runId, id, "claude-code", "tool_result", toolResult("toolu_c1", "Task #1 created successfully: Write the plan"));
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_result", toolResult("toolu_c1", "Task #1 created successfully: Write the plan"));
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
     "tool_use",
     toolUse("toolu_c2", "TaskCreate", { subject: "Implement it", description: "…", activeForm: "Implementing" }),
   );
-  __dispatchChunkForTest(runId, id, "claude-code", "tool_result", toolResult("toolu_c2", "Task #2 created successfully: Implement it"));
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_result", toolResult("toolu_c2", "Task #2 created successfully: Implement it"));
 
   let summary = tasks.get(id)!.todoProgress;
   expect(summary).toEqual({ completed: 0, total: 2 });
 
   // TaskUpdate → in_progress on task 1 — total/completed unchanged.
-  __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_u1", "TaskUpdate", { taskId: "1", status: "in_progress" }));
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_u1", "TaskUpdate", { taskId: "1", status: "in_progress" }));
   summary = tasks.get(id)!.todoProgress;
   expect(summary).toEqual({ completed: 0, total: 2 });
 
   // TaskUpdate → completed on task 1 — completed increments.
-  __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_u2", "TaskUpdate", { taskId: "1", status: "completed" }));
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_u2", "TaskUpdate", { taskId: "1", status: "completed" }));
   summary = tasks.get(id)!.todoProgress;
   expect(summary).toEqual({ completed: 1, total: 2 });
 
@@ -281,7 +285,7 @@ test("TaskCreate + TaskUpdate chunk sequence lands the right todo_progress summa
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("todo_progress derivation works for a non-claude agent kind too (chunks are generic)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("todo_progress derivation works for a non-claude agent kind too (chunks are generic)", async () => {
   // Board summary derivation is not gated on agent kind — only claude plan
   // history is. Use a claude-kind task purely as a convenient way to get a
   // real run row (the fake driver requires it), but dispatch the chunk
@@ -290,7 +294,7 @@ test("todo_progress derivation works for a non-claude agent kind too (chunks are
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
 
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "codex",
@@ -305,18 +309,18 @@ test("todo_progress derivation works for a non-claude agent kind too (chunks are
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("an unrelated chunk (no todo-family marker) does not touch todo_progress", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("an unrelated chunk (no todo-family marker) does not touch todo_progress", async () => {
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
 
-  __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_1", "Read", { file_path: "/tmp/x" }));
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_1", "Read", { file_path: "/tmp/x" }));
   expect(tasks.get(id)!.todoProgress).toBeNull();
 
   await settle();
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("TaskUpdate by a claude-assigned (out-of-sequence) task number resolves correctly through the server path", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("TaskUpdate by a claude-assigned (out-of-sequence) task number resolves correctly through the server path", async () => {
   // Regression for: tool_result rows never survived the `todoRelevantEventsForTask`
   // LIKE filter, so the server-side derivation only ever saw the tool_use
   // side and silently fell back to sequential numbering — diverging from the
@@ -328,18 +332,18 @@ test("TaskUpdate by a claude-assigned (out-of-sequence) task number resolves cor
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
 
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
     "tool_use",
     toolUse("toolu_c1", "TaskCreate", { subject: "Out-of-sequence task", activeForm: "Working" }),
   );
-  __dispatchChunkForTest(runId, id, "claude-code", "tool_result", toolResult("toolu_c1", "Task #2 created successfully: Out-of-sequence task"));
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_result", toolResult("toolu_c1", "Task #2 created successfully: Out-of-sequence task"));
 
   // TaskUpdate addresses task "2" — the claude-assigned number, not the
   // sequential-fallback number (which would have been "1").
-  __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_u1", "TaskUpdate", { taskId: "2", status: "completed" }));
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_u1", "TaskUpdate", { taskId: "2", status: "completed" }));
 
   const summary = tasks.get(id)!.todoProgress;
   expect(summary).toEqual({ completed: 1, total: 1 });
@@ -348,14 +352,14 @@ test("TaskUpdate by a claude-assigned (out-of-sequence) task number resolves cor
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("a second run whose TaskCreate numbering restarts at 1 resets the board summary — no stale tail from the prior run", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a second run whose TaskCreate numbering restarts at 1 resets the board summary — no stale tail from the prior run", async () => {
   const { id } = await newClaudeTask();
   const runId1 = await startAndGetRunId(id);
 
-  __dispatchChunkForTest(runId1, id, "claude-code", "tool_use", toolUse("toolu_c1", "TaskCreate", { subject: "Run1 A", activeForm: "A" }));
-  __dispatchChunkForTest(runId1, id, "claude-code", "tool_result", toolResult("toolu_c1", "Task #1 created successfully: Run1 A"));
-  __dispatchChunkForTest(runId1, id, "claude-code", "tool_use", toolUse("toolu_c2", "TaskCreate", { subject: "Run1 B", activeForm: "B" }));
-  __dispatchChunkForTest(runId1, id, "claude-code", "tool_result", toolResult("toolu_c2", "Task #2 created successfully: Run1 B"));
+  await __dispatchChunkForTest(runId1, id, "claude-code", "tool_use", toolUse("toolu_c1", "TaskCreate", { subject: "Run1 A", activeForm: "A" }));
+  await __dispatchChunkForTest(runId1, id, "claude-code", "tool_result", toolResult("toolu_c1", "Task #1 created successfully: Run1 A"));
+  await __dispatchChunkForTest(runId1, id, "claude-code", "tool_use", toolUse("toolu_c2", "TaskCreate", { subject: "Run1 B", activeForm: "B" }));
+  await __dispatchChunkForTest(runId1, id, "claude-code", "tool_result", toolResult("toolu_c2", "Task #2 created successfully: Run1 B"));
 
   expect(tasks.get(id)!.todoProgress).toEqual({ completed: 0, total: 2 });
 
@@ -377,8 +381,8 @@ test("a second run whose TaskCreate numbering restarts at 1 resets the board sum
     cursorSessionId: null,
     geminiSessionId: null, fxSessionId: null,
   });
-  __dispatchChunkForTest(runId2, id, "claude-code", "tool_use", toolUse("toolu_c3", "TaskCreate", { subject: "Run2 A", activeForm: "A" }));
-  __dispatchChunkForTest(runId2, id, "claude-code", "tool_result", toolResult("toolu_c3", "Task #1 created successfully: Run2 A"));
+  await __dispatchChunkForTest(runId2, id, "claude-code", "tool_use", toolUse("toolu_c3", "TaskCreate", { subject: "Run2 A", activeForm: "A" }));
+  await __dispatchChunkForTest(runId2, id, "claude-code", "tool_result", toolResult("toolu_c3", "Task #1 created successfully: Run2 A"));
 
   // The restart is detected from the NUMBERING (result-derived #1 collides
   // with the dead session's #1 under different content) — without it, run 1's
@@ -389,15 +393,15 @@ test("a second run whose TaskCreate numbering restarts at 1 resets the board sum
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("a follow-up run that ADDS a task continues the session's numbering — board summary extends, never resets", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a follow-up run that ADDS a task continues the session's numbering — board summary extends, never resets", async () => {
   const { id } = await newClaudeTask();
   const runId1 = await startAndGetRunId(id);
 
-  __dispatchChunkForTest(runId1, id, "claude-code", "tool_use", toolUse("toolu_c1", "TaskCreate", { subject: "Turn1 A", activeForm: "A" }));
-  __dispatchChunkForTest(runId1, id, "claude-code", "tool_result", toolResult("toolu_c1", "Task #1 created successfully: Turn1 A"));
-  __dispatchChunkForTest(runId1, id, "claude-code", "tool_use", toolUse("toolu_c2", "TaskCreate", { subject: "Turn1 B", activeForm: "B" }));
-  __dispatchChunkForTest(runId1, id, "claude-code", "tool_result", toolResult("toolu_c2", "Task #2 created successfully: Turn1 B"));
-  __dispatchChunkForTest(runId1, id, "claude-code", "tool_use", toolUse("toolu_u1", "TaskUpdate", { taskId: "1", status: "completed" }));
+  await __dispatchChunkForTest(runId1, id, "claude-code", "tool_use", toolUse("toolu_c1", "TaskCreate", { subject: "Turn1 A", activeForm: "A" }));
+  await __dispatchChunkForTest(runId1, id, "claude-code", "tool_result", toolResult("toolu_c1", "Task #1 created successfully: Turn1 A"));
+  await __dispatchChunkForTest(runId1, id, "claude-code", "tool_use", toolUse("toolu_c2", "TaskCreate", { subject: "Turn1 B", activeForm: "B" }));
+  await __dispatchChunkForTest(runId1, id, "claude-code", "tool_result", toolResult("toolu_c2", "Task #2 created successfully: Turn1 B"));
+  await __dispatchChunkForTest(runId1, id, "claude-code", "tool_use", toolUse("toolu_u1", "TaskUpdate", { taskId: "1", status: "completed" }));
 
   expect(tasks.get(id)!.todoProgress).toEqual({ completed: 1, total: 2 });
 
@@ -419,8 +423,8 @@ test("a follow-up run that ADDS a task continues the session's numbering — boa
     cursorSessionId: null,
     geminiSessionId: null, fxSessionId: null,
   });
-  __dispatchChunkForTest(runId2, id, "claude-code", "tool_use", toolUse("toolu_c3", "TaskCreate", { subject: "Turn2 C", activeForm: "C" }));
-  __dispatchChunkForTest(runId2, id, "claude-code", "tool_result", toolResult("toolu_c3", "Task #3 created successfully: Turn2 C"));
+  await __dispatchChunkForTest(runId2, id, "claude-code", "tool_use", toolUse("toolu_c3", "TaskCreate", { subject: "Turn2 C", activeForm: "C" }));
+  await __dispatchChunkForTest(runId2, id, "claude-code", "tool_result", toolResult("toolu_c3", "Task #3 created successfully: Turn2 C"));
 
   expect(tasks.get(id)!.todoProgress).toEqual({ completed: 1, total: 3 });
 
@@ -428,7 +432,72 @@ test("a follow-up run that ADDS a task continues the session's numbering — boa
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("an assistant chunk quoting ExitPlanMode/TaskCreate/TaskUpdate in prose does not trip todo/plan detection", async () => {
+// The summary reads only the todo rows saved since its last read
+// (todo-rows-cache.ts). These are the cases where that must not show.
+test.skipIf(AGETOR_WINDOWS_SKIP)("a todo row that only becomes one when it is rewritten in place is in the next summary", async () => {
+  const { opencodeTurnHooksFor } = await import("./orchestrator-opencode-server.ts");
+  const { id } = await newClaudeTask();
+  const runId = await startAndGetRunId(id);
+  // Saved under a generic name, then a todo list is kept for something else: the entry's last id is past the first row.
+  runs.appendEvent(runId, "tool_use", toolUse("call_1", "tool", {}), "line-late-name");
+  await __dispatchChunkForTest(runId, id, "opencode", "tool_use", toolUse("call_2", "TaskCreate", { subject: "a", activeForm: "a" }));
+  expect(tasks.get(id)!.todoProgress).toEqual({ completed: 0, total: 1 });
+
+  opencodeTurnHooksFor("opencode", runId, id, "spawn").onReplace("line-late-name", toolUse("call_1", "TaskCreate", { subject: "b", activeForm: "b" }));
+  await settle();
+  await __dispatchChunkForTest(runId, id, "opencode", "tool_use", toolUse("call_3", "TaskCreate", { subject: "c", activeForm: "c" }));
+  expect(tasks.get(id)!.todoProgress).toEqual({ completed: 0, total: 3 });
+
+  await settle();
+  db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("a todo row rewritten while the summary's own read is in flight is in that summary", async () => {
+  const { forgetTodoRows } = await import("./todo-rows-cache.ts");
+  const { id } = await newClaudeTask();
+  const runId = await startAndGetRunId(id);
+  runs.appendEvent(runId, "tool_use", toolUse("call_1", "tool", {}), "line-late-name");
+  await __dispatchChunkForTest(runId, id, "opencode", "tool_use", toolUse("call_2", "TaskCreate", { subject: "a", activeForm: "a" }));
+  const real = runs.todoRelevantEventsForTask;
+  let raced = 0;
+  runs.todoRelevantEventsForTask = (taskId, afterId) => {
+    if (taskId === id && afterId && raced++ === 0) {
+      // Made before this read; its reply (which drops the cached rows) comes first.
+      runs.replaceMainEventDataByLineUuid(runId, "line-late-name", toolUse("call_1", "TaskCreate", { subject: "b", activeForm: "b" }));
+      forgetTodoRows(id);
+    }
+    return real(taskId, afterId);
+  };
+  try {
+    await __dispatchChunkForTest(runId, id, "opencode", "tool_use", toolUse("call_3", "TaskCreate", { subject: "c", activeForm: "c" }));
+  } finally {
+    runs.todoRelevantEventsForTask = real;
+  }
+  expect(raced).toBe(1);
+  expect(tasks.get(id)!.todoProgress).toEqual({ completed: 0, total: 3 });
+
+  await settle();
+  db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("a task whose rows were dropped to make room is summarized from all of them again", async () => {
+  const { forgetTodoRows, hasTodoRows, todoRowsEntry, TODO_ROWS_CACHE_MAX } = await import("./todo-rows-cache.ts");
+  const { id } = await newClaudeTask();
+  const runId = await startAndGetRunId(id);
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_1", "TaskCreate", { subject: "a", activeForm: "a" }));
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_2", "TaskCreate", { subject: "b", activeForm: "b" }));
+  const others = Array.from({ length: TODO_ROWS_CACHE_MAX }, (_, i) => `todo-evict-${i}`);
+  for (const other of others) todoRowsEntry(other);
+  expect(hasTodoRows(id)).toBe(false);
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_3", "TaskUpdate", { taskId: "1", status: "completed" }));
+  expect(tasks.get(id)!.todoProgress).toEqual({ completed: 1, total: 2 });
+  for (const other of others) forgetTodoRows(other);
+
+  await settle();
+  db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("an assistant chunk quoting ExitPlanMode/TaskCreate/TaskUpdate in prose does not trip todo/plan detection", async () => {
   // Pre-filter behavior: the hot-path markers must match the serialized
   // envelope form ("name":"ExitPlanMode" / "name":"TaskCreate" / …), not a
   // bare tool-name substring — agetor dogfoods itself, so a chunk that
@@ -437,7 +506,7 @@ test("an assistant chunk quoting ExitPlanMode/TaskCreate/TaskUpdate in prose doe
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
 
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
@@ -452,7 +521,7 @@ test("an assistant chunk quoting ExitPlanMode/TaskCreate/TaskUpdate in prose doe
   // substring without the envelope form (defensive — real claude output
   // always uses the envelope form, but the pre-filter must not be fooled by
   // a loose substring match either).
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
@@ -465,7 +534,7 @@ test("an assistant chunk quoting ExitPlanMode/TaskCreate/TaskUpdate in prose doe
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("a tool_result quoting 'created successfully' does not affect claude plan tracking when no plan is pending", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a tool_result quoting 'created successfully' does not affect claude plan tracking when no plan is pending", async () => {
   // Finding-5 pre-filter: maybeTrackClaudePlan's tool_result short-circuit
   // (task has no pending plan) must not be broken by this chunk also being
   // eligible for the todo-progress pre-filter — the two detectors are
@@ -473,7 +542,7 @@ test("a tool_result quoting 'created successfully' does not affect claude plan t
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
 
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
@@ -489,7 +558,7 @@ test("a tool_result quoting 'created successfully' does not affect claude plan t
 
 // --- parseTodoProgress bounds (db.ts) ---------------------------------------
 
-test("parseTodoProgress rejects out-of-bounds/malformed todo_progress JSON, falls back to null", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("parseTodoProgress rejects out-of-bounds/malformed todo_progress JSON, falls back to null", async () => {
   const { id } = await newClaudeTask();
 
   const invalidCases = [
@@ -517,19 +586,19 @@ test("parseTodoProgress rejects out-of-bounds/malformed todo_progress JSON, fall
 
 // --- PATCH allow-list excludes both server-managed columns ------------------
 
-test("PATCH /tasks/:id cannot set plans or todoProgress — both stay server-managed", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("PATCH /tasks/:id cannot set plans or todoProgress — both stay server-managed", async () => {
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
 
-  __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_01", "ExitPlanMode", { plan: "# Plan" }));
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_01", "ExitPlanMode", { plan: "# Plan" }));
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
     "tool_use",
     toolUse("toolu_c1", "TaskCreate", { subject: "A task", activeForm: "Doing a task" }),
   );
-  __dispatchChunkForTest(runId, id, "claude-code", "tool_result", toolResult("toolu_c1", "Task #1 created successfully: A task"));
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_result", toolResult("toolu_c1", "Task #1 created successfully: A task"));
 
   const before = tasks.get(id)!;
   expect(before.plans.length).toBe(1);
@@ -551,4 +620,30 @@ test("PATCH /tasks/:id cannot set plans or todoProgress — both stay server-man
 
   await settle();
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("maybeTrackClaudePlan caches no-pending-plan state across tool_result chunks and only hits tasks.get once", async () => {
+  const { spyOn } = await import("bun:test");
+  const { getDbRpc } = await import("./db-rpc.ts");
+  const { id } = await newClaudeTask();
+  const runId = await startAndGetRunId(id);
+  const rpc = getDbRpc();
+  let taskGetCalls = 0;
+  const realCall = rpc.call.bind(rpc);
+  const spy = spyOn(rpc, "call").mockImplementation(((m: string, meth: string, a: unknown[]) => {
+    if (m === "tasks" && meth === "get") taskGetCalls++;
+    return realCall(m, meth, a);
+  }) as never);
+  try {
+    for (let i = 0; i < 6; i++) {
+      await __dispatchChunkForTest(runId, id, "claude-code", "tool_result", toolResult(`toolu_read_${i}`, `file contents ${i}`));
+    }
+    // Only the very first tool_result checks tasks.get to warm the per-task
+    // cache; the remaining 5 short-circuit in memory with 0 DB worker hops.
+    expect(taskGetCalls).toBe(1);
+  } finally {
+    spy.mockRestore();
+    await settle();
+    db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
+  }
 });

@@ -1,8 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Dispatch, ReactNode, RefObject, SetStateAction } from "react";
 import { api, type AvailableCommand, type AvailableExtension } from "@/lib/api";
 import { mergeAgentCapabilities } from "@/lib/agent-capabilities";
+import { useClaudeExtVersion } from "@/lib/claude-ext-store";
 import { Textarea } from "@/components/ui/textarea";
+import type { DictateProp } from "../dictation/DictationMic.tsx";
+import { FieldLabel } from "@/components/ui/field";
 import { cn } from "@/lib/utils";
 import type { SavedPrompt, TaskReference } from "../../../shared/types.ts";
 import {
@@ -29,12 +32,87 @@ import {
 } from "@/lib/use-project-files";
 import { mapWithConcurrency } from "@/lib/map-with-concurrency";
 import { spliceAtSelection, readCaret, restoreCaret } from "@/lib/textarea-insert";
-import { unresolvedAtTokens, isSafeClientRelPath, isListedPath } from "@/lib/at-highlight";
+import { unresolvedAtTokens, isSafeClientRelPath, isListedPath, isHandleLikeAtToken } from "@/lib/at-highlight";
 import { multiScopeStatTargets } from "@/lib/at-scope-targets";
+import { findAtTokens } from "../../../shared/at-refs.ts";
+import { t } from "@/lib/i18n";
 
 /** Stable empty set so clearing the on-disk override doesn't churn state
  *  identity (and thus the warning memo) on every effect pass. */
 const EMPTY_PATH_SET: ReadonlySet<string> = new Set();
+
+// ---------------------------------------------------------------------------
+// Voice dictation (docs/plans/agetor-whisper.md T10, D10)
+// ---------------------------------------------------------------------------
+
+/** How many expected words a composer hands the dictation engine (the server keeps at most 100 in all). */
+export const DICTATION_PROJECT_WORDS_MAX = 40;
+
+/** A hash, a commit sha or a worktree id: never a word anyone says, so never worth priming the model with. */
+const OPAQUE_WORD = /^(?:[0-9a-f]{7,40}|[0-9a-f-]{16,})$/i;
+
+/** The last path segment of `p`, without trailing slashes. */
+function lastSegment(p: string): string {
+  const trimmed = p.replace(/[/\\]+$/, "");
+  const i = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  return i >= 0 ? trimmed.slice(i + 1) : trimmed;
+}
+
+/**
+ * The project's names for the dictation engine's expected words (D10):
+ * trimmed, deduplicated, at most 60 characters each, at most
+ * `DICTATION_PROJECT_WORDS_MAX` in all. Best effort: an opaque id (a sha, a
+ * worktree uuid), `HEAD` and empty values are dropped. Callers pass repository
+ * names, branch names and anything else the form knows.
+ */
+export function dictationProjectWords(candidates: ReadonlyArray<string | null | undefined>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of candidates) {
+    const word = (raw ?? "").trim();
+    if (!word || word.length > 60 || word === "HEAD" || OPAQUE_WORD.test(word) || seen.has(word)) continue;
+    seen.add(word);
+    out.push(word);
+    if (out.length >= DICTATION_PROJECT_WORDS_MAX) break;
+  }
+  return out;
+}
+
+/** The basename of a directory path, as a project word candidate. */
+export function projectNameOf(dir: string | null | undefined): string {
+  return dir ? lastSegment(dir) : "";
+}
+
+/** File and folder basenames of the `@` tokens in `text`, in order of appearance. Handles like `@octocat` are not files. */
+function atTokenWords(text: string): string[] {
+  if (!text.includes("@")) return [];
+  const words: string[] = [];
+  for (const t of findAtTokens(text)) {
+    const path = t.path.replace(/\/+$/, "");
+    if (!path || isHandleLikeAtToken(path)) continue;
+    words.push(lastSegment(path));
+    if (words.length >= DICTATION_PROJECT_WORDS_MAX) break;
+  }
+  return words;
+}
+
+/**
+ * The dictation options a composer takes, forwarded to its textarea's
+ * `dictate` (`DictateOptions` without `kind`, which is always `"prose"`).
+ * Every field is optional, and the composer already adds the repository and
+ * branch names of its `fileScope` / `fileScopes` and the basenames of the
+ * `@` tokens in its text to `projectWords`.
+ */
+export interface PromptComposerDictation {
+  /** The task whose draft this composer edits (RunPanel's send box). */
+  taskId?: string;
+  /** A `registerSink` id, for a composer that can vanish while dictating (New Task's prompt). */
+  sinkId?: string;
+  /** The task's title, read when recording starts, for the "added to <title>'s draft" notice. */
+  taskTitle?: () => string | undefined;
+  /** Extra expected words (the project's names the composer can't see). */
+  projectWords?: string[];
+}
 
 /**
  * Shared prompt-composer block: the label row + Extensions picker, the
@@ -94,7 +172,24 @@ const EMPTY_PATH_SET: ReadonlySet<string> = new Set();
  * triggers at BOF or after whitespace/a `@`-token boundary the same way `@`
  * does — `findActiveAtQuery`'s grammar excludes `/` from ever appearing
  * inside an open `@` slice, so an `@src/` query never pops the slash menu.
+ *
+ * **Voice dictation** (docs/plans/agetor-whisper.md T10): the textarea carries
+ * the shared `dictate` prop, so a mic sits bottom-right inside the prompt box on
+ * every surface that uses this composer. `dictation` (below) is how a surface
+ * tunes it (`taskId`, `sinkId`, `taskTitle`, `projectWords`) or switches it off
+ * (`null`); it is never `undefined` on the textarea, because toggling `dictate`
+ * between `undefined` and a value remounts the field. A dictated `Textarea`
+ * sits in a `relative` wrapper `div`, directly inside the `relative` block this
+ * file renders, so `AtHighlightBackdrop` (absolute `inset-0` of that block)
+ * still overlays the textarea exactly, and both popovers still anchor to the
+ * block. The mic adds `pr-10` to the textarea only while it shows, and the
+ * backdrop mirrors the textarea's computed padding, so wrapped text and the
+ * highlight marks keep lining up. Layout classes for the wrapper go in
+ * `textareaWrapperClassName`; the field keeps `textareaClassName`.
  */
+
+/** Several changes of the Claude extensions come together (an action's end and its event); one read is enough for them. */
+const CAPABILITIES_REFRESH_DELAY_MS = 300;
 
 /**
  * Fetches the `/` autocomplete commands and Extensions-picker entries
@@ -121,15 +216,28 @@ const EMPTY_PATH_SET: ReadonlySet<string> = new Set();
  * `opts.awaitReady` gates a multi-repository discovery (one request per
  * repository) on the caller's event stream — see
  * {@link discoverAgentCapabilities}. A single scope never waits.
+ *
+ * `opts.task` is the id of a Claude task with several repositories: its
+ * session runs at the task's workspace root, which the core looks up and
+ * reads with each repository. `opts.multiRepo` says the same of a launch with
+ * several repositories, which has no task yet.
+ *
+ * The lists belong to what they were read for (agent, task, folders, one
+ * repository or several): another one's are not shown while its own are read.
+ *
+ * The lists are read again when the Claude extensions changed
+ * (`useClaudeExtVersion`): a server, plugin or skill was added, removed or
+ * switched. The old ones stay until then, also when that read fails.
  */
 export function useAgentCapabilities(
   agent: string,
   scope: FileScope | FileScope[] | null | undefined,
-  opts?: { enabled?: boolean; awaitReady?: (() => Promise<void>) | null },
+  opts?: { enabled?: boolean; awaitReady?: (() => Promise<void>) | null; task?: string | null; multiRepo?: boolean },
 ): { commands: AvailableCommand[]; extensions: AvailableExtension[] } {
   const enabled = opts?.enabled ?? true;
-  const [commands, setCommands] = useState<AvailableCommand[]>([]);
-  const [extensions, setExtensions] = useState<AvailableExtension[]>([]);
+  const task = opts?.task ?? null;
+  const multiRepo = opts?.multiRepo ?? false;
+  const [read, setRead] = useState<AgentCapabilities>(NO_CAPABILITIES);
   // A fresh closure every parent render in RunPanel (it binds the task id);
   // read through a ref so it never re-arms the effect below.
   const awaitReadyRef = useRef(opts?.awaitReady ?? null);
@@ -139,28 +247,49 @@ export function useAgentCapabilities(
   // there would find nothing from any selected repository.
   const scopes: FileScope[] = !scope ? [] : Array.isArray(scope) ? scope : [scope];
   const scopeKey = scopes.map((s) => `${s.dir}\0${s.ref ?? ""}`).join("\0");
+  const version = useClaudeExtVersion();
+  const askedRef = useRef<{ key: string; version: number } | null>(null);
+  const targets = enabled ? scopes.filter((s) => !!s.dir?.trim()) : [];
+  // What the lists are read for; null reads none.
+  const key = targets.length === 0 ? null : `${agent}\0${task ?? ""}\0${multiRepo}\0${scopeKey}`;
 
   useEffect(() => {
-    const targets = scopes.filter((s) => !!s.dir?.trim());
-    if (!enabled || targets.length === 0) { setCommands([]); setExtensions([]); return; }
+    if (key === null) { askedRef.current = null; setRead(NO_CAPABILITIES); return; }
+    const refresh = askedRef.current?.key === key && askedRef.current.version !== version;
+    askedRef.current = { key, version };
     let cancelled = false;
-    void discoverAgentCapabilities(agent, targets, {
+    const load = () => void discoverAgentCapabilities(agent, targets, {
       awaitReady: awaitReadyRef.current,
       isCurrent: () => !cancelled,
+      task,
+      multiRepo,
     }).then((merged) => {
-      if (cancelled || !merged) return;
-      setCommands(merged.commands);
-      setExtensions(merged.extensions);
+      // A read that failed leaves the lists of the same key, if there are any.
+      if (!cancelled && merged) setRead({ key, commands: merged.commands, extensions: merged.extensions });
     });
-    return () => { cancelled = true; };
-    // Deps are primitives (scopeKey aggregates dir/ref strings), not the
-    // `scope` object, so a fresh-identity scope with equal fields never
-    // refetches.
+    const timer = refresh ? setTimeout(load, CAPABILITIES_REFRESH_DELAY_MS) : null;
+    if (timer === null) load();
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+    // `key` is a string made of every input (the `scope` object is not a dep),
+    // so a fresh-identity scope with equal fields never refetches.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agent, scopeKey, enabled]);
+  }, [key, version]);
 
+  const { commands, extensions } = read.key === key ? read : NO_CAPABILITIES;
   return { commands, extensions };
 }
+
+/** Lists, and what they were read for. */
+interface AgentCapabilities {
+  key: string | null;
+  commands: AvailableCommand[];
+  extensions: AvailableExtension[];
+}
+/** One object, so a composer with no lists gets the same empty ones at every render. */
+const NO_CAPABILITIES: AgentCapabilities = { key: null, commands: [], extensions: [] };
 
 /**
  * The request half of {@link useAgentCapabilities}, kept outside the hook so
@@ -173,12 +302,18 @@ export function useAgentCapabilities(
  * discovery per repository; `isCurrent` is re-checked before each request
  * and a superseded call resolves `null` having fetched nothing more. A
  * single scope fetches at once, unchanged.
+ *
+ * A discovery that could not read any scope resolves `null` too: whether the
+ * lists shown until then stay is the hook's to decide. `partial` says that some scopes could not be read: what is not in the
+ * lists may be in theirs.
+ *
+ * `opts.task` and `opts.multiRepo` go with every request (`api.listAgentCapabilities`), and `opts.signal` ends them.
  */
 export async function discoverAgentCapabilities(
   agent: string,
   targets: readonly FileScope[],
-  opts: { awaitReady?: (() => Promise<void>) | null; isCurrent?: () => boolean } = {},
-): Promise<{ commands: AvailableCommand[]; extensions: AvailableExtension[] } | null> {
+  opts: { awaitReady?: (() => Promise<void>) | null; isCurrent?: () => boolean; task?: string | null; multiRepo?: boolean; signal?: AbortSignal } = {},
+): Promise<{ commands: AvailableCommand[]; extensions: AvailableExtension[]; partial: boolean } | null> {
   const isCurrent = opts.isCurrent ?? (() => true);
   const multi = targets.length > 1;
   if (multi && opts.awaitReady) {
@@ -193,16 +328,16 @@ export async function discoverAgentCapabilities(
     !isCurrent()
       ? Promise.resolve(null)
       : api
-        .listAgentCapabilities({ agent, workdir: s.dir.trim(), branch: s.ref?.trim() || undefined })
+        .listAgentCapabilities({ agent, workdir: s.dir.trim(), branch: s.ref?.trim() || undefined, ...(opts.task ? { task: opts.task } : {}), ...(opts.multiRepo ? { multiRepo: true } : {}), ...(opts.signal ? { signal: opts.signal } : {}) })
         .catch(() => null),
   );
   if (!isCurrent()) return null;
+  if (results.every((r) => r === null)) return null;
   // Union in scope order, first occurrence wins (a name declared in two
-  // repositories appears once). A failed scope contributes nothing; an
-  // all-failed discovery still settles to empty lists, exactly like the
-  // single-scope contract. The merge itself is the tested pure helper in
+  // repositories appears once). A failed scope contributes nothing. The
+  // merge itself is the tested pure helper in
   // `src/mainview/lib/agent-capabilities.ts`.
-  return mergeAgentCapabilities(results);
+  return { ...mergeAgentCapabilities(results), partial: results.includes(null) };
 }
 
 /**
@@ -265,6 +400,11 @@ export function usePromptCapture(opts: {
    * `reportSendCapture` → `setSendHint` behavior byte-for-byte.
    */
   onReport?: (message: string | null) => void;
+  /**
+   * Asked when a capture ends: an upload can outlive what the surface showed when it began. On false nothing is put into the
+   * text or the references, and the surface has said what became of the items.
+   */
+  mayLand?: (items: readonly CapturedItem[]) => boolean;
 }): {
   dropHint: string | null;
   clearDropHint: () => void;
@@ -302,9 +442,9 @@ export function usePromptCapture(opts: {
     error?: string;
   }) => {
     setDropHint(dropHintMessage(result, {
-      partialFolder: "Attached the files — one folder couldn't be attached; use the folder picker.",
-      allFolder: "Couldn't attach the folder — use the folder picker instead.",
-      nothingToAttach: "Nothing to attach — drag a file from Finder, or paste a screenshot.",
+      partialFolder: t("Attached the files — one folder couldn't be attached; use the folder picker."),
+      allFolder: t("Couldn't attach the folder — use the folder picker instead."),
+      nothingToAttach: t("Nothing to attach — drag a file from Finder, or paste a screenshot."),
     }));
   };
 
@@ -317,12 +457,11 @@ export function usePromptCapture(opts: {
     if (!hasFile) return;
     e.preventDefault();
     setDropHint(null);
-    const result = await captureDroppedOrPastedItems(cd, { kind: "paste" });
-    reportCapture(result);
-    applyCaptured(result.items);
+    handleResult(await captureDroppedOrPastedItems(cd, { kind: "paste" }));
   };
 
   const handleResult = (result: CaptureResult) => {
+    if (opts.mayLand?.(result.items) === false) return;
     reportCapture(result);
     applyCaptured(result.items);
   };
@@ -338,6 +477,9 @@ export function usePromptCapture(opts: {
 export interface PromptComposerProps {
   value: string;
   onChange: (next: string) => void;
+  /** A saved prompt's content is about to go into the text (called before `onChange`). A surface that tells the server the
+   *  person typed the text (`typed` / `promptTyped`) must stop saying so. */
+  onTextInserted?: () => void;
   agent: string;
   references: TaskReference[];
   onReferencesChange: (refs: TaskReference[]) => void;
@@ -433,6 +575,8 @@ export interface PromptComposerProps {
    * mount-fetches while this prop is supplied.
    */
   savedPrompts?: { savedPrompts: SavedPrompt[]; reload: () => void };
+  /** Opens the Claude extensions manager from the Extensions picker. Passed for a Claude task only. */
+  onManageExtensions?: () => void;
   rows?: number;
   placeholder?: string;
   /** `null` renders no `<label>` at all (RunPanel's send dock has none —
@@ -504,6 +648,16 @@ export interface PromptComposerProps {
    *  `"prompt-textarea"`, matching every existing consumer/e2e locator;
    *  RunPanel uses `"send-textarea"` to stay distinguishable. */
   textareaTestId?: string;
+  /** Accessible name for the textarea when `label` is `null` (no visible
+   *  `<label>`): RunPanel's send box passes "Message". */
+  textareaAriaLabel?: string;
+  /** Right-aligned cluster at the END of the toolbar row, after `actions` —
+   *  RunPanel puts its Send button here so the actions and Send share a row. */
+  toolbarEnd?: ReactNode;
+  /** `ExtensionPicker`'s variant. `"launch"` (the task-launch surfaces) puts
+   *  the label on its own row and the picker full width under it, without the
+   *  Agents group; `"toolbar"` (default) keeps both on one row (RunPanel). */
+  extensionPickerVariant?: "toolbar" | "launch";
   /**
    * External override for the hint line normally driven by
    * `activeCapture.dropHint`. `undefined` (the default) leaves that
@@ -514,11 +668,24 @@ export interface PromptComposerProps {
    */
   hint?: string | null;
   /** Extra className merged (via `cn`) onto the hint paragraph's default
-   *  `"text-[10px] text-muted-foreground"` — applies whether the rendered
+   *  `"text-3xs text-muted-foreground"` — applies whether the rendered
    *  text comes from `hint` or from `activeCapture.dropHint`. RunPanel
    *  passes `"mt-1"` so its dock's hint line keeps the same rendered class
    *  list it had before this prop existed. */
   hintClassName?: string;
+  /**
+   * The voice-dictation mic inside the prompt box. Omitted: a mic with kind
+   * `"prose"`, expected words from the composer itself (the repository and
+   * branch of `fileScope` / `fileScopes`, plus the file names of the `@`
+   * tokens typed so far). An object tunes it; `null` shows no mic (the field
+   * still keeps its wrapper, so switching never remounts the textarea). The
+   * mic is also absent while dictation is off in Settings or unsupported, and
+   * while the composer is `disabled`. See {@link PromptComposerDictation}.
+   * RunPanel passes `{ taskId, taskTitle, projectWords }` here.
+   */
+  dictation?: PromptComposerDictation | null;
+  /** Outer layout classes for the dictated textarea's wrapper `div` (`h-full`, `min-h-*`, ...): anything that sat on `textareaClassName` and sizes the box from outside. */
+  textareaWrapperClassName?: string;
 }
 
 /**
@@ -530,6 +697,7 @@ export interface PromptComposerProps {
 export function PromptComposer({
   value,
   onChange,
+  onTextInserted,
   agent,
   references,
   onReferencesChange,
@@ -543,10 +711,11 @@ export function PromptComposer({
   capture,
   capabilities,
   savedPrompts: savedPromptsProp,
+  onManageExtensions,
   rows = 6,
-  placeholder = "What should the agent do? Type / for commands, @ for files.",
-  label = "Prompt",
-  referencesLabel = "Files / Folders",
+  placeholder = t("What should the agent do? Type / for commands, @ for files."),
+  label = t("Prompt"),
+  referencesLabel = t("Files / Folders"),
   startingFolder,
   disabled,
   footer,
@@ -564,8 +733,13 @@ export function PromptComposer({
   onFocus,
   textareaClassName,
   textareaTestId = "prompt-textarea",
+  textareaAriaLabel,
+  toolbarEnd,
+  extensionPickerVariant = "toolbar",
   hint,
   hintClassName,
+  dictation,
+  textareaWrapperClassName,
 }: PromptComposerProps) {
   const internalTextareaRef = useRef<HTMLTextAreaElement>(null);
   const ref = textareaRef ?? internalTextareaRef;
@@ -578,7 +752,8 @@ export function PromptComposer({
   const internalCapabilities = useAgentCapabilities(
     agent,
     multiScopesOrNull(fileScopes) ?? fileScope ?? null,
-    { enabled: !capabilities, awaitReady },
+    // Every surface that lets this composer read starts a task; the run panel, which has one, reads for it and passes the lists.
+    { enabled: !capabilities, awaitReady, multiRepo: multiScopesOrNull(fileScopes) !== null },
   );
   const { commands, extensions } = capabilities ?? internalCapabilities;
   const internalSavedPrompts = useSavedPrompts({ enabled: !savedPromptsProp });
@@ -650,7 +825,9 @@ export function PromptComposer({
   // default classes the same way regardless of which source the text came
   // from — see that prop's doc.
   const hintText = hint !== undefined ? hint : activeCapture.dropHint;
-  const hintClass = cn("text-[10px] text-muted-foreground", hintClassName);
+  const hintClass = cn("text-3xs text-muted-foreground", hintClassName);
+  // The label row's `<label htmlFor>` points here (the textarea's id).
+  const textareaId = `prompt-composer-${useId()}`;
 
   const referencesPicker = (
     <ReferencesPicker
@@ -723,7 +900,9 @@ export function PromptComposer({
   const unlistedTokens = useMemo(() => {
     if (!hasFileScope || projectFiles.loading || projectFiles.error) return [];
     if (projectFiles.entries.length === 0) return [];
-    return unresolvedAtTokens(value, projectFiles.validPaths).filter((t) => !extensionNames.has(t.path));
+    return unresolvedAtTokens(value, projectFiles.validPaths).filter(
+      (t) => !extensionNames.has(t.path) && !isHandleLikeAtToken(t.path),
+    );
   }, [hasFileScope, projectFiles.loading, projectFiles.error, projectFiles.entries.length, projectFiles.validPaths, value, extensionNames]);
   // Paths the live-scope stat check confirmed on disk, keyed by token path
   // with any trailing "/" stripped.
@@ -946,10 +1125,10 @@ export function PromptComposer({
     });
     if (unresolved.length === 0) return null;
     const shown = unresolved.slice(0, 3).map((t) => t.raw).join(", ");
-    const extra = unresolved.length > 3 ? ` and ${unresolved.length - 3} more` : "";
+    const extra = unresolved.length > 3 ? ` ${t("and {count} more", { count: unresolved.length - 3 })}` : "";
     return unresolved.length === 1
-      ? `${shown} doesn't match a project file — it will be sent as plain text, not expanded to a path`
-      : `${unresolved.length} @ references don't match a project file (${shown}${extra}) — they'll be sent as plain text, not expanded to paths`;
+      ? t("{shown} doesn't match a project file — it will be sent as plain text, not expanded to a path", { shown })
+      : t("{count} @ references don't match a project file ({shown}) — they'll be sent as plain text, not expanded to paths", { count: unresolved.length, shown: `${shown}${extra}` });
   }, [unlistedTokens, existsOnDisk, verifiedListed, checkedMissing, projectFiles.truncated]);
 
   // Union in server-verified past-the-cap entries so a truncated scope's
@@ -962,12 +1141,41 @@ export function PromptComposer({
     [projectFiles.validPaths, verifiedEntryPaths],
   );
 
+  // Dictation (D10): the project's names the model should expect. The scope's
+  // repository and branch, the caller's own words and the `@` file names typed
+  // so far, small and deduplicated. `dictate` is `null`, never `undefined`,
+  // when the mic is off: `undefined` would remount the textarea.
+  const extraWordsKey = dictation?.projectWords?.join("\u0000") ?? "";
+  const scopeWords = useMemo(() => {
+    const scopes: Array<FileScope & { name?: string }> = multiScope ? (fileScopes ?? []) : fileScope ? [fileScope] : [];
+    return scopes.flatMap((s) => [s.name, projectNameOf(s.dir), s.ref]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- multiScopesKey and the scope's primitives stand in for the arrays
+  }, [multiScope, multiScopesKey, fileScope?.dir, fileScope?.ref]);
+  const atWords = useMemo(() => atTokenWords(value), [value]);
+  const projectWords = useMemo(
+    () => dictationProjectWords([...(dictation?.projectWords ?? []), ...scopeWords, ...atWords]),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- extraWordsKey stands in for dictation.projectWords
+    [extraWordsKey, scopeWords, atWords],
+  );
+  const dictate: DictateProp | null =
+    dictation === null
+      ? null
+      : {
+          kind: "prose",
+          ...(dictation?.taskId !== undefined ? { taskId: dictation.taskId } : {}),
+          ...(dictation?.sinkId !== undefined ? { sinkId: dictation.sinkId } : {}),
+          ...(dictation?.taskTitle !== undefined ? { taskTitle: dictation.taskTitle } : {}),
+          projectWords,
+        };
+
   const textareaBlock = (
     <div className={cn("relative", trailing && "flex-1")}>
       {hasFileScope && <AtHighlightBackdrop textareaRef={ref} value={value} validPaths={highlightValidPaths} />}
       <Textarea
         ref={ref}
+        id={textareaId}
         data-testid={textareaTestId}
+        aria-label={label === null ? textareaAriaLabel : undefined}
         placeholder={placeholder}
         value={value}
         onChange={(e) => { onChange(e.target.value); if (activeCapture.dropHint) activeCapture.clearDropHint(); }}
@@ -992,12 +1200,15 @@ export function PromptComposer({
         rows={rows}
         className={cn("relative resize-none", textareaClassName)}
         disabled={disabled}
+        dictate={dictate}
+        wrapperClassName={textareaWrapperClassName}
       />
       <SlashAutocomplete
         commands={commands}
         savedPrompts={savedPrompts}
         value={value}
         onChange={onChange}
+        onTextInserted={onTextInserted}
         textareaRef={ref}
         placement={placement}
       />
@@ -1032,27 +1243,50 @@ export function PromptComposer({
       {referencesPosition === "before" && referencesPicker}
       <div className={innerClassName}>
         {notice}
-        {toolbar && (
-          <div className="flex items-center justify-between gap-2">
-            {label !== null && <label className="text-muted-foreground">{label}</label>}
+        {toolbar && extensionPickerVariant === "launch" && (
+          <div className="space-y-1.5">
+            {label !== null && <FieldLabel htmlFor={textareaId}>{label}</FieldLabel>}
+            <ExtensionPicker
+              variant="launch"
+              extensions={extensions}
+              savedPrompts={savedPrompts}
+              onPromptsOpen={reload}
+              value={value}
+              onChange={onChange}
+              onTextInserted={onTextInserted}
+              textareaRef={ref}
+              placement={placement}
+              disabled={disabled || !fileScope?.dir?.trim()}
+              onManage={onManageExtensions}
+            />
+            {actions && <div className="flex flex-wrap items-center gap-1.5">{actions}</div>}
+            {toolbarEnd && <div className="flex justify-end gap-2">{toolbarEnd}</div>}
+          </div>
+        )}
+        {toolbar && extensionPickerVariant !== "launch" && (
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+            {label !== null && <FieldLabel htmlFor={textareaId}>{label}</FieldLabel>}
             <ExtensionPicker
               extensions={extensions}
               savedPrompts={savedPrompts}
               onPromptsOpen={reload}
               value={value}
               onChange={onChange}
+              onTextInserted={onTextInserted}
               textareaRef={ref}
               placement={placement}
               align={actions ? "left" : "right"}
               disabled={disabled || !fileScope?.dir?.trim()}
+              onManage={onManageExtensions}
             />
-            {actions && <div className="flex items-center gap-2">{actions}</div>}
+            {actions && <div className="flex flex-wrap items-center gap-1.5">{actions}</div>}
+            {toolbarEnd && <div className="ml-auto flex shrink-0 items-center gap-2">{toolbarEnd}</div>}
           </div>
         )}
         {textareaRow}
         {hintText && <p className={hintClass}>{hintText}</p>}
         {unresolvedWarning && (
-          <p data-testid="at-unresolved-warning" className={cn("text-[10px] text-warning", hintClassName)}>
+          <p data-testid="at-unresolved-warning" className={cn("text-3xs text-warning", hintClassName)}>
             {unresolvedWarning}
           </p>
         )}

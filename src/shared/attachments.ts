@@ -1,4 +1,4 @@
-// Grammar for the "image attachment" shapes claude-code's tmux TUI produces
+// Grammar for the "image attachment" shapes claude-code's interactive TUI produces
 // when a user sends a message with an image path in it. Shared by both
 // processes — must stay free of runtime imports from either side.
 //
@@ -37,10 +37,9 @@
 // module does no newline normalization of its own.
 import { REFS_HEADING } from "./refs.ts";
 
-/** Canonical image-file extensions, kept in sync with `IMAGE_PATH_RE` in
- *  `src/bun/claude-tmux.ts` and the `IMAGE` set in
- *  `src/mainview/lib/file-icons.tsx` — when adding an extension to either of
- *  those, add it here too. */
+/** Canonical image-file extensions, kept in sync with the `IMAGE` set in
+ *  `src/mainview/lib/file-icons.tsx` — when adding an extension to it, add it
+ *  here too. */
 const IMAGE_EXTENSIONS = [
   "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif", "heic",
 ];
@@ -57,6 +56,21 @@ function basename(path: string): string {
 export function isImagePath(path: string): boolean {
   if (path.endsWith("/")) return false;
   return IMAGE_EXT_RE.test(basename(path));
+}
+
+const SCREENSHOT_UPLOADABLE_EXT_RE = /\.(?:png|jpe?g|gif|webp)$/i;
+
+/** The four types `POST /screenshots` accepts (png/jpeg/gif/webp: the content
+ *  types a browser produces for an `<img>`-renderable blob). Deliberately
+ *  narrower than `isImagePath`: it decides which image refs recovered off the
+ *  drag pasteboard stay on the upload path (their bytes are copied to a file
+ *  Agetor owns, so they preview), and which are the ones that need a preview
+ *  twin instead (heic, svg, bmp, ico, avif attach by their original path).
+ *  The webview's `capture-refs` and the core's `/refs/drag` share this one
+ *  implementation. A directory ref (trailing `/`) never matches. */
+export function isScreenshotUploadablePath(path: string): boolean {
+  if (path.endsWith("/")) return false;
+  return SCREENSHOT_UPLOADABLE_EXT_RE.test(basename(path));
 }
 
 const PDF_EXT_RE = /\.pdf$/i;

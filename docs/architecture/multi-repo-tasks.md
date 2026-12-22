@@ -246,10 +246,37 @@ at spawn time are named: one whose directory is gone (its source repository
 was deleted, a hand-removed checkout) is left out of both lists below, because
 some CLIs refuse an `--add-dir` that names a missing path.
 
-- `extraDirectories` becomes `--add-dir <workspace>/<repo>` for claude-code,
-  codex and copilot. Cursor, fx, OpenCode, Gemini and Antigravity get no extra
-  flag and rely on the cwd. Gemini's `--include-directories` /
-  `context.includeDirectories` is not used (see "Intentional limits").
+- `extraDirectories` becomes `--add-dir <workspace>/<repo>` for codex, copilot
+  and Antigravity (`agy acp --add-dir`, once per extra repository, on the first
+  turn and every follow-up), and the SDK option `additionalDirectories` for
+  claude-code (`buildClaudeLaunch`, `claude-sdk-options.ts`; the host does not
+  run the `--add-dir` argv `buildCommand` still builds, and `AGETOR_CLAUDE_ARGS`
+  may not set one).
+  Cursor, fx, OpenCode and Gemini get no extra flag and rely on the cwd.
+  Gemini's `--include-directories` / `context.includeDirectories` is not used
+  (see "Intentional limits").
+- **Claude's folder trust is asked by Agetor, once per repository, before the
+  launch** ([harness-claude-code.md](harness-claude-code.md#folder-trust-claude-trustts)).
+  Claude's own "Adding a new directory" dialog does not exist through the SDK,
+  and the setting that auto-answered it (`claude_auto_trust_repositories`) and
+  its `autoTrustDirectories` option are gone. For a multi-repository task
+  `claudeTrustGrantFor` (`orchestrator.ts`) passes every repository's source
+  `path` (`isMultiRepoTask`, one repository left after removals included) to
+  `ensureClaudeTrust`, which keys each by the real path of its main checkout
+  and checks `trusted_repositories`. When some are new, **one** `tmux_prompt`
+  card (the kind keeps its old name) lists the repositories not yet trusted,
+  one path per line, with the labels "Trust" and "Don't trust"; "Trust" stores
+  them all and the run starts, "Don't trust" cancels that run and stores
+  nothing. A repository the task adds or has restored later is checked again at
+  the next launch. A repository where Claude already ran an Agetor task needs no
+  card (migration 102 backfills it).
+- **codex and copilot `--add-dir` (spike, 2026-11-17).** codex 0.166.0 accepts
+  both flags on the first turn and as parent flags before `resume` on a
+  follow-up, shows no trust prompt, and writes under each extra directory in
+  Auto (`docs/plans/claude-enter-to-confirm-prompts-spikes.md`). copilot was
+  not re-verified on the current version (not installed on the spike machine,
+  and executing a downloaded binary needs the owner's go-ahead); the last
+  real-binary run (1.0.109, below) passed.
 - Copilot needs no escalation of its own: in Auto it already runs with
   `--allow-all` and `COPILOT_ALLOW_ALL=true` (full access, writes under each
   source repository's `.git/worktrees` included) and gets every checkout as
@@ -502,9 +529,12 @@ follow-up or start prepares only what remains. `ROUTE_POLICY` makes it
 
 ## Teardown, Worktrees page and ids
 
-Archive/delete are per repository and best-effort: a dirty checkout is kept
-(with its branch and the workspace directory), clean ones are detached, and the
-workspace is removed only when it holds nothing else. Before detaching, archive
+Archive/delete are per repository and best-effort, and the workspace is removed
+only when it holds nothing else. Delete removes every checkout. A plain archive
+of a task with a dirty (or unreadable) checkout is refused with 409
+`uncommitted-changes` naming those repositories; once the user confirms,
+`forceWorktree` detaches them all, branches kept
+([task-lifecycle.md](task-lifecycle.md) item 7). Before detaching, archive
 records each repository's live checkout with `tasks.setRepositoryCheckout` so
 unarchive re-attaches onto the same branches.
 
@@ -598,7 +628,7 @@ subdirectory selections under one root are not serialized against each other.)
 
 ## Surfaces
 
-- **New Task / issue dialog** — one **Select Projects** control
+- **New Task / issue dialog** — one **Select Projects** control (the Workspace section of [task-launch-ui.md](task-launch-ui.md); the Branch name sits behind More options)
   (`src/mainview/components/kanban/ProjectSelection.tsx` +
   `SelectProjectsDialog.tsx`, rendered by `WorktreeOptions`): a full-width
   button above Isolate whose label is the project name (one) or
@@ -647,7 +677,23 @@ subdirectory selections under one root are not serialized against each other.)
   through the one implementation in `src/shared/agent-capabilities.ts`
   (`mergeAgentCapabilities`, first occurrence of a command name / extension
   insert wins); the CLI/TUI `@`-warning exemption unions the extension names
-  of every scope. The non-git workspace root is never a discovery scope.
+  of every scope. The non-git workspace root is never a discovery scope of
+  its own. A Claude task's session runs at that root, though, so for a
+  Claude task with several repositories each request also names the task
+  (`task=<id>`; `capabilitiesTaskOf` in the run panel, `sessionTask` in the
+  CLI's `discovery.ts` and `at-warn.ts`). The core takes the root from the
+  task's row, never from the caller (`sessionRoot`), and answers with what the
+  session loads there (the account's and the root folder's own) plus the
+  repository's project skills, which Claude finds as it works in that folder;
+  a repository's own commands, servers and plugins are not listed. Before
+  there is a task, New Task and the issue dialog send `multiRepo=1` instead and
+  get the same kind of answer, with the data folder standing in for the root. For a
+  CLI-token caller the root is read through the caller's loader too (D24).
+  For Claude, what its own files keep per repository (local MCP servers,
+  `local` and `project` plugins) is looked up under the source repository for
+  each worktree ([prompt-composer.md](prompt-composer.md)). In the
+  [extensions manager](claude-extensions.md) a multi-repository task offers
+  "All my projects" only: its working folder is no repository.
 - **Card** — a worktree icon + repository count ("1 repository" /
   "N repositories", `repositoryCountLabel`) with a hover tooltip naming
   every repository, instead of the single workdir/branch line. Board text
@@ -736,5 +782,5 @@ subdirectory selections under one root are not serialized against each other.)
   again on a follow-up turn through the same server session. Copilot was not
   run against a GitHub account (no login), but its real binary passed the
   opt-in multi-repo case with a fake provider, and a harness-stack failover of
-  a multi task was not run. Cursor, Gemini and Antigravity were not run. Details:
+  a multi task was not run. Cursor and Gemini were not run, and Antigravity's `--add-dir` over ACP is covered by `buildCommand` tests only. Details:
   `docs/plans/multi-repo-tasks-smoke.md` ("Live harness smoke matrix").

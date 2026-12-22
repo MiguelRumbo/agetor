@@ -4,6 +4,7 @@ import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { formatHarnessSwapEvent } from "../../../shared/harness-stack.ts";
 import type { HarnessSwapEvent, HarnessSwapHistoryPage } from "../../../shared/types.ts";
+import { t } from "@/lib/i18n";
 
 const PAGE = 50;
 
@@ -129,7 +130,7 @@ export function StackHistory({ stackId, stackLabel }: Props) {
       <div className="flex items-center justify-between gap-2">
         <p className="min-w-0 truncate font-medium">Account switches in {stackLabel}</p>
         <Button size="sm" variant="outline" onClick={load} disabled={loading} aria-label="Refresh history">
-          <RefreshCw className="mr-1 size-3.5" /> Refresh
+          <RefreshCw className="mr-1 size-3.5" />{" "}{t("Refresh")}
         </Button>
       </div>
 
@@ -143,7 +144,7 @@ export function StackHistory({ stackId, stackLabel }: Props) {
         <div role="alert" className="flex items-center gap-2 text-xs text-danger">
           <span className="min-w-0 flex-1">Couldn't load the history: {error}</span>
           <Button size="sm" variant="outline" onClick={failedAction === "more" && cursor ? loadMore : load}>
-            Retry
+            {t("Retry")}
           </Button>
         </div>
       )}
@@ -177,7 +178,7 @@ export function StackHistory({ stackId, stackLabel }: Props) {
 
       {cursor && (
         <Button size="sm" variant="outline" onClick={loadMore} disabled={loadingMore || loading}>
-          {loadingMore ? "Loading…" : "Load more"}
+          {loadingMore ? t("Loading…") : "Load more"}
         </Button>
       )}
     </div>

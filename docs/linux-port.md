@@ -9,15 +9,14 @@ Agetor corre en Linux como **core compilado + UI en el navegador**:
 
 - El binario `agetor` (CLI) lleva dentro el core: `agetor __daemon` arranca `src/bun/headless.ts`, que no importa Electrobun.
 - La UI es la misma app React del escritorio, compilada con `vite build` y servida en `:5173`. Habla con el core por HTTP + SSE (y WebSocket para las terminales), igual que dentro de la ventana de Electrobun.
-- Los agentes corren en `tmux` como en macOS, así que sobreviven a reiniciar el core y se reconectan.
+- Cada agente corre en su propio proceso aparte (un *agent host*, ver [agent-host.md](architecture/agent-host.md)), así que sobrevive a reiniciar el core y se reconecta. Hasta diciembre de 2026 eso lo hacía `tmux`; ya no se usa ni hace falta instalarlo.
 
-No hay ventana nativa (Electrobun) en Linux todavía. Ver [Siguientes pasos](#siguientes-pasos).
+> **Desde la sincronización del 2026-12-22 hay dos formas de usar Agetor en Linux.** La de este documento (core + navegador) sigue igual. El upstream añadió además una **app de escritorio nativa** para Linux (Electrobun con WebKitGTK 4.1): ver [architecture/linux.md](architecture/linux.md). Las dos usan `~/.agetor`, así que no deben correr a la vez sobre los mismos datos. La app nativa no se ha probado en este fork.
 
 ## Requisitos
 
 - Bun ≥ 1.3.5 (verificado con 1.4.4)
 - Git
-- `tmux` (verificado con 3.4)
 - `curl`, `xdg-open` (para `scripts/linux.sh open`)
 - Al menos un harness CLI (`claude`, `codex`, …) instalado y con sesión iniciada
 
@@ -25,26 +24,54 @@ No hay ventana nativa (Electrobun) en Linux todavía. Ver [Siguientes pasos](#si
 
 ```bash
 bun install
-scripts/linux.sh build     # vite build + binario artifacts/agetor-linux-<arch>
-scripts/linux.sh start     # arranca core + UI e imprime la URL (compila si falta algo)
+scripts/linux.sh build     # bun install + vite build + binario artifacts-linux/agetor-linux-<arch>
+scripts/linux.sh start     # arranca core + UI e imprime la URL (compila si falta algo o cambió el commit)
 scripts/linux.sh open      # abre la URL en el navegador
 scripts/linux.sh status
-scripts/linux.sh stop      # los agentes en tmux siguen vivos; el próximo start los reengancha
+scripts/linux.sh stop      # espera hasta 15 s; los agentes siguen vivos en sus procesos; el próximo start los reengancha
 ```
 
 - Datos en `~/.agetor` (override: `AGETOR_DATA_DIR`). Para desarrollo usa otro directorio, p. ej. `AGETOR_DATA_DIR=~/.agetor-dev`.
 - Puerto del core `4317` (override: `AGETOR_API_PORT`). La UI tiene que estar en `:5173`, porque es el origen que el core acepta (`ALLOWED_ORIGINS` en `src/bun/server.ts`).
 - El navegador usa el **token maestro** (está en el hash de la URL, nunca en la query), así que la UI tiene acceso a las mismas rutas que la app de escritorio. Se guarda con permisos 0600 en `$AGETOR_DATA_DIR/linux-run/token`. Queda en el historial del navegador: es aceptable para uso personal en local.
-- El CLI (`artifacts/agetor-linux-<arch> ls`, `add`, `attach`, …) se conecta al mismo core a través de `agetor-core.json`.
+- El CLI (`artifacts-linux/agetor-linux-<arch> ls`, `add`, `logs`, …) se conecta al mismo core a través de `agetor-core.json`.
 - Para desarrollo de la UI con HMR sigue sirviendo `scripts/dev-headless.sh` (core desde el código fuente + Vite dev).
 
-## Qué se verificó (2026-11-11, Linux x86_64, Bun 1.4.4, tmux 3.4)
+## Adaptación de la sincronización (2026-12-21)
+
+Con datos desechables y **Claude Code real** (Haiku), desde Chromium:
+
+| Prueba | Resultado |
+|---|---|
+| Confiar en la carpeta, responder una pregunta y que escriba un archivo | ✅ Pasa a **Review** |
+| Reiniciar el core a mitad de un turno | ✅ Reconecta con el mismo agent host y termina |
+| Pestaña de cambios, enlace externo en pestaña nueva, borrar la tarea | ✅ |
+| Perfil de Antigravity en `yolo` por CLI | ✅ (sin turno real de `agy`) |
+
+### Enlaces externos en el navegador (`src/mainview/lib/api.ts`)
+
+**Síntoma:** un clic en un enlace solo mostraba un error. **Causa:** `/open-external` responde 501 sin escritorio. **Arreglo:** ante un 501, `api.openExternal` abre una pestaña (solo `http`, `https` y `mailto`) y lo recuerda para abrir sin esperar al core la siguiente vez.
+
+## Qué se verificó tras la sincronización (2026-12-22, Linux x86_64, Bun 1.4.5)
+
+Con `scripts/linux.sh`, un directorio de datos desechable y un `codex` de mentira:
+
+| Prueba | Resultado |
+|---|---|
+| `build`, `start`, `status`, `stop` | ✅ El binario ahora queda en `artifacts-linux/` (antes `artifacts/`); el script se ajustó |
+| La UI responde y el core contesta errores en español | ✅ (la UI no se miró en un navegador) |
+| Tarea con worktree propio, de principio a fin | ✅ Pasa a **Review** |
+| Reiniciar el core a mitad de turno | ✅ Se reconecta al mismo agent host y la tarea termina |
+| Cancelar, `agetor ls` y `agetor usage` | ✅ |
+| Base de datos de `main` y de la rama anterior | ✅ Se actualizan y conservan la telemetría |
+
+## Qué se verificó antes de la sincronización (2026-11-11, Linux x86_64, Bun 1.4.4, tmux 3.4)
 
 | Prueba | Resultado | Cómo |
 |---|---|---|
 | `bun run typecheck` | ✅ | `tsc --noEmit` sin errores |
 | `vite build` | ✅ | `dist/` generado |
-| `bun run build:cli` → `artifacts/agetor-linux-x64` | ✅ | ELF x86-64, 114 MB |
+| `bun run build:cli` → `artifacts-linux/agetor-linux-x64` | ✅ | ELF x86-64, 114 MB |
 | El core compilado arranca | ✅ | 86 migraciones aplicadas, `api listening on http://127.0.0.1:…`, PATH rehidratado desde el shell de login |
 | Autenticación | ✅ | `/tasks` sin token → 401; con token → 200 |
 | La UI carga en Chromium contra el core | ✅ | Playwright: tablero, formulario de tarea, harnesses detectados |
@@ -59,6 +86,8 @@ scripts/linux.sh stop      # los agentes en tmux siguen vivos; el próximo start
 ## Arreglos hechos para Linux
 
 ### codex: el agente moría al empezar el turno (`src/bun/codex-tmux.ts`)
+
+> **Ya no aplica (2026-12-22):** el upstream quitó `tmux` y ese archivo. Queda como historia.
 
 **Síntoma:** cada turno de codex terminaba en `blocked` con *"tmux session … ended unexpectedly"* y un log vacío.
 
@@ -88,6 +117,8 @@ scripts/linux.sh stop      # los agentes en tmux siguen vivos; el próximo start
 
 ### Uso de Claude Code congelado (`src/bun/usage/creds.ts`)
 
+> **Ya no aplica (2026-12-22):** el uso de Claude lo da ahora el propio `claude`, sin leer su token. `creds.ts` ya no existe.
+
 **Síntoma:** el medidor de uso de Claude Code no se actualizaba, ni siquiera con el refresco manual. El snapshot decía `source: cache` y tenía horas de antigüedad.
 
 **Causa raíz:** para la cuenta principal, `claudeConfigRoot` devolvía `null`, que significa "el token está en el llavero de macOS". En Linux no hay llavero: claude guarda el login en `~/.claude/.credentials.json`. Sin token, el proveedor nunca llamaba a la API y se quedaba con la caché `cachedUsageUtilization` de `~/.claude.json`, que el CLI actualiza poco.
@@ -95,6 +126,8 @@ scripts/linux.sh stop      # los agentes en tmux siguen vivos; el próximo start
 **Arreglo:** fuera de macOS, la cuenta principal usa `<HOME>/.claude` como raíz (el `HOME` del env map si lo hay; si no, el del usuario). En macOS no cambia nada. Verificado con una llamada real: `source: api` y datos al momento.
 
 ### Cuotas de Copilot y Antigravity sin datos (`src/bun/usage/linux-keyring.ts`, `copilot-usage.ts`, `antigravity-usage.ts`)
+
+> **Desde la sincronización de 2026-12:** Antigravity ya no lee el token ni el keyring. Su uso sale de `agy usage --json` (lector del upstream), así que la parte de Antigravity de esta entrada ya no aplica. La de Copilot sigue igual.
 
 **Síntoma:** los medidores de cuota de GitHub Copilot y Antigravity (`agy`) aparecían siempre como `unavailable` (*"No Copilot login found…"* / *"No Antigravity login found…"*), aunque ambos CLIs tuvieran sesión iniciada.
 
@@ -116,9 +149,8 @@ scripts/linux.sh stop      # los agentes en tmux siguen vivos; el próximo start
 |---|---|---|---|
 | Notificaciones del SO | `src/bun/headless-notifications.ts:271` | El core headless no notifica fuera de macOS | Baja |
 | "Mostrar en el explorador" | `revealPath` solo existe en el escritorio (`src/bun/index.ts`) | La ruta responde 501 en headless | Baja |
-| Abrir terminal externa / `open-tmux` | `osascript` + Terminal.app en `src/bun/server.ts` | No disponible. Alternativa: `artifacts/agetor-linux-x64 attach <id>` desde tu terminal | Baja |
 | Arrastrar archivos con ruta real | `src/bun/drag-pasteboard.ts` (AppKit) | Devuelve `[]`. Usar los botones Files/Folder o `@ruta` | Baja |
-| Actualizaciones | `/updates/status` → 501 en headless | Se actualiza con `git pull` + `scripts/linux.sh build` | n/a |
+| Actualizaciones | `/updates/status` → 501 en headless | Se actualiza con `scripts/linux.sh stop`, copia de `~/.agetor/agetor.sqlite*`, `git pull` y `scripts/linux.sh start` | n/a |
 | Ejecutar en segundo plano al iniciar sesión | `src/bun/background-derive.ts:98` | Deshabilitado fuera de macOS. Alternativa futura: unidad systemd `--user` | Baja |
 | Selector nativo de archivos para referencias (botones Files/Folder del prompt) | `/refs/pick` → 501 en headless | Hay que escribir `@ruta` en el prompt. Los proyectos sí tienen fallback (ver arriba) | Media |
 | La UI dejó de cargar una vez (2026-11-15), sin causa conocida | `scripts/linux.sh` | El core del script no tiene modo idle (`AGETOR_DAEMON_IDLE_MS=0`) y siguió vivo, según `~/.agetor/daemon.log`. Lo que se apaga a los 5 min son los cores que arranca el CLI `agetor` cuando no encuentra uno. Ahora `core.log`/`ui.log` se anexan con marca `=== start …`: si vuelve a pasar, mirar ahí antes del `restart` | Media |
@@ -138,14 +170,14 @@ Ejecución archivo por archivo (`bun test <archivo>`, con socket tmux propio por
 Este fork no se usa en macOS, así que lo siguiente se documenta pero no se arregla:
 
 - `scripts/linux.sh` es solo para Linux. En macOS se usa la app (`bun run build`).
-- `src/bun/codex-tmux.ts`: el `3<&0` es inocuo según el razonamiento (codex hereda un descriptor más), pero **no está verificado en macOS**.
 - `src/bun/caller-fs.ts`: en darwin conserva exactamente los flags anteriores (`-f %HT`, `-L`); el `case` solo añade alternativas en minúsculas. No verificado en macOS.
 - `SelectProjectsDialog.tsx`: el fallback solo se activa con un 501, que la app de escritorio no devuelve.
+- El fork quitó los workflows de GitHub Actions: no hay CI ni releases (`architecture/linux.md` y `windows.md` siguen describiendo los del upstream).
 - No se ha cambiado nada más del camino de macOS (Electrobun, ayudantes nativos, firma y actualizaciones).
 
 ## Siguientes pasos
 
-1. Probar con Claude Code real: crear una tarea, responder una pregunta, revisar el diff y hacer commit.
+1. Probar un turno real de Antigravity y de Codex.
 2. Reproducir como usuario no root los 6 tests deterministas que siguen fallando.
-3. Ventana nativa: intentar `electrobun build` en Linux. Es probable que falle en `build.copy` (`vendor/login-item/agetor-login-item` y `LaunchAgents` no se generan fuera de darwin). Después: menú y título de ventana, `revealPath` con `xdg-open` y bandeja o salir al cerrar.
+3. Ventana nativa: el upstream ya la trae (`bun run build:linux`, [architecture/linux.md](architecture/linux.md)). Falta probarla en este equipo y decidir si sustituye a `scripts/linux.sh`.
 4. Windows: el mismo core bajo WSL2, con la UI desde el navegador de Windows por `localhost`.

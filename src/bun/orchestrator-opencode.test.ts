@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterAll } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -39,59 +44,20 @@ const V2_BIN = writeStub("opencode", "2.1.3");
 const V1_BIN = writeStub("opencode-v1", "1.19.4");
 process.env.AGETOR_OPENCODE_BIN = V2_BIN;
 
-/**
- * A fake `tmux` that logs every call and answers `has-session` from a mode
- * file: `absent` (exit 1), `live` (exit 0), or `once` (exit 0 the first time,
- * then absent — what a session that dies on `C-c` looks like). Every other
- * command exits 0.
- */
-const tmuxDir = mkdtempSync(path.join(tmpdir(), "agetor-opencode-tmux-"));
-const tmuxLog = path.join(tmuxDir, "log");
-const tmuxMode = path.join(tmuxDir, "mode");
-{
-  const bin = path.join(tmuxDir, "tmux");
-  writeFileSync(
-    bin,
-    [
-      "#!/bin/sh",
-      `printf '%s\\n' "$*" >> '${tmuxLog}'`,
-      'case "$*" in',
-      "  *has-session*)",
-      `    mode=$(cat '${tmuxMode}' 2>/dev/null)`,
-      '    if [ "$mode" = live ]; then exit 0; fi',
-      `    if [ "$mode" = once ]; then echo absent > '${tmuxMode}'; exit 0; fi`,
-      "    exit 1;;",
-      "esac",
-      "exit 0",
-      "",
-    ].join("\n"),
-  );
-  chmodSync(bin, 0o755);
-  process.env.AGETOR_TMUX_BIN = bin;
-}
-function setTmux(mode: "absent" | "live" | "once"): void {
-  writeFileSync(tmuxMode, mode);
-  writeFileSync(tmuxLog, "");
-}
-function tmuxCalls(): string[] {
-  return existsSync(tmuxLog) ? readFileSync(tmuxLog, "utf8").split("\n").filter(Boolean) : [];
-}
-
 const WORKDIR = mkdtempSync(path.join(tmpdir(), "agetor-opencode-wd-"));
 
 let db: typeof import("./db.ts");
 let restoreHarnesses: (() => void) | undefined;
 let orch: typeof import("./orchestrator.ts");
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   db = await import("./db.ts");
   restoreHarnesses = (await import("./test-harness-state.ts")).snapshotHarnessState();
   orch = await import("./orchestrator.ts");
   db.harnesses.setEnabled("opencode", true);
-  setTmux("absent");
 });
 
-afterAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(async () => {
   restoreHarnesses?.();
   const { rmTestDataDir } = await import("./test-data-dir.ts");
   rmTestDataDir(DATA_DIR);
@@ -131,6 +97,11 @@ function userLines(runId: string): string[] {
   return db.runs.events(runId).filter((e) => e.stream === "user").map((e) => e.data);
 }
 /** Runs oldest-first (listForTask is newest-first). */
+/** The run that delivered the queued message `text`: the order messages were sent in. */
+function deliveringRun(taskId: string, text: string): string | null | undefined {
+  return db.queuedInputs.list(taskId, { includeDelivered: true }).find((m) => m.raw === text)?.deliveredRunId;
+}
+
 function runsOf(taskId: string): Run[] {
   return [...db.runs.listForTask(taskId)].reverse();
 }
@@ -138,7 +109,7 @@ function allSettled(taskId: string): boolean {
   return db.runs.listForTask(taskId).every((r) => r.status !== "running");
 }
 
-test("start persists the discovered session id; an idle follow-up resumes it with -s and the D-19 breadcrumb", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("start persists the discovered session id; an idle follow-up resumes it with -s and the D-19 breadcrumb", async () => {
   const task = await newTask();
   const started = await orch.startTask(task.id);
   if ("error" in started) throw new Error(started.error);
@@ -171,7 +142,7 @@ test("start persists the discovered session id; an idle follow-up resumes it wit
   expect(lines[1]).toBe(`resuming OpenCode session ${sessionId!.slice(0, 8)}…`);
 });
 
-test("follow-ups sent while a turn is busy queue and drain in order, each resuming the same session", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("follow-ups sent while a turn is busy queue and drain in order, each resuming the same session", async () => {
   const task = await newTask({ prompt: "first" });
   const started = await orch.startTask(task.id);
   if ("error" in started) throw new Error(started.error);
@@ -183,21 +154,25 @@ test("follow-ups sent while a turn is busy queue and drain in order, each resumi
   expect(b.delivered && b.runId).toBe(firstRunId);
   expect(db.runs.listForTask(task.id)).toHaveLength(1);
   // The bubbles land on the active run right away.
-  expect(userLines(firstRunId)).toEqual(expect.arrayContaining(["queued A", "queued B"]));
+  expect(userLines(firstRunId)).toEqual(["first", "queued A", "queued B"]);
 
   await waitFor(() => db.runs.listForTask(task.id).length === 3 && allSettled(task.id));
   const list = runsOf(task.id);
   expect(list).toHaveLength(3);
-  expect(userLines(list[1]!.id)).toEqual(["queued A"]);
-  expect(userLines(list[2]!.id)).toEqual(["queued B"]);
+  // Each bubble is written once, on the run it was typed on; the turns that send them (runs 2 and 3) write none.
+  expect(userLines(firstRunId)).toEqual(["first", "queued A", "queued B"]);
+  expect(userLines(list[1]!.id)).toEqual([]);
+  expect(userLines(list[2]!.id)).toEqual([]);
+  // The send order: the second turn delivered A, the third B.
+  expect(deliveringRun(task.id, "queued A")).toBe(list[1]!.id);
+  expect(deliveringRun(task.id, "queued B")).toBe(list[2]!.id);
   const sessionId = list[0]!.opencodeSessionId;
   expect(list[1]!.opencodeSessionId).toBe(sessionId);
   expect(list[2]!.opencodeSessionId).toBe(sessionId);
   expect(list.every((r) => r.status === "succeeded")).toBe(true);
 });
 
-test("delete clears the queue and tears the session down gracefully (C-c, then kill)", async () => {
-  setTmux("once");
+test.skipIf(AGETOR_WINDOWS_SKIP)("delete clears the queue and ends the agent host", async () => {
   const task = await newTask({ prompt: "first" });
   const started = await orch.startTask(task.id);
   if ("error" in started) throw new Error(started.error);
@@ -207,18 +182,9 @@ test("delete clears the queue and tears the session down gracefully (C-c, then k
   await settle(300);
   expect(db.tasks.get(task.id)).toBeNull();
   expect(db.runs.listForTask(task.id)).toHaveLength(0);
-  const { opencodeSessionNameFor } = await import("./opencode-tmux.ts");
-  const name = opencodeSessionNameFor(task.id);
-  const calls = tmuxCalls();
-  const ctrlC = calls.findIndex((c) => c.includes("send-keys") && c.includes(`=${name}:`) && c.endsWith("C-c"));
-  const kill = calls.findIndex((c) => c.includes("kill-session") && c.includes(`=${name}`));
-  expect(ctrlC).toBeGreaterThanOrEqual(0);
-  expect(kill).toBeGreaterThan(ctrlC);
-  setTmux("absent");
 });
 
-test("archive (stopRun) clears the queue — no queued turn spawns after the stopped one settles", async () => {
-  setTmux("once");
+test.skipIf(AGETOR_WINDOWS_SKIP)("archive (stopRun) clears the queue — no queued turn spawns after the stopped one settles", async () => {
   const task = await newTask({ prompt: "first" });
   const started = await orch.startTask(task.id);
   if ("error" in started) throw new Error(started.error);
@@ -232,18 +198,13 @@ test("archive (stopRun) clears the queue — no queued turn spawns after the sto
   const list = db.runs.listForTask(task.id);
   expect(list).toHaveLength(1);
   expect(list[0]?.status).toBe("cancelled");
-  const { opencodeSessionNameFor } = await import("./opencode-tmux.ts");
-  const name = opencodeSessionNameFor(task.id);
-  const calls = tmuxCalls();
-  expect(calls.some((c) => c.includes("send-keys") && c.includes(`=${name}:`) && c.endsWith("C-c"))).toBe(true);
-  expect(calls.some((c) => c.includes("kill-session") && c.includes(`=${name}`))).toBe(true);
-  setTmux("absent");
 });
 
-test("a same-kind agent switch drops the session gracefully, clears the queue, and keeps the server option", async () => {
+// T61 (docs/plans/agent-host-claude-sdk.md 7.2, "Switch harness: ... queue kept"): a message waiting for the next turn is a
+// `queued_inputs` row, and a switch keeps it. It is no longer dropped: it starts as the next turn of the task's NEW harness.
+test.skipIf(AGETOR_WINDOWS_SKIP)("a same-kind agent switch ends the agent host, keeps the queue for the new harness, and keeps the server option", async () => {
   db.harnesses.insert({ id: "opencode-switch-alt", kind: "opencode", label: "OpenCode (alt)" });
   db.harnesses.setEnabled("opencode-switch-alt", true);
-  setTmux("once");
   const task = await newTask({ prompt: "first", opencodeServer: "standalone" });
   const started = await orch.startTask(task.id);
   if ("error" in started) throw new Error(started.error);
@@ -254,21 +215,15 @@ test("a same-kind agent switch drops the session gracefully, clears the queue, a
   await orch.reconcileTaskSession(task.id, before, after);
   await waitFor(() => allSettled(task.id));
   await settle(250);
-  // The in-flight turn finished on its own; the queued line was dropped
-  // instead of spawning against the new harness.
-  expect(db.runs.listForTask(task.id)).toHaveLength(1);
-  const { opencodeSessionNameFor } = await import("./opencode-tmux.ts");
-  const name = opencodeSessionNameFor(task.id);
-  const calls = tmuxCalls();
-  const ctrlC = calls.findIndex((c) => c.includes("send-keys") && c.includes(`=${name}:`) && c.endsWith("C-c"));
-  expect(ctrlC).toBeGreaterThanOrEqual(0);
-  expect(calls.findIndex((c) => c.includes("kill-session") && c.includes(`=${name}`))).toBeGreaterThan(ctrlC);
+  // The in-flight turn finished on its own; the queued line is the next turn, on the new harness.
+  await waitFor(() => db.runs.listForTask(task.id).length === 2 && allSettled(task.id));
+  const runsAfter = [...db.runs.listForTask(task.id)].sort((a, b) => a.startedAt - b.startedAt);
+  expect(runsAfter.map((r) => r.agent)).toEqual(["opencode", "opencode-switch-alt"]);
   // Same-kind switch: the picks (server option included) stay valid.
   expect(db.tasks.get(task.id)?.opencodeServer).toBe("standalone");
-  setTmux("absent");
 });
 
-test("a cross-kind agent switch resets opencodeServer to shared", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a cross-kind agent switch resets opencodeServer to shared", async () => {
   const task = await newTask({ opencodeServer: "standalone" });
   expect(task.opencodeServer).toBe("standalone");
   const before = db.tasks.get(task.id)!;
@@ -283,7 +238,7 @@ test("a cross-kind agent switch resets opencodeServer to shared", async () => {
 async function seedRunningChild(taskId: string, runId: string, description: string): Promise<string> {
   const { registerOpencodeSubagent, opencodeSubagentId } = await import("./opencode-subagents.ts");
   const child = `ses_left${randomUUID().replace(/-/g, "")}`;
-  registerOpencodeSubagent({
+  await registerOpencodeSubagent({
     taskId,
     runId,
     notice: { childSessionId: child, description, agentType: "explore", toolUseId: `call-${child}`, background: true },
@@ -318,7 +273,7 @@ function insertTaskWithRun(over: {
   return { taskId, runId };
 }
 
-test("an agent switch away from opencode orphans the subagent rows the dropped turn left running", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("an agent switch away from opencode orphans the subagent rows the dropped turn left running", async () => {
   // The drop resolves the tail without `beforeSettle`, so no final refresh
   // will ever settle them — left `running` they'd hold the next claude run.
   const { taskId, runId } = insertTaskWithRun({ agent: "opencode", column: "review", runStatus: "succeeded" });
@@ -331,9 +286,8 @@ test("an agent switch away from opencode orphans the subagent rows the dropped t
   expect(statusLines(runId)).toContain('OpenCode subagent "Background scan" was left unfinished — the task switched harness');
 });
 
-test("boot reconcile orphans OpenCode rows no live tail will settle — and releases a claude task they held", async () => {
-  setTmux("absent");
-  // An opencode task whose turn died with the restart (no tmux session).
+test.skipIf(AGETOR_WINDOWS_SKIP)("boot reconcile orphans OpenCode rows no live tail will settle — and releases a claude task they held", async () => {
+  // An opencode task whose turn died with the restart (no session left behind).
   const oc = insertTaskWithRun({ agent: "opencode", column: "review", runStatus: "succeeded" });
   const ocRow = await seedRunningChild(oc.taskId, oc.runId, "Died with the restart");
   // A claude task (switched from opencode) held in `running` by a leftover row.
@@ -352,7 +306,7 @@ function seedBreadcrumb(runId: string, major: 1 | 2, server: "shared" | "standal
   db.runs.appendEvent(runId, "status", `opencode ${major}.x · server=${server} · model=OpenCode default · effort=auto · mode=auto`);
 }
 
-test("an agent switch off a Standalone turn fails the rows it left (the children died with it) — no later export", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("an agent switch off a Standalone turn fails the rows it left (the children died with it) — no later export", async () => {
   const { taskId, runId } = insertTaskWithRun({ agent: "opencode", column: "review", runStatus: "succeeded" });
   seedBreadcrumb(runId, 2, "standalone");
   const rowId = await seedRunningChild(taskId, runId, "Standalone scan");
@@ -378,7 +332,7 @@ test("an agent switch off a Standalone turn fails the rows it left (the children
   }
 });
 
-test("the turn's recorded mode wins over the task's current opencodeServer", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("the turn's recorded mode wins over the task's current opencodeServer", async () => {
   // The turn ran Shared; the task was switched to Standalone afterwards.
   const { taskId, runId } = insertTaskWithRun({ agent: "opencode", column: "review", runStatus: "succeeded" });
   seedBreadcrumb(runId, 2, "shared");
@@ -390,8 +344,7 @@ test("the turn's recorded mode wins over the task's current opencodeServer", asy
   expect(db.subagents.get(rowId)?.status).toBe("orphaned");
 });
 
-test("boot reconcile fails the rows a dead v1 turn left running", async () => {
-  setTmux("absent");
+test.skipIf(AGETOR_WINDOWS_SKIP)("boot reconcile fails the rows a dead v1 turn left running", async () => {
   const oc = insertTaskWithRun({ agent: "opencode", column: "review", runStatus: "succeeded" });
   seedBreadcrumb(oc.runId, 1, "n/a");
   const rowId = await seedRunningChild(oc.taskId, oc.runId, "v1 child");
@@ -400,7 +353,7 @@ test("boot reconcile fails the rows a dead v1 turn left running", async () => {
   expect(statusLines(oc.runId)).toContain('OpenCode subagent "v1 child" stopped — agetor restarted while it was running');
 });
 
-test("deleting a held task settles its rows without moving the card (no column event)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("deleting a held task settles its rows without moving the card (no column event)", async () => {
   // Held: the turn succeeded, a background child keeps the card in `running`.
   const { taskId, runId } = insertTaskWithRun({ agent: "opencode", column: "running", runStatus: "succeeded" });
   await seedRunningChild(taskId, runId, "Held child");
@@ -418,7 +371,7 @@ test("deleting a held task settles its rows without moving the card (no column e
   expect(columns).toEqual([]);
 });
 
-test("archiving a held task settles its rows without moving the frozen card (no column event)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("archiving a held task settles its rows without moving the frozen card (no column event)", async () => {
   // Held, and archived without stopRun: the archive sets `archivedAt` first,
   // then the deferred teardown drops the session and settles the rows — the
   // settle hook must not then move the archived card to `review`.
@@ -444,18 +397,18 @@ test("archiving a held task settles its rows without moving the frozen card (no 
   expect(columns).toEqual([]);
 });
 
-test("a held task that isn't being torn down is still released by the settle", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a held task that isn't being torn down is still released by the settle", async () => {
   // Counterpart of the two guards above: the same settle on a live, unarchived
   // held task moves it on to `review`.
   const { taskId, runId } = insertTaskWithRun({ agent: "opencode", column: "running", runStatus: "succeeded" });
   const rowId = await seedRunningChild(taskId, runId, "Live child");
   const { orphanRunningOpencodeSubagents } = await import("./opencode-subagents.ts");
-  expect(orphanRunningOpencodeSubagents(taskId, "test settle")).toBe(1);
+  expect(await orphanRunningOpencodeSubagents(taskId, "test settle")).toBe(1);
   expect(db.subagents.get(rowId)?.status).toBe("orphaned");
   expect(db.tasks.get(taskId)?.column).toBe("review");
 });
 
-test("createTask: a valid opencodeServer is stored, anything else reads as shared", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("createTask: a valid opencodeServer is stored, anything else reads as shared", async () => {
   expect((await newTask({ opencodeServer: "standalone" })).opencodeServer).toBe("standalone");
   expect((await newTask({ opencodeServer: "shared" })).opencodeServer).toBe("shared");
   expect((await newTask()).opencodeServer).toBe("shared");
@@ -463,7 +416,7 @@ test("createTask: a valid opencodeServer is stored, anything else reads as share
   expect((await newTask({ opencodeServer: "bogus" as never })).opencodeServer).toBe("shared");
 });
 
-test("profile freeze: create takes the profile's opencodeServer; a live edit of ONLY that retired option is not drift, an edit with real drift copies it down", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("profile freeze: create takes the profile's opencodeServer; a live edit of ONLY that retired option is not drift, an edit with real drift copies it down", async () => {
   const profile = db.agentProfiles.insert({
     name: `oc-profile-${randomUUID().slice(0, 8)}`,
     harness: "opencode",
@@ -494,7 +447,7 @@ test("profile freeze: create takes the profile's opencodeServer; a live edit of 
   expect(fresh.agentProfile?.opencodeServer).toBe("standalone");
 });
 
-test("breadcrumb: a harness with a home runs Standalone; a v1 CLI reports server=n/a; a real model and effort are named", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("breadcrumb: a harness with a home runs Standalone; a v1 CLI reports server=n/a; a real model and effort are named", async () => {
   const home = mkdtempSync(path.join(tmpdir(), "agetor-opencode-home-"));
   db.harnesses.insert({ id: "opencode-home", kind: "opencode", label: "OpenCode (home)", home });
   db.harnesses.setEnabled("opencode-home", true);
@@ -516,7 +469,7 @@ test("breadcrumb: a harness with a home runs Standalone; a v1 CLI reports server
   );
 });
 
-test("Stop records the run cancelled from the handle flag", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("Stop records the run cancelled from the handle flag", async () => {
   const task = await newTask();
   const started = await orch.startTask(task.id);
   if ("error" in started) throw new Error(started.error);
@@ -527,9 +480,24 @@ test("Stop records the run cancelled from the handle flag", async () => {
   expect(db.tasks.get(task.id)?.column).toBe("ready");
 });
 
-test("boot reconcile reattaches a running opencode run with the subagent hooks wired", async () => {
-  setTmux("live");
-  const { opencodeLogPath, opencodeExitPath, opencodeSessionNameFor } = await import("./opencode-tmux.ts");
+/** Where an OpenCode turn of an earlier, tmux-based build left its log and exit file, and the session name it ran in (what
+ *  `legacy-tmux/` reads; the old driver that wrote them is gone). */
+async function legacyOpencodePaths(): Promise<{
+  opencodeLogPath: (runId: string) => string;
+  opencodeExitPath: (runId: string) => string;
+  opencodeSessionNameFor: (taskId: string) => string;
+}> {
+  const { dataDir } = await import("./db-path.ts");
+  return {
+    opencodeLogPath: (runId) => path.join(dataDir, "opencode-logs", `${runId}.jsonl`),
+    opencodeExitPath: (runId) => path.join(dataDir, "opencode-logs", `${runId}.exit`),
+    opencodeSessionNameFor: (taskId) => `agetor-${taskId.slice(0, 12)}`,
+  };
+}
+
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("boot reconcile follows a legacy opencode run with the subagent hooks wired", async () => {
+  const { opencodeLogPath, opencodeExitPath, opencodeSessionNameFor } = await legacyOpencodePaths();
   const { opencodeSubagentId } = await import("./opencode-subagents.ts");
   const taskId = randomUUID();
   const runId = randomUUID();
@@ -620,7 +588,8 @@ test("boot reconcile reattaches a running opencode run with the subagent hooks w
   await orch.reconcileOrphans();
   await waitFor(() => db.runs.get(runId)?.status !== "running");
   expect(db.runs.get(runId)?.status).toBe("succeeded");
-  expect(statusLines(runId)).toContain("reconnected to live session after agetor restart");
+  // The session predates the agent host: it is followed to its end, not reattached.
+  expect(statusLines(runId)).toContain("following a session an earlier version of Agetor started — it is ended when it is done");
   expect(db.runs.events(runId).some((e) => e.stream === "assistant" && e.data.includes("reattached reply"))).toBe(true);
   // onSubagent registered the child; beforeSettle exported it (the fake's
   // canned complete child export) and settled the row.
@@ -628,7 +597,6 @@ test("boot reconcile reattaches a running opencode run with the subagent hooks w
   expect(row?.parentKind).toBe("opencode_subagent");
   expect(row?.status).toBe("completed");
   expect(db.tasks.get(taskId)?.column).toBe("review");
-  setTmux("absent");
 });
 
 /**
@@ -642,7 +610,7 @@ async function seedReattachableRun(opts: {
   logLines: string[];
   breadcrumb?: string;
 }): Promise<{ taskId: string; runId: string }> {
-  const { opencodeLogPath, opencodeExitPath, opencodeSessionNameFor } = await import("./opencode-tmux.ts");
+  const { opencodeLogPath, opencodeExitPath, opencodeSessionNameFor } = await legacyOpencodePaths();
   const { taskId, runId } = insertTaskWithRun({
     agent: "opencode",
     column: "running",
@@ -710,10 +678,9 @@ async function withUnfinishedExports(
   }
 }
 
-test("boot reattach settles children from the turn's recorded server mode: a Standalone line fails them", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("boot reattach settles children from the turn's recorded server mode: a Standalone line fails them", async () => {
   // The task now says Shared; the turn's own D-19 line says it ran Standalone
   // — its private server (and the child with it) died with the turn.
-  setTmux("live");
   const { opencodeSubagentId } = await import("./opencode-subagents.ts");
   const sessionId = `ses_reatsa${randomUUID().replace(/-/g, "").slice(0, 12)}`;
   const child = `ses_reatsachild${randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -733,12 +700,10 @@ test("boot reattach settles children from the turn's recorded server mode: a Sta
     expect(statusLines(runId)).toContain('OpenCode subagent "Standalone child" stopped when the turn ended');
     expect(db.tasks.get(taskId)?.column).toBe("review");
   } finally {
-    setTmux("absent");
   }
 });
 
-test("boot reattach with no recorded line treats the turn as v2 Shared: an unfinished child is orphaned", async () => {
-  setTmux("live");
+test.skipIf(AGETOR_WINDOWS_SKIP)("boot reattach with no recorded line treats the turn as v2 Shared: an unfinished child is orphaned", async () => {
   const { opencodeSubagentId } = await import("./opencode-subagents.ts");
   const sessionId = `ses_reatsh${randomUUID().replace(/-/g, "").slice(0, 12)}`;
   const child = `ses_reatshchild${randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -756,14 +721,12 @@ test("boot reattach with no recorded line treats the turn as v2 Shared: an unfin
       'OpenCode subagent "Shared child" is still running — its tab fills when a later turn finishes',
     );
   } finally {
-    setTmux("absent");
   }
 });
 
-test("boot reattach reads the CLI line from the turn's breadcrumb, not the binary installed now", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("boot reattach reads the CLI line from the turn's breadcrumb, not the binary installed now", async () => {
   // A v1 turn (the captured v1 subagent run) reattached after the harness's
   // binary was upgraded to v2: parsed with the v1 mapper, its child failed.
-  setTmux("live");
   const { opencodeSubagentId } = await import("./opencode-subagents.ts");
   // The fixture's child id is renamed: subagent row ids derive from it, and
   // other test files (one shared db per `bun test` process) register it too.
@@ -785,7 +748,6 @@ test("boot reattach reads the CLI line from the turn's breadcrumb, not the binar
     expect(db.subagents.get(opencodeSubagentId(child))?.status).toBe("failed");
     expect(statusLines(runId)).toContain('OpenCode subagent "List files in directory" stopped when the turn ended');
   } finally {
-    setTmux("absent");
   }
 });
 
@@ -800,7 +762,7 @@ function importedProvenance(status: ImportedOpencodeSession["status"], error: st
   };
 }
 
-test("imported OpenCode task: Run is refused; send refuses importing/failed and resumes the seed run's session once ready", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("imported OpenCode task: Run is refused; send refuses importing/failed and resumes the seed run's session once ready", async () => {
   const task = await newTask();
   const seedRunId = randomUUID();
   const now = Date.now();
@@ -846,7 +808,7 @@ test("imported OpenCode task: Run is refused; send refuses importing/failed and 
   expect(statusLines(sent.runId)).toContain("resuming OpenCode session ses_impo…");
 });
 
-test("imported OpenCode duplicate whose claim belongs to another task is refused", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("imported OpenCode duplicate whose claim belongs to another task is refused", async () => {
   const winner = await newTask();
   const loser = await newTask();
   const seedRunId = randomUUID();

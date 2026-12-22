@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterAll, afterEach } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,7 +26,6 @@ const ENV_OVERRIDES: Record<string, string> = {
   AGETOR_CLAUDE_DRIVER: "fake",
   AGETOR_CLAUDE_BIN: "/bin/echo",
   AGETOR_CLAUDE_ARGS: "",
-  AGETOR_TMUX_BIN: "/bin/echo",
 };
 const savedEnv: Record<string, string | undefined> = {};
 for (const [k, v] of Object.entries(ENV_OVERRIDES)) {
@@ -34,18 +38,18 @@ const workdirs: string[] = [];
 let server: { stop: () => void } | null = null;
 let token = "";
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   const { startApiServer, API_TOKEN } = await import("./server.ts");
   server = startApiServer() as unknown as { stop: () => void };
   token = API_TOKEN;
 });
 
-afterEach(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterEach(async () => {
   const { __resetLaunchFreezeForTest } = await import("./orchestrator.ts");
   __resetLaunchFreezeForTest();
 });
 
-afterAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(async () => {
   const { __resetLaunchFreezeForTest, deleteTask } = await import("./orchestrator.ts");
   __resetLaunchFreezeForTest();
   server?.stop();
@@ -100,12 +104,12 @@ async function makeClaudeTask(): Promise<string> {
   return created.task.id;
 }
 
-test("POST /tasks/:id/start answers 503 launches-frozen while frozen, and starts again once the freeze is lifted", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("POST /tasks/:id/start answers 503 launches-frozen while frozen, and starts again once the freeze is lifted", async () => {
   const { freezeLaunches, LAUNCHES_FROZEN_REASON } = await import("./orchestrator.ts");
   const { runs } = await import("./db.ts");
   const taskId = await makeClaudeTask();
 
-  freezeLaunches();
+  await freezeLaunches();
   const refused = await post(`/tasks/${taskId}/start`);
   expect(refused.status).toBe(503);
   expect(refused.json).toEqual({ error: LAUNCHES_FROZEN_REASON, code: "launches-frozen" });
@@ -121,7 +125,7 @@ test("POST /tasks/:id/start answers 503 launches-frozen while frozen, and starts
   await waitFor(() => runs.listForTask(taskId).every((r) => r.status !== "running"));
 });
 
-test("a frozen core refuses a follow-up message without creating a run, and an fx resume before any other check", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a frozen core refuses a follow-up message without creating a run, and an fx resume before any other check", async () => {
   const { freezeLaunches, startTask, LAUNCHES_FROZEN_REASON } = await import("./orchestrator.ts");
   const { runs, tasks } = await import("./db.ts");
   const taskId = await makeClaudeTask();
@@ -131,7 +135,7 @@ test("a frozen core refuses a follow-up message without creating a run, and an f
   const before = runs.listForTask(taskId).length;
   const eventsBefore = runs.eventsForTask(taskId).length;
 
-  freezeLaunches();
+  await freezeLaunches();
   const sent = await post(`/runs/${started.runId}/input`, { line: "one more thing" });
   expect(sent.status).toBe(200);
   expect(sent.json).toEqual({ delivered: false, reason: LAUNCHES_FROZEN_REASON });
@@ -146,7 +150,7 @@ test("a frozen core refuses a follow-up message without creating a run, and an f
   expect(resumed.json).toEqual({ error: LAUNCHES_FROZEN_REASON });
 });
 
-test("a frozen core refuses pipeline start, restart, advance and retry with the freeze reason", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a frozen core refuses pipeline start, restart, advance and retry with the freeze reason", async () => {
   const { freezeLaunches, createTask, LAUNCHES_FROZEN_REASON } = await import("./orchestrator.ts");
   const { tasks, pipelines, agentProfiles } = await import("./db.ts");
   const { newStep } = await import("../shared/pipeline.ts");
@@ -178,7 +182,7 @@ test("a frozen core refuses pipeline start, restart, advance and retry with the 
   const parentId = created.task.id;
   const runBefore = JSON.stringify(tasks.get(parentId)?.pipelineRun ?? null);
 
-  freezeLaunches();
+  await freezeLaunches();
   const start = await post(`/tasks/${parentId}/start`);
   expect(start.status).toBe(503);
   expect(start.json.code).toBe("launches-frozen");

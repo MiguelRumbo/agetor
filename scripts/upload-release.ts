@@ -12,6 +12,9 @@
 //        - artifacts/<channel>-macos-arm64-update.json   (updater manifest)
 //      The DMG is intentionally unversioned so agetor.dev can link at
 //      releases/latest/download/Agetor-arm64.dmg without per-release edits.
+//      A Windows or Linux build uploads its own assets the same way (the
+//      Linux names are in scripts/linux-artifacts.ts), and only the names it
+//      built are replaced, so one platform never removes another's.
 //   3. Each filename is preserved verbatim — Electrobun's updater fetches
 //      <baseUrl>/<channel>-macos-arm64-update.json and expects an exact match.
 //
@@ -21,7 +24,9 @@
 
 import { existsSync, statSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { ARTIFACTS_DIR } from "./artifacts-dir.ts";
+import { LINUX_ARCHES, linuxArtifactNames, linuxCliAssetName } from "./linux-artifacts.ts";
 
 const REPO = "alamops/agetor";
 const API = "https://api.github.com";
@@ -108,7 +113,7 @@ async function deleteAsset(assetId: number): Promise<void> {
 }
 
 async function uploadAsset(release: ReleaseRecord, filePath: string): Promise<void> {
-  const name = filePath.split("/").pop()!;
+  const name = basename(filePath);
   const size = statSync(filePath).size;
   // upload_url is templated: ".../assets{?name,label}" — strip the template
   // before appending our own query string.
@@ -151,41 +156,91 @@ async function uploadAsset(release: ReleaseRecord, filePath: string): Promise<vo
 }
 
 async function main() {
-  const artifactsDir = "artifacts";
-  if (!existsSync(artifactsDir)) fail(`${artifactsDir}/ does not exist — run 'bun run build:stable' first.`);
+  const artifactsDir = ARTIFACTS_DIR;
+  if (!existsSync(artifactsDir)) fail(`${artifactsDir}/ does not exist — run the platform build first.`);
   const files = await readdir(artifactsDir);
 
-  // Pick the three files the release ships. Filenames are pinned by
-  // electrobun build / rename-dmg, so a hardcoded shape is fine here.
-  const dmg = files.find((f) => f === "Agetor-arm64.dmg");
-  const tarZst = files.find((f) => f === "stable-macos-arm64-Agetor.app.tar.zst");
-  const updateJson = files.find((f) => f === "stable-macos-arm64-update.json");
-  const missing = (
-    !dmg ? ["DMG"] : []
-  ).concat(
-    !tarZst ? ["update bundle (.app.tar.zst)"] : [],
-    !updateJson ? ["update.json"] : [],
-  );
+  // Pick the platform bundle(s) present. A macOS host produces the DMG +
+  // .app.tar.zst + update.json; a Windows host produces the Setup zip +
+  // Agetor.tar.zst + update.json. A release may carry either or both (a
+  // maintainer can upload the other platform's artifacts into the same
+  // artifacts/ folder before running this). Filenames are pinned by the
+  // build scripts, so a hardcoded shape is fine here.
+  const mac = {
+    dmg: files.find((f) => f === "Agetor-arm64.dmg"),
+    tar: files.find((f) => f === "stable-macos-arm64-Agetor.app.tar.zst"),
+    update: files.find((f) => f === "stable-macos-arm64-update.json"),
+  };
+  const win = {
+    exe: files.find((f) => f === "Agetor.exe"),
+    zip: files.find((f) => /^stable-win-x64-Agetor-Setup.*\.zip$/.test(f))
+      ?? files.find((f) => f === "Agetor-win-x64.zip"),
+    tar: files.find((f) => f === "stable-win-x64-Agetor.tar.zst"),
+    update: files.find((f) => f === "stable-win-x64-update.json"),
+  };
+  // A Linux build produces one set per arch (x64 on ubuntu-latest, arm64 on an
+  // arm runner); each set present must be whole (scripts/linux-artifacts.ts).
+  const linux = LINUX_ARCHES.map((arch) => {
+    const n = linuxArtifactNames("stable", arch);
+    return {
+      arch,
+      download: files.find((f) => f === n.download),
+      installer: files.find((f) => f === n.installer),
+      tar: files.find((f) => f === n.updateBundle),
+      update: files.find((f) => f === n.updateJson),
+    };
+  }).filter((l) => l.download || l.installer || l.tar || l.update);
+  const hasMac = !!(mac.dmg || mac.tar || mac.update);
+  const hasWin = !!(win.exe || win.zip || win.tar || win.update);
+  const hasLinux = linux.length > 0;
+  if (!hasMac && !hasWin && !hasLinux) fail(`no macOS, Windows or Linux bundle in ${artifactsDir}/ — run a build first.`);
+  const missing: string[] = [];
+  if (hasMac) {
+    if (!mac.dmg) missing.push("DMG");
+    if (!mac.tar) missing.push("macOS update bundle (.app.tar.zst)");
+    if (!mac.update) missing.push("macOS update.json");
+  }
+  if (hasWin) {
+    if (!win.exe) missing.push("Windows GUI app (Agetor.exe)");
+    if (!win.zip) missing.push("Windows installer (.zip)");
+    if (!win.tar) missing.push("Windows update bundle (Agetor.tar.zst)");
+    if (!win.update) missing.push("Windows update.json");
+  }
+  for (const l of linux) {
+    if (!l.download) missing.push(`Linux ${l.arch} download (${linuxArtifactNames("stable", l.arch).download})`);
+    if (!l.installer) missing.push(`Linux ${l.arch} installer (.tar.gz)`);
+    if (!l.tar) missing.push(`Linux ${l.arch} update bundle (Agetor.tar.zst)`);
+    if (!l.update) missing.push(`Linux ${l.arch} update.json`);
+  }
   if (missing.length) fail(`missing ${missing.join(", ")} in ${artifactsDir}/.`);
 
-  // CLI assets (built by `bun run build:cli`). Optional — a DMG-only release
-  // still works — but a normal release ships all three so the curl|sh installer
-  // at …/latest/download/install.sh + agetor-arm64 stays current. Filenames are
-  // stable across releases, so the unversioned download URLs never change.
-  const cliAssets = ["agetor-arm64", "agetor-arm64.sha256", "install.sh"].filter((n) =>
-    files.includes(n),
-  );
+  // CLI assets (built by `bun run build:cli`). Optional — a bundle-only release
+  // still works — but a normal release ships the installer for each built
+  // platform so …/latest/download/install.sh (and install.ps1) stays current.
+  // Filenames are stable across releases, so the unversioned URLs never change.
+  const cliAssets = [
+    "agetor-arm64",
+    "agetor-arm64.sha256",
+    "install.sh",
+    "agetor-cli-windows-x64.exe",
+    "agetor-cli-windows-x64.exe.sha256",
+    "core-worker.js",
+    "core-worker.js.sha256",
+    "install.ps1",
+    ...LINUX_ARCHES.flatMap((arch) => [linuxCliAssetName(arch), `${linuxCliAssetName(arch)}.sha256`]),
+  ].filter((n) => files.includes(n));
   if (!cliAssets.length) {
     console.warn(
-      "[upload-release] no CLI assets in artifacts/ — run 'bun run build:cli' to ship the curl|sh installer",
+      "[upload-release] no CLI assets in artifacts/ — run 'bun run build:cli' to ship the installers",
     );
-  } else if (cliAssets.length < 3) {
-    console.warn(`[upload-release] partial CLI assets (${cliAssets.join(", ")}) — re-run 'bun run build:cli'`);
   }
 
-  const toUpload = [dmg!, tarZst!, updateJson!, ...cliAssets].map((n) =>
-    join(artifactsDir, n),
-  );
+  const platformAssets = [
+    mac.dmg, mac.tar, mac.update,
+    win.exe, win.zip, win.tar, win.update,
+    ...linux.flatMap((l) => [l.download, l.installer, l.tar, l.update]),
+  ].filter((n): n is string => !!n);
+  const toUpload = [...platformAssets, ...cliAssets].map((n) => join(artifactsDir, n));
 
   const notes = process.env.AGETOR_RELEASE_NOTES;
 
@@ -193,14 +248,17 @@ async function main() {
   let release = await findExistingRelease(TAG);
   if (release) {
     // Releasing a hotfix on the same tag would otherwise 422 with
-    // "already_exists" per-asset. Delete the existing assets first so the
-    // re-upload is idempotent — but never delete the release itself, since
-    // the auto-updater's URL keys off the tag.
-    if (release.assets.length) {
-      console.log(`[upload-release] replacing ${release.assets.length} existing asset(s)`);
-      for (const a of release.assets) await deleteAsset(a.id);
+    // "already_exists" per-asset. Replace only the assets this run is about to
+    // upload, so publishing one platform never deletes the other platform's
+    // assets from the same release. Never delete the release itself, since the
+    // auto-updater's URL keys off the tag.
+    const names = new Set(toUpload.map((f) => basename(f)));
+    const stale = release.assets.filter((a) => names.has(a.name));
+    if (stale.length) {
+      console.log(`[upload-release] replacing ${stale.length} existing asset(s)`);
+      for (const a of stale) await deleteAsset(a.id);
     } else {
-      console.log("[upload-release] reusing existing empty release");
+      console.log("[upload-release] keeping existing assets; adding new ones");
     }
     // Only seed the body on re-cut if the existing release has no manually
     // edited notes — clobbering hand-written highlights on a hotfix re-upload
@@ -220,6 +278,17 @@ async function main() {
   } else {
     console.log(`[upload-release] creating release ${TAG}`);
     release = await createRelease(TAG, notes);
+  }
+
+  // The old CLI asset name looked like the desktop app. Remove it when the
+  // renamed CLI is being published so users aren't offered a console binary
+  // where they expect the GUI.
+  if (hasWin) {
+    for (const asset of release.assets) {
+      if (asset.name === "agetor-windows-x64.exe" || asset.name === "agetor-windows-x64.exe.sha256") {
+        await deleteAsset(asset.id);
+      }
+    }
   }
 
   for (const f of toUpload) await uploadAsset(release, f);

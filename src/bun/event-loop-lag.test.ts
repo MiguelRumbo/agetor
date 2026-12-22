@@ -8,9 +8,11 @@ import {
   beginLagLabel,
   currentLagLabel,
   setLagStallSink,
+  stallEvidence,
   startLagMonitor,
   stopLagMonitor,
   type LagStall,
+  type LagUsageSnapshot,
 } from "./event-loop-lag";
 
 const reports: LagStall[] = [];
@@ -61,7 +63,7 @@ describe("event-loop-lag monitor", () => {
     const lines = warnings.filter((w) => w.includes("core was unresponsive"));
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatch(
-      /^\[agetor\] core was unresponsive for \d+\.\ds during attach subagent watcher · task task-1 \(cpu \d+\.\ds\)$/,
+      /^\[agetor\] core was unresponsive for \d+\.\ds during attach subagent watcher · task task-1 \(cpu \d+\.\ds\) \{.*\}$/,
     );
   });
 
@@ -107,7 +109,97 @@ describe("event-loop-lag monitor", () => {
     await waitForReports(1);
     expect(reports[0]!.label).toBeNull();
     expect(reports[0]!.ctx).toBeNull();
-    expect(warnings.some((w) => /during idle \(cpu \d+\.\ds\)$/.test(w))).toBe(true);
+    expect(warnings.some((w) => / during idle \(cpu \d+\.\ds\) \{/.test(w))).toBe(true);
+  });
+
+  test("an unlabelled stall is still written, with the structured detail, via console.warn", async () => {
+    // No label and no runId: the sink-side status line never fires for this, so
+    // the console.warn (teed into core.log) is the only trace.
+    startLagMonitor({ sampleMs: 20, stallMs: 150, force: true });
+    Bun.sleepSync(400);
+    await waitForReports(1);
+    const line = warnings.find((w) => w.includes("core was unresponsive"))!;
+    expect(line).toBeDefined();
+    const detail = JSON.parse(line.slice(line.indexOf("{")));
+    expect(detail.label).toBe("idle");
+    expect(detail.lagMs).toBeGreaterThanOrEqual(150);
+    expect(detail.overlaps).toEqual([]);
+    expect(detail.taskId).toBeUndefined();
+  });
+
+  test("a stall line carries what the process did during it: CPU time, major faults, involuntary switches, RSS", async () => {
+    let clock = 0;
+    let usage: LagUsageSnapshot = { cpuMs: 1000, majorFaults: 10, involuntarySwitches: 5 };
+    startLagMonitor({
+      sampleMs: 5,
+      stallMs: 1000,
+      now: () => clock,
+      force: true,
+      usage: () => usage,
+      rssMb: () => 321,
+    });
+    // A 3 s stall in which the process used 40 ms of CPU and paged 900 times:
+    // the thread was waiting on memory, not computing.
+    clock += 3000;
+    usage = { cpuMs: 1040.4, majorFaults: 910, involuntarySwitches: 7 };
+    await waitForReports(1);
+    const line = warnings.find((w) => w.includes("core was unresponsive"))!;
+    const detail = JSON.parse(line.slice(line.indexOf("{")));
+    expect(detail.process).toEqual({ cpuMs: 40, majorFaults: 900, involuntarySwitches: 2, rssMb: 321 });
+  });
+
+  test("the stall line has no process block when the counters cannot be read", async () => {
+    let clock = 0;
+    startLagMonitor({ sampleMs: 5, stallMs: 1000, now: () => clock, force: true, usage: () => null, rssMb: () => 100 });
+    clock += 2000;
+    await waitForReports(1);
+    const line = warnings.find((w) => w.includes("core was unresponsive"))!;
+    const detail = JSON.parse(line.slice(line.indexOf("{")));
+    expect(detail.process).toBeUndefined();
+  });
+
+  test("stallEvidence: differences of the counters, never negative, null when a snapshot is missing", () => {
+    const a = { cpuMs: 10, majorFaults: 4, involuntarySwitches: 9 };
+    const b = { cpuMs: 1510.6, majorFaults: 4, involuntarySwitches: 3 };
+    expect(stallEvidence(a, b, 50)).toEqual({ cpuMs: 1501, majorFaults: 0, involuntarySwitches: 0, rssMb: 50 });
+    expect(stallEvidence(null, b, 50)).toBeNull();
+    expect(stallEvidence(a, null, 50)).toBeNull();
+    expect(stallEvidence(a, b, null)).toBeNull();
+  });
+
+  test("the default counters come from process.resourceUsage()", async () => {
+    startLagMonitor({ sampleMs: 20, stallMs: 150, force: true });
+    const until = performance.now() + 400;
+    while (performance.now() < until) { /* hold the thread, computing */ }
+    await waitForReports(1);
+    const line = warnings.find((w) => w.includes("core was unresponsive"))!;
+    const detail = JSON.parse(line.slice(line.indexOf("{")));
+    // The thread computed all through the stall. On a loaded machine it may get
+    // only part of a core, so the floor is well under the 400 ms.
+    expect(detail.process.cpuMs).toBeGreaterThan(20);
+    expect(detail.process.rssMb).toBeGreaterThan(0);
+    expect(typeof detail.process.majorFaults).toBe("number");
+  });
+
+  test("a stall line lists every overlapping label with its overlap and the task/run ids", async () => {
+    let clock = 0;
+    startLagMonitor({ sampleMs: 5, stallMs: 1000, now: () => clock, force: true });
+    const endOuter = beginLagLabel("boot reattach", { taskId: "t1" });
+    const endInner = beginLagLabel("attach subagent watcher", { taskId: "t1", runId: "r1" });
+    clock += 2000;
+    endInner();
+    endOuter();
+    await waitForReports(1);
+    const line = warnings.find((w) => w.includes("core was unresponsive"))!;
+    const detail = JSON.parse(line.slice(line.indexOf("{")));
+    expect(detail.label).toBe("attach subagent watcher");
+    expect(detail.taskId).toBe("t1");
+    expect(detail.runId).toBe("r1");
+    expect(detail.overlaps.map((o: { label: string }) => o.label).sort()).toEqual([
+      "attach subagent watcher",
+      "boot reattach",
+    ]);
+    for (const o of detail.overlaps) expect(o.overlapMs).toBeGreaterThan(1900);
   });
 
   test("a short block under the stall bar is not reported", async () => {
@@ -164,7 +256,7 @@ describe("event-loop-lag monitor", () => {
     cpu += 100;
     await waitForReports(1);
     expect(reports[0]!.cpuMs).toBe(100);
-    expect(warnings.at(-1)).toBe("[agetor] core was unresponsive for 3.0s during idle (cpu 0.1s)");
+    expect(warnings.at(-1)).toStartWith("[agetor] core was unresponsive for 3.0s during idle (cpu 0.1s) {");
   });
 
   test("a disposer is idempotent and removes exactly its own entry", () => {

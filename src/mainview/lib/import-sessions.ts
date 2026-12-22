@@ -5,6 +5,7 @@
  */
 import { MISSING_FOLDER_IMPORT_ERROR } from "../../shared/claude-session-meta.ts";
 import type { OpencodeSessionListItem } from "../../shared/types.ts";
+import { t } from "./i18n";
 
 export const OPENCODE_BUSY_COPY = "OpenCode is still working on this session";
 export const OPENCODE_BUSY_UNKNOWN_COPY = "Couldn't check whether OpenCode is still working on this session";
@@ -92,7 +93,7 @@ export function mergeByActivity<A, B>(
 /** "Codex", "Codex and Cursor", "Codex, Cursor and OpenCode". */
 export function joinLabels(labels: readonly string[]): string {
   if (labels.length <= 1) return labels[0] ?? "";
-  return `${labels.slice(0, -1).join(", ")} and ${labels[labels.length - 1]}`;
+  return `${labels.slice(0, -1).join(", ")} ${t("and")} ${labels[labels.length - 1]}`;
 }
 
 /** Toast copy for `harnesses_auto_enabled`, or `null` when nothing was
@@ -101,10 +102,12 @@ export function autoEnabledToastText(harnessIds: readonly string[], labels: read
   const names = harnessIds.map((id, i) => labels[i]?.trim() || id).filter((name) => name.length > 0);
   if (names.length === 0) return null;
   const one = names.length === 1;
-  return `Turned on ${joinLabels(names)} because ${one ? "it's" : "they're"} installed — turn ${one ? "it" : "them"} off in Settings`;
+  return one
+    ? t("Turned on {names} because it's installed — turn it off in Settings", { names: joinLabels(names) })
+    : t("Turned on {names} because they're installed — turn them off in Settings", { names: joinLabels(names) });
 }
 
 /** Toast copy for `opencode_sessions_found`, mirroring the Claude one. */
 export function opencodeSessionsFoundText(count: number): string {
-  return `${count} OpenCode session${count === 1 ? "" : "s"} found outside Agetor — Review`;
+  return (count === 1 ? t("{count} OpenCode session found outside Agetor — Review", { count }) : t("{count} OpenCode sessions found outside Agetor — Review", { count }));
 }

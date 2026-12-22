@@ -1,6 +1,7 @@
-import { test, expect } from "bun:test";
+import { describe, test, expect } from "bun:test";
 import {
   AGENT_OPTIONS,
+  AUTO_ENABLE_KINDS,
   CATALOG_SCOPED_KINDS,
   CODE_PLAN_MODE,
   CURSOR_MODEL_SPECS,
@@ -18,13 +19,17 @@ import {
   MODEL_MIN_CLI_VERSION,
   PERMISSION_MODE_STATUS_PREFIX,
   defaultModeFor,
+  defaultModeForHarness,
   isInternalStatusSentinel,
   retainableEfforts,
   supportedEfforts,
   supportedModes,
+  antigravityModelArg,
+  tightenedModeForHarnessMove,
   type AgentKind,
   type GlobalEvent,
 } from "./types.ts";
+import { ANTIGRAVITY_GOOGLE_DEFAULT_MODE } from "./antigravity-gate.ts";
 
 /* ── isInternalStatusSentinel ────────────────────────────────────────────── */
 
@@ -106,10 +111,11 @@ test("for every AgentKind, CODE_PLAN_MODE[kind].code equals AGENT_OPTIONS[kind].
   }
 });
 
-test("for every AgentKind, CODE_PLAN_MODE[kind].plan is a mode id that kind actually offers", () => {
+test("only plan-capable kinds offer CODE_PLAN_MODE[kind].plan", () => {
   for (const kind of KINDS) {
     const validIds = AGENT_OPTIONS[kind].modes.map((m) => m.id);
-    expect(validIds).toContain(CODE_PLAN_MODE[kind].plan);
+    if (kind === "rovo") expect(validIds).toEqual(["ask"]);
+    else expect(validIds).toContain(CODE_PLAN_MODE[kind].plan);
   }
 });
 
@@ -678,56 +684,98 @@ test("cursor picker lists Gemini Flash newest-first: 3.8 before 3.7 before 3.6",
   }
 });
 
-/* ── antigravity: Gemini 4 Argon rows + effort-in-id (docs/plans/add-gemini-4-argon.md) ── */
+/* ── antigravity: grouped base models + effort ladders ───────────────────── */
 
-test("antigravity picker leads with the three Gemini 4 Argon effort rows, and the default stays 3.8 Flash (High) right behind them", () => {
+test("antigravity picker leads with Gemini 4 Neon, which is the default, with Gemini 4 Argon right behind it", () => {
   const ids = AGENT_OPTIONS.antigravity.models.map((m) => m.id);
-  expect(ids.slice(0, 3)).toEqual([
-    "gemini-4-argon-high",
-    "gemini-4-argon-medium",
-    "gemini-4-argon-low",
-  ]);
-  expect(DEFAULT_MODEL.antigravity).toBe("gemini-3.8-flash-high");
-  expect(ids.indexOf(DEFAULT_MODEL.antigravity)).toBe(3);
-  expect(AGENT_OPTIONS.antigravity.models.slice(0, 3).map((m) => m.label)).toEqual([
-    "Gemini 4 Argon (High)",
-    "Gemini 4 Argon (Medium)",
-    "Gemini 4 Argon (Low)",
+  expect(ids[0]).toBe("gemini-4-neon");
+  expect(DEFAULT_MODEL.antigravity).toBe("gemini-4-neon");
+  expect(ids.indexOf(DEFAULT_MODEL.antigravity)).toBe(0);
+  expect(AGENT_OPTIONS.antigravity.models.slice(0, 2).map((m) => m.label)).toEqual([
+    "Gemini 4 Neon",
+    "Gemini 4 Argon",
   ]);
 });
 
-test("antigravity no longer offers the deprecated 3.7 Flash rows (migration 066), still 18 curated rows", () => {
+test("antigravity composes its default model and effort into the exact agy id", () => {
+  expect(antigravityModelArg(DEFAULT_MODEL.antigravity, null)).toBe("gemini-4-neon-high");
+  expect(antigravityModelArg("gemini-4-neon", "xhigh")).toBe("gemini-4-neon-xhigh");
+  expect(antigravityModelArg("gemini-4-neon", "low")).toBe("gemini-4-neon-low");
+});
+
+test("antigravity's curated rows are Gemini families; the other models `agy models` lists come from discovery", () => {
+  for (const m of AGENT_OPTIONS.antigravity.models) expect(m.id.startsWith("gemini-")).toBe(true);
+});
+
+test("antigravity composes the curated Carbon and Hydrogen ids agy lists; Carbon has no xhigh", () => {
+  expect(antigravityModelArg("gemini-4-carbon", null)).toBe("gemini-4-carbon-high");
+  expect(antigravityModelArg("gemini-4-carbon", "medium")).toBe("gemini-4-carbon-medium");
+  expect(antigravityModelArg("gemini-4-carbon", "low")).toBe("gemini-4-carbon-low");
+  expect(antigravityModelArg("gemini-4-carbon", "xhigh")).toBe("gemini-4-carbon-high");
+  expect(antigravityModelArg("gemini-4-hydrogen", null)).toBe("gemini-4-hydrogen-high");
+  expect(antigravityModelArg("gemini-4-hydrogen", "xhigh")).toBe("gemini-4-hydrogen-xhigh");
+  expect(antigravityModelArg("gemini-4-hydrogen", "medium")).toBe("gemini-4-hydrogen-medium");
+  expect(antigravityModelArg("gemini-4-hydrogen", "low")).toBe("gemini-4-hydrogen-low");
+});
+
+test("antigravity modes: agy's auto first (the Google-account default), then Accept edits, Ask everything, Plan, Full access", () => {
+  expect(AGENT_OPTIONS.antigravity.modes.map((m) => [m.id, m.label])).toEqual([
+    ["auto", "Auto (sandboxed)"],
+    ["ask", "Accept edits"],
+    ["askAll", "Ask everything"],
+    ["plan", "Plan only"],
+    ["yolo", "Full access"],
+  ]);
+  expect(AGENT_OPTIONS.antigravity.modes[0]?.id).toBe(ANTIGRAVITY_GOOGLE_DEFAULT_MODE);
+  expect(CODE_PLAN_MODE.antigravity).toEqual({ code: ANTIGRAVITY_GOOGLE_DEFAULT_MODE, plan: "plan" });
+  // No mode is reserved for a key account.
+  for (const m of AGENT_OPTIONS.antigravity.modes) expect(m.hint).not.toMatch(/API key|Enterprise/i);
+});
+
+test("antigravity no longer offers the deprecated 3.7 Flash rows (migration 066), 7 grouped curated Gemini families", () => {
   const ids = AGENT_OPTIONS.antigravity.models.map((m) => m.id);
   for (const id of ids) expect(id.startsWith("gemini-3.7-flash")).toBe(false);
-  expect(ids.length).toBe(18);
+  expect(ids).toEqual([
+    "gemini-4-neon",
+    "gemini-4-argon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.1-pro",
+  ]);
 });
 
-test("MODEL_EFFORT_SUPPORT.antigravity keys exactly match the antigravity picker ids (both directions) and every value is empty — effort rides in the id", () => {
+test("MODEL_EFFORT_SUPPORT.antigravity keys exactly match the antigravity curated base ids with their effort ladders", () => {
   const catalogIds = new Set(AGENT_OPTIONS.antigravity.models.map((m) => m.id));
   const effortKeys = new Set(Object.keys(MODEL_EFFORT_SUPPORT.antigravity));
   for (const id of catalogIds) expect(effortKeys.has(id)).toBe(true);
   for (const key of effortKeys) expect(catalogIds.has(key)).toBe(true);
   expect(effortKeys.size).toBe(catalogIds.size);
-  for (const supported of Object.values(MODEL_EFFORT_SUPPORT.antigravity)) {
-    expect(supported).toEqual([]);
-  }
+  expect(MODEL_EFFORT_SUPPORT.antigravity["gemini-4-neon"]).toEqual(["xhigh", "high", "medium", "low"]);
+  expect(MODEL_EFFORT_SUPPORT.antigravity["gemini-4-argon"]).toEqual(["high", "medium", "low"]);
+  expect(MODEL_EFFORT_SUPPORT.antigravity["gemini-4-carbon"]).toEqual(["high", "medium", "low"]);
+  expect(MODEL_EFFORT_SUPPORT.antigravity["gemini-4-hydrogen"]).toEqual(["xhigh", "high", "medium", "low"]);
+  expect(MODEL_EFFORT_SUPPORT.antigravity["gemini-3.8-flash"]).toEqual(["high", "medium", "low"]);
+  expect(MODEL_EFFORT_SUPPORT.antigravity["gemini-3.1-pro"]).toEqual(["high", "low"]);
+  expect(MODEL_EFFORT_SUPPORT.antigravity["gpt-oss-120b"]).toBeUndefined();
 });
 
-test("every antigravity Gemini 4 Argon hint flags the id as unconfirmed and points at `agy models`", () => {
-  const argon = AGENT_OPTIONS.antigravity.models.filter((m) => m.id.startsWith("gemini-4-argon-"));
-  expect(argon.length).toBe(3);
-  for (const row of argon) {
-    expect(row.hint).toContain("unconfirmed");
-    expect(row.hint).toContain("agy models");
-    expect(row.hint).toContain("AI Ultra");
-  }
+test("antigravity Gemini 4 Argon hint notes AI Ultra / Gemini Enterprise eligibility", () => {
+  const argon = AGENT_OPTIONS.antigravity.models.find((m) => m.id === "gemini-4-argon");
+  expect(argon).toBeDefined();
+  expect(argon?.hint).toContain("AI Ultra");
+});
+
+test("the built-in antigravity row is one of the kinds turned on once its CLI is found", () => {
+  expect(AUTO_ENABLE_KINDS.has("antigravity")).toBe(true);
 });
 
 /* ── defaultModeFor (docs/plans/fx-recovery-follow-ups.md §3.6) ─────────── */
 
-test("defaultModeFor: auto for every AgentKind except fx, which is yolo (Full access)", () => {
+test("defaultModeFor: auto for every AgentKind except fx (yolo) and Rovo (ask)", () => {
   for (const kind of KINDS) {
-    expect(defaultModeFor(kind)).toBe(kind === "fx" ? "yolo" : "auto");
+    expect(defaultModeFor(kind)).toBe(kind === "fx" ? "yolo" : kind === "rovo" ? "ask" : "auto");
   }
   // Explicit, non-loop pins so a future kind added to the union can't
   // silently change fx's own expectation without this test noticing.
@@ -738,6 +786,71 @@ test("defaultModeFor: auto for every AgentKind except fx, which is yolo (Full ac
   expect(defaultModeFor("fx")).toBe("yolo");
   expect(defaultModeFor("antigravity")).toBe("auto");
   expect(defaultModeFor("opencode")).toBe("auto");
+});
+
+test("defaultModeForHarness: antigravity follows the sign-in class, every other kind its kind default", () => {
+  const h = (kind: AgentKind, home: string | null = null, env: Record<string, string> = {}) => ({ kind, home, env });
+  expect(defaultModeForHarness(h("antigravity"))).toBe(ANTIGRAVITY_GOOGLE_DEFAULT_MODE);
+  // The built-in row stays a Google account whatever its env holds.
+  expect(defaultModeForHarness(h("antigravity", null, { GEMINI_API_KEY: "k" }))).toBe("auto");
+  expect(defaultModeForHarness(h("antigravity", "/tmp/agy-home"))).toBe("auto");
+  expect(defaultModeForHarness(h("antigravity", "/tmp/agy-home", { GEMINI_API_KEY: "k" }))).toBe("yolo");
+  expect(defaultModeForHarness(h("antigravity", "/tmp/agy-home", { AGY_ADC_AUTH: "true" }))).toBe("yolo");
+  expect(defaultModeForHarness(h("codex"))).toBe("auto");
+  expect(defaultModeForHarness(h("fx"))).toBe("yolo");
+  // Another kind's env never moves its default.
+  expect(defaultModeForHarness(h("codex", "/tmp/codex-home", { GEMINI_API_KEY: "k" }))).toBe("auto");
+});
+
+/* ── tightenedModeForHarnessMove (docs/architecture/harness-antigravity.md) ── */
+
+// A stored `yolo` that was only the old harness's default must not follow onto
+// an Antigravity account whose default asks. Each refusing row below has every
+// other input set so the rule would fire without the one condition it names.
+test("tightenedModeForHarnessMove: each condition of the decision table, isolated", () => {
+  type Row = { kind: AgentKind; home: string | null; env: Record<string, string> };
+  const h = (kind: AgentKind, home: string | null = null, env: Record<string, string> = {}): Row => ({ kind, home, env });
+  const google = h("antigravity");
+  const google2 = h("antigravity", "/tmp/agy-google-2");
+  const key = h("antigravity", "/tmp/agy-key", { GEMINI_API_KEY: "k" });
+  const ent = h("antigravity", "/tmp/agy-ent", { AGY_ADC_AUTH: "true" });
+  const rows: [what: string, mode: string | null, from: Row, to: Row, want: string | null][] = [
+    // Fires: the stored `yolo` was the old account's (or kind's) default.
+    ["key → Google", "yolo", key, google, "auto"],
+    ["Enterprise → Google", "yolo", ent, google, "auto"],
+    ["fx → Google", "yolo", h("fx"), google, "auto"],
+    ["key → a Google account with its own home", "yolo", key, google2, "auto"],
+    // Only `yolo` moves: from a yolo-default account onto one that asks.
+    ["a stored ask is the user's pick", "ask", key, google, null],
+    ["a stored askAll is the user's pick", "askAll", key, google, null],
+    ["a stored plan is the user's pick", "plan", key, google, null],
+    ["a stored auto is the user's pick", "auto", key, google, null],
+    ["an unset mode stays unset", null, key, google, null],
+    // Only onto an Antigravity account: the destination's default asks too.
+    ["key → claude-code", "yolo", key, h("claude-code"), null],
+    ["fx → codex", "yolo", h("fx"), h("codex"), null],
+    // Only when `yolo` was the old default: a Google account's `yolo` was picked.
+    ["Google → another Google account", "yolo", google, google2, null],
+    ["claude-code → Google", "yolo", h("claude-code"), google, null],
+    // Never raised: a destination whose own default is `yolo` keeps it.
+    ["key → Enterprise", "yolo", key, ent, null],
+    ["fx → key", "yolo", h("fx"), key, null],
+  ];
+  for (const [what, mode, from, to, want] of rows) {
+    expect({ what, got: tightenedModeForHarnessMove(mode, from, to) }).toEqual({ what, got: want });
+  }
+
+  // Over every pair and mode, it only ever tightens to the destination default.
+  const all = [google, google2, key, ent, h("fx"), h("claude-code"), h("codex")];
+  for (const mode of ["ask", "askAll", "plan", "auto", "yolo", null]) {
+    for (const from of all) {
+      for (const to of all) {
+        const got = tightenedModeForHarnessMove(mode, from, to);
+        if (got !== null) expect([got, got === defaultModeForHarness(to)]).toEqual([got, true]);
+        expect(got).not.toBe("yolo");
+      }
+    }
+  }
 });
 
 test("defaultModeFor: always equals AGENT_OPTIONS[kind].modes[0].id — the single source of truth it's defined against", () => {
@@ -782,6 +895,8 @@ function describeGlobalEvent(event: GlobalEvent): string {
       return event.kind;
     case "harness-swap":
       return `harness-swap:${event.from}->${event.to}`;
+    case "tasks-changed":
+      return `tasks-changed:${event.cursor}`;
     default:
       return assertNever(event);
   }
@@ -895,4 +1010,17 @@ test("HARNESS_TEMPLATES has a copilot-additional entry isolating via COPILOT_HOM
   expect(t?.home).toBe("{dataDir}/harnesses/copilot-2");
   expect(t?.description).toContain("COPILOT_HOME");
   expect(t?.description).toContain("copilot login");
+});
+
+describe("the typed sign-in result of a Claude agent host (T42)", () => {
+  test("a status line round-trips; anything else is not one", async () => {
+    const { CLAUDE_SIGN_IN_STATUS_PREFIX, parseClaudeSignInStatus, isInternalStatusSentinel } = await import("./types.ts");
+    const line = `${CLAUDE_SIGN_IN_STATUS_PREFIX}${JSON.stringify({ state: "required", message: "Please run /login" })}`;
+    expect(parseClaudeSignInStatus(line)).toEqual({ state: "required", message: "Please run /login" });
+    expect(isInternalStatusSentinel(line)).toBe(true); // never shown as transcript text
+    expect(parseClaudeSignInStatus(`${CLAUDE_SIGN_IN_STATUS_PREFIX}{"state":"fine","message":"x"}`)).toBeNull();
+    expect(parseClaudeSignInStatus(`${CLAUDE_SIGN_IN_STATUS_PREFIX}not json`)).toBeNull();
+    expect(parseClaudeSignInStatus("signed out")).toBeNull();
+    expect(parseClaudeSignInStatus(`${CLAUDE_SIGN_IN_STATUS_PREFIX}${JSON.stringify({ state: "error", message: "x".repeat(900) })}`)?.message.length).toBe(500);
+  });
 });

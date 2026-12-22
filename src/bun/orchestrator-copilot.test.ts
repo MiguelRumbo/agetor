@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterAll } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,10 +12,19 @@ import type { Run } from "../shared/types.ts";
 // db.ts captures AGETOR_DATA_DIR at first import — mkdtemp BEFORE any import
 // that could pull db.ts in transitively.
 process.env.AGETOR_DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-copilot-orch-"));
-const { rmTestDataDir } = await import("./test-data-dir.ts");
+const { rmTestDataDir, snapshotTestEnv } = await import("./test-data-dir.ts");
 const dataDirForCleanup = process.env.AGETOR_DATA_DIR;
+// One case below runs the real driver, on a real agent host: HOME and the other agents' folders are this file's own (S40).
+const restorePins = snapshotTestEnv(["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"]);
+if (!AGETOR_WINDOWS_SKIP) {
+  const pinRoot = mkdtempSync(path.join(tmpdir(), "agetor-copilot-orch-pins-"));
+  process.env.HOME = path.join(pinRoot, "home");
+  process.env.CLAUDE_CONFIG_DIR = path.join(pinRoot, "claude");
+  process.env.CODEX_HOME = path.join(pinRoot, "codex");
+  for (const d of [process.env.HOME, process.env.CLAUDE_CONFIG_DIR, process.env.CODEX_HOME]) mkdirSync(d, { recursive: true });
+}
 
-// Drive copilot through the in-process fake (no tmux, no real CLI). The fake
+// Drive copilot through the in-process fake (no real CLI). The fake
 // calls `onSessionId` synchronously (`fake-copilot-session-<taskId>` on a
 // fresh turn, the resume id otherwise) and plays canned Copilot JSONL through
 // the REAL mapper, settlement and subagent sink.
@@ -42,13 +56,14 @@ process.env.COPILOT_HOME = copilotHomeDir;
 const STREAM = "__agetor_fake_copilot_stream__";
 const PLAN = "__agetor_fake_copilot_plan__";
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   await import("./db.ts");
   const { harnesses } = await import("./db.ts");
   harnesses.setEnabled("copilot", true);
 });
 
-afterAll(() => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
+  restorePins();
   rmTestDataDir(dataDirForCleanup);
 });
 
@@ -119,9 +134,8 @@ async function waitForNewRunSettled(taskId: string, knownIds: string[]): Promise
   return fresh()[0]!;
 }
 
-test("startTask (copilot) mints a run row, persists the self-issued session id, and moves the card to review", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("startTask (copilot) mints a run row, persists the self-issued session id, and moves the card to review", async () => {
   const { runs, tasks } = await import("./db.ts");
-  const { sessionNameFor } = await import("./claude-tmux.ts");
 
   const taskId = await createCopilotTask("do a thing");
   expect(tasks.get(taskId)?.model).toBe("auto");
@@ -132,7 +146,8 @@ test("startTask (copilot) mints a run row, persists the self-issued session id, 
   await waitForRunSettled(taskId, runId);
   const list = runs.listForTask(taskId);
   expect(list.length).toBe(1);
-  expect(list[0]?.tmuxSession).toBe(sessionNameFor(taskId));
+  // A run on an agent host names no terminal session.
+  expect(list[0]?.tmuxSession).toBeNull();
   expect(list[0]?.copilotSessionId).toBe(`fake-copilot-session-${taskId}`);
   // Exactly one session-id column is populated.
   expect(list[0]?.claudeSessionId).toBeNull();
@@ -143,7 +158,7 @@ test("startTask (copilot) mints a run row, persists the self-issued session id, 
   await waitFor(() => tasks.get(taskId)?.column === "review");
 });
 
-test("sendInput (copilot, busy) queues the follow-up; it drains as the next run with the SAME session id", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("sendInput (copilot, busy) queues the follow-up; it drains as the next run with the SAME session id", async () => {
   const { runs, tasks } = await import("./db.ts");
   const { sendInput } = await import("./orchestrator.ts");
 
@@ -167,7 +182,7 @@ test("sendInput (copilot, busy) queues the follow-up; it drains as the next run 
   await waitFor(() => tasks.get(taskId)?.column === "review");
 });
 
-test("a follow-up after a same-kind harness switch starts a fresh session and says why", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a follow-up after a same-kind harness switch starts a fresh session and says why", async () => {
   const { runs, tasks, harnesses } = await import("./db.ts");
   const { sendInput } = await import("./orchestrator.ts");
   harnesses.insert({ id: "copilot-2", kind: "copilot", label: "Copilot 2", home: path.join(copilotHomeDir, "second") });
@@ -191,7 +206,7 @@ test("a follow-up after a same-kind harness switch starts a fresh session and sa
   expect(second.agent).toBe("copilot-2");
 });
 
-test("a resume whose session dir is missing under this COPILOT_HOME starts fresh; once it exists the next follow-up resumes", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a resume whose session dir is missing under this COPILOT_HOME starts fresh; once it exists the next follow-up resumes", async () => {
   const { runs } = await import("./db.ts");
   const { sendInput } = await import("./orchestrator.ts");
   process.env.AGETOR_COPILOT_FAKE_REQUIRE_SESSION_DIR = "1";
@@ -221,7 +236,7 @@ test("a resume whose session dir is missing under this COPILOT_HOME starts fresh
   }
 });
 
-test("a queued follow-up refused by Pre-flight 1b goes to the backlog with a status line and the queue is cleared", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a queued follow-up refused by Pre-flight 1b goes to the backlog with a status line and the queue is cleared", async () => {
   const { runs, tasks } = await import("./db.ts");
   const { sendInput } = await import("./orchestrator.ts");
   process.env.FAKE_COPILOT_VERSION = "1.0.104";
@@ -267,7 +282,7 @@ test("a queued follow-up refused by Pre-flight 1b goes to the backlog with a sta
   }
 });
 
-test("plan marker in Plan mode records a pending plan keyed on the synthetic copilot_plan tool_use", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("plan marker in Plan mode records a pending plan keyed on the synthetic copilot_plan tool_use", async () => {
   const { tasks } = await import("./db.ts");
   const taskId = await createCopilotTask(`${PLAN} plan it`, { mode: "plan" });
   const runId = await startAndGetRunId(taskId);
@@ -282,7 +297,7 @@ test("plan marker in Plan mode records a pending plan keyed on the synthetic cop
   expect(plan.filePath).toBeNull();
 });
 
-test("a non-Plan-mode run records no plan", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a non-Plan-mode run records no plan", async () => {
   const { tasks } = await import("./db.ts");
   const taskId = await createCopilotTask(`${PLAN} not planning`);
   const runId = await startAndGetRunId(taskId);
@@ -290,7 +305,7 @@ test("a non-Plan-mode run records no plan", async () => {
   expect(tasks.get(taskId)?.plans ?? []).toEqual([]);
 });
 
-test("stream marker: a subagent row runs then completes, its events carry the subagent id, and the task is not held", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("stream marker: a subagent row runs then completes, its events carry the subagent id, and the task is not held", async () => {
   const { runs, tasks, subagents } = await import("./db.ts");
   const { subscribe } = await import("./orchestrator.ts");
   const live: import("../shared/types.ts").RunEvent[] = [];
@@ -338,7 +353,7 @@ test("stream marker: a subagent row runs then completes, its events carry the su
   }
 });
 
-test("Stop mid-turn records the run cancelled, returns the task to ready and settles its open subagents", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("Stop mid-turn records the run cancelled, returns the task to ready and settles its open subagents", async () => {
   const { runs, tasks, subagents } = await import("./db.ts");
   const { cancelRun } = await import("./orchestrator.ts");
   const taskId = await createCopilotTask(`${STREAM} long`);
@@ -352,7 +367,7 @@ test("Stop mid-turn records the run cancelled, returns the task to ready and set
   expect(subagents.get(`cp-${runId}-call_sub`)?.status).toBe("orphaned");
 });
 
-test("archiving a task drops its queued copilot follow-ups (the stopped run's drain must not spawn them)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("archiving a task drops its queued copilot follow-ups (the stopped run's drain must not spawn them)", async () => {
   const { runs } = await import("./db.ts");
   const { sendInput, archiveTask } = await import("./orchestrator.ts");
   const taskId = await createCopilotTask(`${STREAM} long`);
@@ -366,7 +381,9 @@ test("archiving a task drops its queued copilot follow-ups (the stopped run's dr
   expect(runs.listForTask(taskId).length).toBe(1);
 });
 
-test("switching to another copilot harness clears the queue (the drain's kind check alone would not)", async () => {
+// T61 (docs/plans/agent-host-claude-sdk.md 7.2, "Switch harness: ... queue kept"): the queue is `queued_inputs` rows and a
+// switch keeps them: the waiting message is the next turn of the task's new harness, never a turn of the old one.
+test.skipIf(AGETOR_WINDOWS_SKIP)("switching to another copilot harness keeps the queue: it starts as the next turn of the new harness", async () => {
   const { runs, tasks } = await import("./db.ts");
   const { sendInput, reconcileTaskSession, cancelRun } = await import("./orchestrator.ts");
   const taskId = await createCopilotTask(`${STREAM} long`);
@@ -379,11 +396,12 @@ test("switching to another copilot harness clears the queue (the drain's kind ch
 
   await cancelRun(runId);
   await waitFor(() => runs.get(runId)?.status !== "running");
-  await settle(300);
-  expect(runs.listForTask(taskId).length).toBe(1);
+  await waitFor(() => runs.listForTask(taskId).length === 2 && runs.listForTask(taskId).every((r) => r.status !== "running"));
+  const after2 = [...runs.listForTask(taskId)].sort((a, b) => a.startedAt - b.startedAt);
+  expect(after2.map((r) => r.agent)).toEqual(["copilot", "copilot-2"]);
 });
 
-test("switching a copilot task to claude-code orphans a leftover running copilot subagent row so the card is not held", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("switching a copilot task to claude-code orphans a leftover running copilot subagent row so the card is not held", async () => {
   const { tasks, subagents } = await import("./db.ts");
   const { reconcileTaskSession } = await import("./orchestrator.ts");
   const taskId = await createCopilotTask("hello");
@@ -399,7 +417,7 @@ test("switching a copilot task to claude-code orphans a leftover running copilot
   expect(subagents.hasRunning(taskId)).toBe(false);
 });
 
-test("deleting a task clears its queue and removes the row; nothing is spawned afterwards", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("deleting a task clears its queue and removes the row; nothing is spawned afterwards", async () => {
   const { runs, tasks } = await import("./db.ts");
   const { sendInput, deleteTask } = await import("./orchestrator.ts");
   const taskId = await createCopilotTask(`${STREAM} long`);
@@ -412,52 +430,42 @@ test("deleting a task clears its queue and removes the row; nothing is spawned a
   expect(runs.listForTask(taskId).length).toBe(0);
 });
 
-test("a tmux launch failure surfaces as a failed run and the task returns to ready (spawnAgentOrFail)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a launch the agent host cannot carry out fails the run, never leaves the card running, and does not leave the first prompt `sending`", async () => {
   const { runs, tasks } = await import("./db.ts");
-  const dir = mkdtempSync(path.join(tmpdir(), "agetor-copilot-orch-faketmux-"));
-  const bin = path.join(dir, "tmux");
+  const { listAllForTask } = await import("./queued-inputs.ts");
+  const dir = mkdtempSync(path.join(tmpdir(), "agetor-copilot-orch-failbin-"));
+  const bin = path.join(dir, "copilot");
+  // The identity probe passes; the launch itself (an `--output-format` run) cannot be carried out.
   writeFileSync(
     bin,
-    // Match whole argument words, never a substring of the joined argv: the
-    // new-session argv carries mkdtemp paths whose random suffix can start
-    // with `V` (`…-home-Vx3k2a`), and a `*-V*` glob on "$*" then answered the
-    // launch as a version probe and let it "succeed".
     `#!/bin/sh\n`
-      + `for a in "$@"; do\n`
-      + `  case "$a" in\n`
-      + `    -V) echo "tmux 3.4"; exit 0;;\n`
-      + `    new-session) echo "boom: cannot launch" >&2; exit 1;;\n`
-      + `  esac\n`
-      + `done\n`
+      + `if [ "$1" = "--version" ]; then echo "GitHub Copilot CLI 1.0.104."; exit 0; fi\n`
+      + `echo "boom: cannot launch" >&2\n`
       + `exit 1\n`,
   );
   chmodSync(bin, 0o755);
-  const prevBin = process.env.AGETOR_TMUX_BIN;
+  const prevBin = process.env.AGETOR_COPILOT_BIN;
   const prevDriver = process.env.AGETOR_COPILOT_DRIVER;
-  process.env.AGETOR_TMUX_BIN = bin;
+  process.env.AGETOR_COPILOT_BIN = bin;
   delete process.env.AGETOR_COPILOT_DRIVER;
   try {
-    const { startTask } = await import("./orchestrator.ts");
     const taskId = await createCopilotTask("will not launch");
-    const started = await startTask(taskId);
-    // The throw from spawnCopilotViaTmux is caught by spawnAgentOrFail: the
-    // start reports the error, the run is recorded failed, the card returns
-    // to ready — it never hangs in `running`.
-    expect("error" in started).toBe(true);
-    if ("error" in started) expect(started.error).toContain("boom: cannot launch");
-    const list = runs.listForTask(taskId);
-    expect(list.length).toBe(1);
-    expect(list[0]?.status).toBe("failed");
-    expect(tasks.get(taskId)?.column).toBe("ready");
+    const runId = await startAndGetRunId(taskId);
+    await waitFor(() => runs.get(runId)?.status === "failed", 20_000);
+    expect(runs.eventsForTask(taskId).some((e) => e.stream === "stderr" && e.data.includes("boom: cannot launch"))).toBe(true);
+    expect(tasks.get(taskId)?.column).not.toBe("running");
+    // The message was read by the agent host that started the agent (its record is `launched`): delivered, never stuck `sending`.
+    const saved = await listAllForTask(taskId);
+    expect(saved.some((m) => m.state === "sending")).toBe(false);
   } finally {
-    if (prevBin === undefined) delete process.env.AGETOR_TMUX_BIN;
-    else process.env.AGETOR_TMUX_BIN = prevBin;
+    if (prevBin === undefined) delete process.env.AGETOR_COPILOT_BIN;
+    else process.env.AGETOR_COPILOT_BIN = prevBin;
     if (prevDriver === undefined) delete process.env.AGETOR_COPILOT_DRIVER;
     else process.env.AGETOR_COPILOT_DRIVER = prevDriver;
   }
-});
+}, 30_000);
 
-test("startTask refuses a floored model on an older Copilot CLI before any run row exists; an unparseable version never blocks", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("startTask refuses a floored model on an older Copilot CLI before any run row exists; an unparseable version never blocks", async () => {
   const { runs, tasks } = await import("./db.ts");
   const { startTask } = await import("./orchestrator.ts");
   // gpt-6-sol needs Copilot CLI 1.0.89 (MODEL_MIN_CLI_VERSION.copilot).
@@ -495,7 +503,7 @@ test("startTask refuses a floored model on an older Copilot CLI before any run r
   }
 });
 
-test("a follow-up with no recorded Copilot session on any harness starts fresh, says so, and records the minted id", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a follow-up with no recorded Copilot session on any harness starts fresh, says so, and records the minted id", async () => {
   const { runs, tasks } = await import("./db.ts");
   const { sendInput } = await import("./orchestrator.ts");
   const taskId = await createCopilotTask("hello");
@@ -519,7 +527,7 @@ test("a follow-up with no recorded Copilot session on any harness starts fresh, 
   expect(runs.eventsForTask(taskId).some((e) => e.runId === newest.id && e.stream === "user" && e.data === "try again")).toBe(true);
 });
 
-test("a second Plan-mode plan turn supersedes the earlier pending plan", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a second Plan-mode plan turn supersedes the earlier pending plan", async () => {
   const { tasks } = await import("./db.ts");
   const { sendInput } = await import("./orchestrator.ts");
   const taskId = await createCopilotTask(`${PLAN} first plan`, { mode: "plan" });
@@ -541,9 +549,9 @@ test("a second Plan-mode plan turn supersedes the earlier pending plan", async (
   expect(second.filePath).toBeNull();
 });
 
-test("a not-logged-in turn in Plan mode fails the run, returns the card to ready and shows the login status once", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a not-logged-in turn in Plan mode fails the run, returns the card to ready and shows the login status once", async () => {
   const { runs, tasks } = await import("./db.ts");
-  const { COPILOT_LOGIN_STATUS_TEXT } = await import("./copilot-tmux.ts");
+  const { COPILOT_LOGIN_STATUS_TEXT } = await import("./copilot-events.ts");
   const taskId = await createCopilotTask("__agetor_fake_copilot_auth__ plan without a login", { mode: "plan" });
   // Plant a fresh plan.md where the driver would look for this session's plan,
   // so only the driver's `code === 0` gate keeps a failed turn from emitting a
@@ -575,7 +583,6 @@ test("a not-logged-in turn in Plan mode fails the run, returns the card to ready
 
 async function insertRunningCopilotRun(taskId: string, sessionId: string | null): Promise<string> {
   const { runs, tasks } = await import("./db.ts");
-  const { sessionNameFor } = await import("./claude-tmux.ts");
   const runId = crypto.randomUUID();
   runs.insert({
     id: runId,
@@ -585,7 +592,7 @@ async function insertRunningCopilotRun(taskId: string, sessionId: string | null)
     startedAt: Date.now(),
     endedAt: null,
     exitCode: null,
-    tmuxSession: sessionNameFor(taskId),
+    tmuxSession: null,
     claudeSessionId: null,
     codexSessionId: null,
     cursorSessionId: null,
@@ -598,21 +605,7 @@ async function insertRunningCopilotRun(taskId: string, sessionId: string | null)
   return runId;
 }
 
-// reconcileOrphans asks tmux whether a run's session is alive. Other test files
-// in the same `bun test` process leave AGETOR_TMUX_BIN=/bin/echo behind, which
-// answers "alive" for every session; pin a real answer for the reconcile tests.
-async function withRealTmux<T>(fn: () => Promise<T>): Promise<T> {
-  const prevBin = process.env.AGETOR_TMUX_BIN;
-  process.env.AGETOR_TMUX_BIN = Bun.which("tmux") ?? "/usr/bin/false";
-  try {
-    return await fn();
-  } finally {
-    if (prevBin === undefined) delete process.env.AGETOR_TMUX_BIN;
-    else process.env.AGETOR_TMUX_BIN = prevBin;
-  }
-}
-
-test("reconcileOrphans: a running copilot run with no live session flips to orphaned, task to ready, its subagent rows to orphaned", () => withRealTmux(async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileOrphans: a running copilot run with no live session flips to orphaned, task to ready, its subagent rows to orphaned", async () => {
   const { runs, tasks, subagents } = await import("./db.ts");
   const { reconcileOrphans } = await import("./orchestrator.ts");
   const taskId = await createCopilotTask("hello");
@@ -638,7 +631,7 @@ test("reconcileOrphans: a running copilot run with no live session flips to orph
   expect(tasks.get(taskId)?.column).toBe("ready");
   expect(subagents.get(`cp-${runId}-call_x`)?.status).toBe("orphaned");
   expect(subagents.hasRunning(taskId)).toBe(false);
-}));
+});
 
 async function insertCopilotSubagentRow(taskId: string, runId: string, callId: string): Promise<string> {
   const { subagents } = await import("./db.ts");
@@ -660,7 +653,7 @@ async function insertCopilotSubagentRow(taskId: string, runId: string, callId: s
   return id;
 }
 
-test("reconcileOrphans: a copilot subagent row left running on a TERMINAL run is retired, and a held card is released to review", () => withRealTmux(async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileOrphans: a copilot subagent row left running on a TERMINAL run is retired, and a held card is released to review", async () => {
   const { runs, tasks, subagents } = await import("./db.ts");
   const { reconcileOrphans } = await import("./orchestrator.ts");
 
@@ -685,31 +678,43 @@ test("reconcileOrphans: a copilot subagent row left running on a TERMINAL run is
   expect(subagents.hasRunning(reviewTask)).toBe(false);
   await waitFor(() => tasks.get(heldTask)?.column === "review");
   expect(tasks.get(reviewTask)?.column).toBe("review");
-}));
+});
 
-const hasTmux = Bun.which("tmux") !== null;
-
-(hasTmux ? test : test.skip)("reconcileOrphans: a running copilot run whose tmux session is alive is reattached and settles from the log", () => withRealTmux(async () => {
-  const { runs, tasks } = await import("./db.ts");
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileOrphans: a running copilot run whose agent host is alive is reattached, its log replayed, and it settles from the host's records", async () => {
+  const { runs, tasks, subagents } = await import("./db.ts");
   const { reconcileOrphans } = await import("./orchestrator.ts");
-  const { sessionNameFor, sessionExistsByName } = await import("./claude-tmux.ts");
-  const { resolveTmuxBin, tmuxSocketArgs } = await import("./tmux-resolution.ts");
-  const { buildCopilotShellCommand, copilotLogPath, copilotPromptPath, copilotExitPath } = await import("./copilot-tmux.ts");
+  const { spawnCopilotOnHost } = await import("./copilot-exec.ts");
+  const { dataDir } = await import("./db-path.ts");
+  const { listAllForTask } = await import("./queued-inputs.ts");
 
   const taskId = await createCopilotTask("hello");
   const sessionId = "11111111-2222-3333-4444-555555555555";
   // A row an EARLIER run of the task left running (its settleAll never
   // landed): the reattached turn's sink only owns its own run's rows, so the
   // boot pass must retire this one.
-  const { runs: runsDb, subagents } = await import("./db.ts");
   const earlierRun = await insertRunningCopilotRun(taskId, sessionId);
-  runsDb.update(earlierRun, { status: "succeeded", endedAt: Date.now() - 1000, exitCode: 0 });
+  runs.update(earlierRun, { status: "succeeded", endedAt: Date.now() - 1000, exitCode: 0 });
   const staleRow = await insertCopilotSubagentRow(taskId, earlierRun, "call_stale");
-  const runId = await insertRunningCopilotRun(taskId, sessionId);
+  // The turn's run and its first prompt, as `startTask` leaves them (P20): the message is saved first and moves to
+  // `sending` in the same write that inserts the run.
+  const { enqueueMessage, startRunForMessage } = await import("./queued-inputs.ts");
+  const msg = await enqueueMessage({ taskId, harnessId: "copilot", source: "launch", raw: "hello" });
+  if (!msg) throw new Error("enqueue failed");
+  const runId = crypto.randomUUID();
+  const sent = await startRunForMessage(msg.id, {
+    taskId,
+    taskPatch: { column: "running", runId },
+    run: {
+      id: runId, taskId, agent: "copilot", status: "running", startedAt: Date.now(), endedAt: null, exitCode: null, tmuxSession: null,
+      claudeSessionId: null, codexSessionId: null, cursorSessionId: null, geminiSessionId: null, fxSessionId: null, antigravitySessionId: null,
+      copilotSessionId: sessionId,
+    },
+  });
+  expect(sent.started).toBe(true);
+  expect((await listAllForTask(taskId)).find((m) => m.id === msg.id)?.state).toBe("sending");
   const liveRow = await insertCopilotSubagentRow(taskId, runId, "call_live");
 
-  // A stub `copilot` that prints two events then a `result`, with a pause
-  // after the first so the session is alive when reconcile runs.
+  // A stub `copilot` that prints a line, pauses (so the host is alive when the core "restarts"), then a second line and a `result`.
   const stub = path.join(mkdtempSync(path.join(tmpdir(), "agetor-copilot-orch-stub-")), "copilot");
   const ev = (type: string, id: string, data: Record<string, unknown>) =>
     JSON.stringify({ type, data, id, timestamp: new Date().toISOString(), parentId: null });
@@ -722,38 +727,41 @@ const hasTmux = Bun.which("tmux") !== null;
   );
   chmodSync(stub, 0o755);
 
-  const logPath = copilotLogPath(runId);
-  mkdirSync(path.dirname(logPath), { recursive: true });
-  writeFileSync(logPath, "");
-  writeFileSync(copilotPromptPath(runId), "hello");
-  const shell = buildCopilotShellCommand({
+  // The first core: it starts the host and goes away (`detach` closes only its connection).
+  const first = await spawnCopilotOnHost({
+    dataDir,
+    taskId,
+    runId,
     argv: [stub],
-    promptPath: copilotPromptPath(runId),
-    logPath,
-    exitPath: copilotExitPath(runId),
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    cwd: tmpdir(),
+    promptText: "hello",
+    messageId: msg.id,
+    onChunk: () => undefined,
+    sessionId,
+    copilotHome: copilotHomeDir,
+    mode: "auto",
+    model: null,
     stripClassicTokens: [],
-    unsetAllowAll: false,
+    onHostId: (id) => void runs.setHostId(runId, id),
   });
-  const name = sessionNameFor(taskId);
-  const started = Bun.spawnSync([resolveTmuxBin(), ...tmuxSocketArgs(), "new-session", "-d", "-s", name, "-c", tmpdir(), "--", ...shell]);
-  expect(started.exitCode).toBe(0);
-  try {
-    expect(await sessionExistsByName(name)).toBe(true);
-    const orphaned = await reconcileOrphans();
-    // Reattached, not orphaned.
-    expect(orphaned).toBe(0);
-    expect(runs.get(runId)?.status).toBe("running");
-    expect((await statusTexts(taskId)).some((t) => t.includes("reconnected to live session"))).toBe(true);
-    expect(subagents.get(staleRow)?.status).toBe("orphaned");
-    // The live turn's row stays with its own sink until the turn settles.
-    expect(subagents.get(liveRow)?.status).toBe("running");
+  await waitFor(() => runs.get(runId)?.hostId === first.hostId, 5000);
+  first.detach();
 
-    await waitFor(() => runs.get(runId)?.status === "succeeded", 15_000);
-    await waitFor(() => tasks.get(taskId)?.column === "review");
-    const assistant = runs.eventsForTask(taskId).filter((e) => e.stream === "assistant").map((e) => e.data);
-    expect(assistant).toEqual(["before restart", "after restart"]);
-    expect(subagents.get(liveRow)?.status).toBe("completed");
-  } finally {
-    Bun.spawnSync([resolveTmuxBin(), ...tmuxSocketArgs(), "kill-session", "-t", "=" + name]);
-  }
-}), 30_000);
+  const orphaned = await reconcileOrphans();
+  // Reattached, not orphaned.
+  expect(orphaned).toBe(0);
+  expect(runs.get(runId)?.status).toBe("running");
+  expect((await statusTexts(taskId)).some((t) => t.includes("reconnected to the agent host"))).toBe(true);
+  expect(subagents.get(staleRow)?.status).toBe("orphaned");
+  // The live turn's row stays with its own sink until the turn settles.
+  expect(subagents.get(liveRow)?.status).toBe("running");
+
+  await waitFor(() => runs.get(runId)?.status === "succeeded", 15_000);
+  await waitFor(() => tasks.get(taskId)?.column === "review");
+  const assistant = runs.eventsForTask(taskId).filter((e) => e.stream === "assistant").map((e) => e.data);
+  expect(assistant).toEqual(["before restart", "after restart"]);
+  expect(subagents.get(liveRow)?.status).toBe("completed");
+  // The agent had been launched, so the replay delivered the message.
+  expect((await listAllForTask(taskId)).find((m) => m.id === msg.id)?.state).toBe("delivered");
+}, 30_000);

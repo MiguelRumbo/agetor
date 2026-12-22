@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 // Harness-stack fix round (review M1, M3, M5, M6, M8, S1, S7, S8, S16, S27,
 // Q4): the orchestrator side of the failover engine, driven through the fake
 // Claude driver. Nothing here touches a real CLI or the user's accounts.
@@ -21,7 +26,6 @@ process.env.AGETOR_DATA_DIR = DATA_DIR;
 const ENV_KEYS = [
   "AGETOR_CLAUDE_DRIVER",
   "AGETOR_CLAUDE_BIN",
-  "AGETOR_TMUX_BIN",
   "AGETOR_CODEX_DRIVER",
   "AGETOR_CODEX_BIN",
   "AGETOR_FAKE_CODEX_RESOLVE_DELAY_MS",
@@ -32,33 +36,35 @@ process.env.AGETOR_CLAUDE_DRIVER = "fake";
 process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
 const binDir = mkdtempSync(path.join(tmpdir(), "agetor-harness-fixes-bin-"));
 {
-  const tmux = path.join(binDir, "tmux");
-  writeFileSync(tmux, "#!/bin/sh\nexit 1\n");
-  chmodSync(tmux, 0o755);
-  process.env.AGETOR_TMUX_BIN = tmux;
 }
 
 let db: typeof import("./db.ts");
 let orch: typeof import("./orchestrator.ts");
 let stacks: typeof import("./harness-stacks.ts");
 let failover: typeof import("./harness-failover.ts");
-let claude: typeof import("./claude-tmux.ts");
+let claudeSessionPath: typeof import("./claude-session-path.ts");
 let shared: typeof import("../shared/harness-stack.ts");
 let restore: () => void;
 let seq = 0;
 const taskIds: string[] = [];
 
+// Only the rows this file adds are dropped at the end: a blanket delete hides what earlier files left, or exposes it, by order (N34).
+let dropNewTasks: (() => void) | undefined;
 beforeAll(async () => {
+  dropNewTasks = (await import("./test-data-dir.ts")).snapshotTestTasks((await import("./db.ts")).db);
+});
+
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   db = await import("./db.ts");
   restore = (await import("./test-harness-state.ts")).snapshotHarnessState();
   orch = await import("./orchestrator.ts");
   stacks = await import("./harness-stacks.ts");
   failover = await import("./harness-failover.ts");
-  claude = await import("./claude-tmux.ts");
+  claudeSessionPath = await import("./claude-session-path.ts");
   shared = await import("../shared/harness-stack.ts");
 });
 
-afterAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(async () => {
   for (const id of taskIds) {
     const state = db.tasks.get(id)?.harnessState;
     if (state) db.tasks.setHarnessState(id, { ...state, allExhausted: null, pendingSwap: null });
@@ -140,10 +146,10 @@ const settledRuns = (taskId: string, n: number) => () => {
 const sortedRuns = (taskId: string) => [...db.runs.listForTask(taskId)].sort((a, b) => a.startedAt - b.startedAt);
 const statusLines = (runId: string) => db.runs.events(runId).filter((e) => e.stream === "status").map((e) => e.data);
 const transcriptOn = (h: string, task: Task, sid: string) =>
-  path.join(h, "projects", claude.encodeProjectPath(task.worktreePath ?? task.workdir), `${sid}.jsonl`);
+  path.join(h, "projects", claudeSessionPath.claudeProjectDirName(task.worktreePath ?? task.workdir), `${sid}.jsonl`);
 
-describe("codex limits (M1)", () => {
-  test("a Codex turn that exited 0 is never settled as a limit; Claude keeps its signal", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("codex limits (M1)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a Codex turn that exited 0 is never settled as a limit; Claude keeps its signal", () => {
     const signal = { reason: "rate_limit" as const, resetAtMs: null, message: "429", source: "codex-error" as const };
     expect(orch.limitSignalForSettle("codex", 0, signal)).toBeNull();
     expect(orch.limitSignalForSettle("codex", 1, signal)).toEqual(signal);
@@ -153,13 +159,13 @@ describe("codex limits (M1)", () => {
   });
 });
 
-describe("agent switches keep copied conversations (M3, S27)", () => {
-  test("switching out of the stack and back resumes the backup's transcript; the outside account starts fresh", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("agent switches keep copied conversations (M3, S27)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("switching out of the stack and back resumes the backup's transcript; the outside account starts fresh", async () => {
     const [a, b, c] = ids("out", 3);
     alias(a);
     const homeB = alias(b);
     alias(c);
-    const stack = stacks.harnessStacks.create({ label: "out", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "out", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, `swap ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
     expect(await orch.startTask(task.id)).toHaveProperty("runId");
     await waitFor(settledRuns(task.id, 2));
@@ -178,22 +184,22 @@ describe("agent switches keep copied conversations (M3, S27)", () => {
     // No manual-switch note and no failover state: an outside switch resets.
     expect(db.tasks.get(task.id)!.harnessState ?? null).toBeNull();
     // C has nothing to resume: its first turn starts fresh.
-    expect(orch.findLastSessionIdForHarness(task.id, "claude_session_id", c)).toBeNull();
+    expect(await orch.findLastSessionIdForHarness(task.id, "claude_session_id", c)).toBeNull();
 
     // C → B: the task resumes the transcript B still holds.
     const back = db.tasks.get(task.id)!;
     db.tasks.update(task.id, { agent: b });
     await orch.reconcileTaskSession(task.id, back, db.tasks.get(task.id)!);
-    expect(orch.findLastSessionIdForHarness(task.id, "claude_session_id", b)).toBe(sid);
+    expect(await orch.findLastSessionIdForHarness(task.id, "claude_session_id", b)).toBe(sid);
     expect(existsSync(copied)).toBe(true);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 
-  test("a failed same-stack transfer never touches the source account's files", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a failed same-stack transfer never touches the source account's files", async () => {
     const [a, b] = ids("failsame", 2);
     const homeA = alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "failsame", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "failsame", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, "p");
     // A holds a conversation an earlier swap copied onto it (a handoff file).
     const oldSid = `old-${task.id}`;
@@ -216,16 +222,16 @@ describe("agent switches keep copied conversations (M3, S27)", () => {
     expect(statusLines(runId).some((l) => l.includes("could not move the conversation"))).toBe(true);
     expect(existsSync(handoffFile)).toBe(true);
     expect(db.harnessSessionHandoffs.get(task.id, a, "claude_session_id")).not.toBeNull();
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 });
 
-describe("an armed retry respects the user (M5)", () => {
-  test("the timer bails and clears the countdown when the card is no longer blocked", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("an armed retry respects the user (M5)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("the timer bails and clears the countdown when the card is no longer blocked", async () => {
     const [a, b] = ids("bail", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "bail", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "bail", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, "p", { column: "review" });
     const at = Date.now() + 30;
     db.tasks.setHarnessState(task.id, {
@@ -239,14 +245,14 @@ describe("an armed retry respects the user (M5)", () => {
     // Never pulled back to running: no run was minted.
     expect(db.runs.listForTask(task.id)).toHaveLength(0);
     expect(db.tasks.get(task.id)!.column).toBe("review");
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("Stop on a blocked card cancels its armed retry", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("Stop on a blocked card cancels its armed retry", async () => {
     const [a, b] = ids("stopretry", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "stopretry", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "stopretry", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, "p");
     const runId = insertRun(task.id, a, { status: "failed", exitCode: -1 });
     db.tasks.update(task.id, { runId, column: "blocked" });
@@ -259,15 +265,15 @@ describe("an armed retry respects the user (M5)", () => {
     expect(await orch.cancelRun(runId)).toBe(true);
     expect(db.tasks.get(task.id)!.harnessState?.allExhausted ?? null).toBeNull();
     expect(failover.hasArmedAutoRetry(task.id)).toBe(false);
-    expect(orch.hasPendingHarnessRetry(task.id)).toBe(false);
-    stacks.harnessStacks.delete(stack.id);
+    expect(await orch.hasPendingHarnessRetry(task.id)).toBe(false);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 
-  test("boot puts a re-armed retry's orphan-flipped card back in blocked", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("boot puts a re-armed retry's orphan-flipped card back in blocked", async () => {
     const [a, b] = ids("bootcol", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "bootcol", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "bootcol", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, "p", { column: "ready" });
     db.tasks.setHarnessState(task.id, {
       stackId: stack.id, position: 0, count: 2, tried: [a], pendingSwap: null, lastMove: null,
@@ -280,18 +286,18 @@ describe("an armed retry respects the user (M5)", () => {
     } finally {
       failover.cancelAutoRetry(task.id);
       db.tasks.setHarnessState(task.id, null);
-      stacks.harnessStacks.delete(stack.id);
+      await stacks.harnessStacks.delete(stack.id);
     }
   }, 15_000);
 });
 
-describe("held follow-ups and the launch freeze (M6, S7)", () => {
-  test("a block with a retry timer stashes messages typed during the swap right away", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("held follow-ups and the launch freeze (M6, S7)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a block with a retry timer stashes messages typed during the swap right away", async () => {
     const [a, b] = ids("stash", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "stash", kind: "claude-code", members: [a, b] });
-    stacks.harnessStacks.setLimitState(b, { reason: "quota", resetAtMs: Date.now() + 120_000, message: "x", source: "claude-pane" });
+    const stack = await stacks.harnessStacks.create({ label: "stash", kind: "claude-code", members: [a, b] });
+    await stacks.harnessStacks.setLimitState(b, { reason: "quota", resetAtMs: Date.now() + 120_000, message: "x", source: "claude-pane" });
     const task = makeTask(a, `limit ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
     const prev = orch.__setHarnessSwapSettleHookForTest(async (hooked, runId, phase) => {
       if (hooked !== task.id || phase !== "settle") return;
@@ -303,21 +309,21 @@ describe("held follow-ups and the launch freeze (M6, S7)", () => {
       await waitFor(() => db.tasks.get(task.id)?.column === "blocked");
     } finally {
       orch.__setHarnessSwapSettleHookForTest(prev);
-      stacks.harnessStacks.clearLimitState(b);
+      await stacks.harnessStacks.clearLimitState(b);
     }
     const after = db.tasks.get(task.id)!;
     expect(after.harnessState?.allExhausted?.nextAttemptAt).toBeGreaterThan(Date.now());
     // The timer is hours away at worst: the message is in the tray now.
     expect(after.backlog.map((i) => i.text)).toContain("typed during the swap");
     failover.cancelAutoRetry(task.id);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 
-  test("a freeze mid-swap stashes held messages, stops retry timers and leaves the swap for the next owner, which finishes it", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a freeze mid-swap stashes held messages, stops retry timers and leaves the swap for the next owner, which finishes it", async () => {
     const [a, b] = ids("freeze", 2);
     alias(a);
     const homeB = alias(b);
-    const stack = stacks.harnessStacks.create({ label: "freeze", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "freeze", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, `limit ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
     // An unrelated armed retry: the freeze must stop it too.
     const other = makeTask(a, "other", { column: "blocked" });
@@ -332,7 +338,7 @@ describe("held follow-ups and the launch freeze (M6, S7)", () => {
       if (hooked !== task.id || phase !== "settle") return;
       orch.__setHarnessSwapSettleHookForTest(null);
       expect((await orch.sendInput(runId, "held before the handoff")).delivered).toBe(true);
-      orch.freezeLaunches();
+      await orch.freezeLaunches();
     });
     try {
       await orch.startTask(task.id);
@@ -370,14 +376,14 @@ describe("held follow-ups and the launch freeze (M6, S7)", () => {
     const done = db.tasks.get(task.id)!;
     expect(done.harnessState?.pendingSwap ?? null).toBeNull();
     expect(done.column).toBe("review");
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 30_000);
 
-  test("boot still blocks a pending swap whose successor is unaccounted for", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("boot still blocks a pending swap whose successor is unaccounted for", async () => {
     const [a, b] = ids("bootblock", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "bootblock", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "bootblock", kind: "claude-code", members: [a, b] });
     const task = makeTask(b, "p", { column: "running" });
     const oldRunId = insertRun(task.id, a, { status: "failed" });
     // A successor row the restart left `running` with no live handle.
@@ -397,17 +403,17 @@ describe("held follow-ups and the launch freeze (M6, S7)", () => {
       expect(db.runs.listForTask(task.id)).toHaveLength(2);
     } finally {
       db.runs.update(successor, { status: "failed", endedAt: Date.now(), exitCode: -1 });
-      stacks.harnessStacks.delete(stack.id);
+      await stacks.harnessStacks.delete(stack.id);
     }
   }, 15_000);
 });
 
-describe("the retry loop (M8, S27)", () => {
-  test("a retry attempt that moves to the next member keeps its attempt count", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("the retry loop (M8, S27)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a retry attempt that moves to the next member keeps its attempt count", async () => {
     const [a, b] = ids("carry", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "carry", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "carry", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, `retry ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`, { column: "blocked" });
     const at = Date.now();
     db.tasks.setHarnessState(task.id, {
@@ -436,16 +442,16 @@ describe("the retry loop (M8, S27)", () => {
     // B succeeded: the loop (and its count) ends.
     await waitFor(() => db.tasks.get(task.id)!.harnessState?.allExhausted == null);
     expect(db.tasks.get(task.id)!.harnessState?.allExhausted ?? null).toBeNull();
-    stacks.harnessStacks.clearLimitState(a);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.clearLimitState(a);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 
-  test("the lap wraps from the last member back to the first", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("the lap wraps from the last member back to the first", async () => {
     const [a, b, c] = ids("wrap", 3);
     alias(a);
     alias(b);
     alias(c);
-    const stack = stacks.harnessStacks.create({ label: "wrap", kind: "claude-code", members: [a, b, c] });
+    const stack = await stacks.harnessStacks.create({ label: "wrap", kind: "claude-code", members: [a, b, c] });
     const task = makeTask(c, `wrap ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
     expect(await orch.startTask(task.id)).toHaveProperty("runId");
     await waitFor(settledRuns(task.id, 2));
@@ -453,15 +459,15 @@ describe("the retry loop (M8, S27)", () => {
     expect(rows[0]!.agent).toBe(c);
     expect(rows[1]!.agent).toBe(a);
     expect(db.tasks.get(task.id)!.agent).toBe(a);
-    stacks.harnessStacks.clearLimitState(c);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.clearLimitState(c);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 
-  test("a third failed retry ends blocked with no timer and says so", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a third failed retry ends blocked with no timer and says so", async () => {
     const [a, b] = ids("cap", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "cap", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "cap", kind: "claude-code", members: [a, b] });
     // `model: ""` makes every spawn throw inside the driver: each fired retry
     // fails to start and spends an attempt.
     const task = makeTask(a, "p", { model: "" as never });
@@ -480,12 +486,12 @@ describe("the retry loop (M8, S27)", () => {
     expect(after.column).toBe("blocked");
     expect(failover.hasArmedAutoRetry(task.id)).toBe(false);
     expect(statusLines(lastRun).some((l) => l.includes("run the task manually after a reset"))).toBe(true);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 });
 
-describe("user text and prompts (S1, Q4, S16)", () => {
-  test("the exact hidden wrapper is refused at every entry; a mention is not", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("user text and prompts (S1, Q4, S16)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("the exact hidden wrapper is refused at every entry; a mention is not", async () => {
     const wrapper = shared.wrapHarnessStackContinuation("do something nobody sees");
     expect(orch.isHiddenContinuationUserText(wrapper)).toBe(true);
     // Surrounding whitespace does not hide it from the check either.
@@ -510,11 +516,11 @@ describe("user text and prompts (S1, Q4, S16)", () => {
     expect(db.runs.listForTask(task.id)).toHaveLength(1);
   }, 15_000);
 
-  test("a clean retry of a slash command is sent as typed, not wrapped (Q4)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a clean retry of a slash command is sent as typed, not wrapped (Q4)", async () => {
     const [a, b] = ids("slash", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "slash", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "slash", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, `/review ${FAKE_CLAUDE_LIMIT_CLEAN_PROMPT_MARKER}`);
     const prompts: string[] = [];
     const prev = orch.__setHarnessSwapPromptHookForTest((hooked, prompt) => {
@@ -529,28 +535,28 @@ describe("user text and prompts (S1, Q4, S16)", () => {
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toBe(task.prompt);
     expect(shared.isHarnessStackContinuation(prompts[0]!)).toBe(false);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 
-  test("a mid-turn follow-up that never reached the transcript rides the transfer continuation (S16)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a mid-turn follow-up that never reached the transcript rides the transfer continuation (S16)", async () => {
     const [a, b] = ids("midturn", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "midturn", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "midturn", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, `work ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
     const prompts: string[] = [];
     const prevPrompt = orch.__setHarnessSwapPromptHookForTest((hooked, prompt) => {
       if (hooked === task.id) prompts.push(prompt);
     });
-    const prevObserved = orch.__setHarnessLimitObservedHookForTest((hooked, runId) => {
+    const prevObserved = orch.__setHarnessLimitObservedHookForTest(async (hooked, runId) => {
       if (hooked !== task.id) return;
       // Claude processed this one: echo + JSONL twin.
       db.runs.appendEvent(runId, "user", "already handled");
       db.runs.appendEvent(runId, "user", "already handled", "twin-handled");
-      orch.__noteMidTurnFollowUpForTest(runId, "already handled");
+      await orch.__noteMidTurnFollowUpForTest(runId, "already handled", { delivered: true });
       // Still sitting in the REPL's input box: echo only.
       db.runs.appendEvent(runId, "user", "please also update the docs");
-      orch.__noteMidTurnFollowUpForTest(runId, "please also update the docs");
+      await orch.__noteMidTurnFollowUpForTest(runId, "please also update the docs");
     });
     try {
       expect(await orch.startTask(task.id)).toHaveProperty("runId");
@@ -560,20 +566,20 @@ describe("user text and prompts (S1, Q4, S16)", () => {
       orch.__setHarnessLimitObservedHookForTest(prevObserved);
     }
     expect(prompts).toEqual([shared.composeHarnessStackContinuationPrompt(["please also update the docs"])]);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 
-  test("two identical unread sends are both kept; a delivered twin pairs with one only (R-S1)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("two identical unread sends are both kept; a delivered twin pairs with one only (R-S1)", async () => {
     const [a, b] = ids("midturn-twin", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "midturn-twin", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "midturn-twin", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, `work ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
     const prompts: string[] = [];
     const prevPrompt = orch.__setHarnessSwapPromptHookForTest((hooked, prompt) => {
       if (hooked === task.id) prompts.push(prompt);
     });
-    const prevObserved = orch.__setHarnessLimitObservedHookForTest((hooked, runId) => {
+    const prevObserved = orch.__setHarnessLimitObservedHookForTest(async (hooked, runId) => {
       if (hooked !== task.id) return;
       // Three sends of the same text: the first was read (echo + twin), the
       // other two are still in the input box (echoes only).
@@ -581,7 +587,7 @@ describe("user text and prompts (S1, Q4, S16)", () => {
       db.runs.appendEvent(runId, "user", "same text", "twin-same");
       db.runs.appendEvent(runId, "user", "same text");
       db.runs.appendEvent(runId, "user", "same text");
-      for (let i = 0; i < 3; i++) orch.__noteMidTurnFollowUpForTest(runId, "same text");
+      for (let i = 0; i < 3; i++) await orch.__noteMidTurnFollowUpForTest(runId, "same text", { delivered: i === 0 });
     });
     try {
       expect(await orch.startTask(task.id)).toHaveProperty("runId");
@@ -591,17 +597,17 @@ describe("user text and prompts (S1, Q4, S16)", () => {
       orch.__setHarnessLimitObservedHookForTest(prevObserved);
     }
     expect(prompts).toEqual([shared.composeHarnessStackContinuationPrompt(["same text", "same text"])]);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 });
 
-describe("manual prepare holds the start claim (S8)", () => {
-  test("a message's account move copies the transcript while the task is claimed", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("manual prepare holds the start claim (S8)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a message's account move copies the transcript while the task is claimed", async () => {
     const [a, b] = ids("claim", 2);
     const homeA = alias(a);
     alias(b);
     db.harnesses.setEnabled(a, false);
-    const stack = stacks.harnessStacks.create({ label: "claim", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "claim", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, "first ask");
     const sid = `claim-${task.id}`;
     const transcript = transcriptOn(homeA, task, sid);
@@ -615,9 +621,13 @@ describe("manual prepare holds the start claim (S8)", () => {
     db.tasks.update(task.id, { runId, column: "review" });
 
     const claimedDuringCopy: boolean[] = [];
+    const liveChecks: Promise<void>[] = [];
     const originalUpsert = db.harnessSessionHandoffs.upsert;
     db.harnessSessionHandoffs.upsert = function (this: typeof db.harnessSessionHandoffs, ...args: Parameters<typeof originalUpsert>) {
-      if (args[0].taskId === task.id) claimedDuringCopy.push(orch.isTaskRunLive(task.id));
+      // The fixture hook is synchronous: the in-memory claim is what is live
+      // during the copy (`startingTaskIds`), and `isTaskRunLive` reports it
+      // before any read, so the answer is ready one microtask later.
+      if (args[0].taskId === task.id) liveChecks.push(orch.isTaskRunLive(task.id).then((live) => { claimedDuringCopy.push(live); }));
       return originalUpsert.apply(this, args);
     };
     try {
@@ -628,6 +638,7 @@ describe("manual prepare holds the start claim (S8)", () => {
       db.harnessSessionHandoffs.upsert = originalUpsert;
       db.harnesses.setEnabled(a, true);
     }
+    await Promise.all(liveChecks);
     // The move really happened, and the claim covered the copy: a retry timer
     // firing then defers instead of minting a competing successor.
     expect(db.tasks.get(task.id)!.agent).toBe(b);
@@ -636,8 +647,8 @@ describe("manual prepare holds the start claim (S8)", () => {
     expect(claimedDuringCopy.length).toBeGreaterThan(0);
     expect(claimedDuringCopy.every(Boolean)).toBe(true);
     // The claim is released afterwards.
-    expect(orch.isTaskRunLive(task.id)).toBe(false);
-    stacks.harnessStacks.delete(stack.id);
+    expect(await orch.isTaskRunLive(task.id)).toBe(false);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 });
 
@@ -679,19 +690,19 @@ function plantRollout(root: string, threadId: string): string {
 const userRows = (runId: string) => db.runs.events(runId).filter((e) => e.stream === "user").map((e) => e.data);
 const backlogTexts = (taskId: string) => db.tasks.get(taskId)!.backlog.map((i) => i.text);
 
-describe("unread mid-turn follow-ups are never dropped (R-S12)", () => {
-  test("an all-exhausted block puts them in the tray", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("unread mid-turn follow-ups are never dropped (R-S12)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("an all-exhausted block puts them in the tray", async () => {
     const [a, b] = ids("midblock", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "midblock", kind: "claude-code", members: [a, b] });
-    stacks.harnessStacks.setLimitState(b, { reason: "quota", resetAtMs: Date.now() + 120_000, message: "x", source: "claude-pane" });
+    const stack = await stacks.harnessStacks.create({ label: "midblock", kind: "claude-code", members: [a, b] });
+    await stacks.harnessStacks.setLimitState(b, { reason: "quota", resetAtMs: Date.now() + 120_000, message: "x", source: "claude-pane" });
     const task = makeTask(a, `work ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
-    const prev = orch.__setHarnessLimitObservedHookForTest((hooked, runId) => {
+    const prev = orch.__setHarnessLimitObservedHookForTest(async (hooked, runId) => {
       if (hooked !== task.id) return;
       // Still sitting in the REPL's input box: echo only, no JSONL twin.
       db.runs.appendEvent(runId, "user", "please also update the docs");
-      orch.__noteMidTurnFollowUpForTest(runId, "please also update the docs");
+      await orch.__noteMidTurnFollowUpForTest(runId, "please also update the docs");
     });
     try {
       expect(await orch.startTask(task.id)).toHaveProperty("runId");
@@ -699,26 +710,26 @@ describe("unread mid-turn follow-ups are never dropped (R-S12)", () => {
     } finally {
       orch.__setHarnessLimitObservedHookForTest(prev);
       failover.cancelAutoRetry(task.id);
-      stacks.harnessStacks.clearLimitState(a);
-      stacks.harnessStacks.clearLimitState(b);
+      await stacks.harnessStacks.clearLimitState(a);
+      await stacks.harnessStacks.clearLimitState(b);
     }
     // The limited turn had a tool call: a retry resumes the copied
     // transcript, which never held this message — only the tray does.
     expect(backlogTexts(task.id)).toContain("please also update the docs");
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 
-  test("an all-exhausted clean retry carries them itself, so they are not also stashed", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("an all-exhausted clean retry carries them itself, so they are not also stashed", async () => {
     const [a, b] = ids("midclean", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "midclean", kind: "claude-code", members: [a, b] });
-    stacks.harnessStacks.setLimitState(b, { reason: "quota", resetAtMs: Date.now() + 120_000, message: "x", source: "claude-pane" });
+    const stack = await stacks.harnessStacks.create({ label: "midclean", kind: "claude-code", members: [a, b] });
+    await stacks.harnessStacks.setLimitState(b, { reason: "quota", resetAtMs: Date.now() + 120_000, message: "x", source: "claude-pane" });
     const task = makeTask(a, `ask ${FAKE_CLAUDE_LIMIT_CLEAN_PROMPT_MARKER}`);
-    const prev = orch.__setHarnessLimitObservedHookForTest((hooked, runId) => {
+    const prev = orch.__setHarnessLimitObservedHookForTest(async (hooked, runId) => {
       if (hooked !== task.id) return;
       db.runs.appendEvent(runId, "user", "and the changelog");
-      orch.__noteMidTurnFollowUpForTest(runId, "and the changelog");
+      await orch.__noteMidTurnFollowUpForTest(runId, "and the changelog");
     });
     try {
       expect(await orch.startTask(task.id)).toHaveProperty("runId");
@@ -726,24 +737,24 @@ describe("unread mid-turn follow-ups are never dropped (R-S12)", () => {
     } finally {
       orch.__setHarnessLimitObservedHookForTest(prev);
       failover.cancelAutoRetry(task.id);
-      stacks.harnessStacks.clearLimitState(a);
-      stacks.harnessStacks.clearLimitState(b);
+      await stacks.harnessStacks.clearLimitState(a);
+      await stacks.harnessStacks.clearLimitState(b);
     }
     expect(db.tasks.get(task.id)!.harnessState?.allExhausted?.nextAttemptAt).toBeGreaterThan(0);
     expect(backlogTexts(task.id)).not.toContain("and the changelog");
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 
-  test("a failed transfer block puts them in the tray", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a failed transfer block puts them in the tray", async () => {
     const [a, b] = ids("midxfer", 2);
     const homeA = alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "midxfer", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "midxfer", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, `work ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
-    const prev = orch.__setHarnessLimitObservedHookForTest((hooked, runId) => {
+    const prev = orch.__setHarnessLimitObservedHookForTest(async (hooked, runId) => {
       if (hooked !== task.id) return;
       db.runs.appendEvent(runId, "user", "rename the helper too");
-      orch.__noteMidTurnFollowUpForTest(runId, "rename the helper too");
+      await orch.__noteMidTurnFollowUpForTest(runId, "rename the helper too");
       // The recorded conversation vanished: the transfer must fail.
       rmSync(transcriptOn(homeA, task, `fake-swap-${task.id}`), { force: true });
     });
@@ -752,32 +763,32 @@ describe("unread mid-turn follow-ups are never dropped (R-S12)", () => {
       await waitFor(() => db.tasks.get(task.id)?.column === "blocked");
     } finally {
       orch.__setHarnessLimitObservedHookForTest(prev);
-      stacks.harnessStacks.clearLimitState(a);
+      await stacks.harnessStacks.clearLimitState(a);
     }
     const rows = sortedRuns(task.id);
     expect(rows).toHaveLength(1);
     expect(statusLines(rows[0]!.id).some((l) => l.includes("could not move the conversation"))).toBe(true);
     expect(backlogTexts(task.id)).toContain("rename the helper too");
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 });
 
-describe("unread mid-turn follow-ups on the other settlement endings (R-S12)", () => {
-  test("a launch freeze that leaves the swap to the next owner stashes them before exit", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("unread mid-turn follow-ups on the other settlement endings (R-S12)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a launch freeze that leaves the swap to the next owner stashes them before exit", async () => {
     const [a, b] = ids("midfreeze", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "midfreeze", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "midfreeze", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, `work ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
-    const prevObserved = orch.__setHarnessLimitObservedHookForTest((hooked, runId) => {
+    const prevObserved = orch.__setHarnessLimitObservedHookForTest(async (hooked, runId) => {
       if (hooked !== task.id) return;
       db.runs.appendEvent(runId, "user", "keep the old flag");
-      orch.__noteMidTurnFollowUpForTest(runId, "keep the old flag");
+      await orch.__noteMidTurnFollowUpForTest(runId, "keep the old flag");
     });
     const prevSettle = orch.__setHarnessSwapSettleHookForTest(async (hooked, _runId, phase) => {
       if (hooked !== task.id || phase !== "settle") return;
       orch.__setHarnessSwapSettleHookForTest(null);
-      orch.freezeLaunches();
+      await orch.freezeLaunches();
     });
     try {
       await orch.startTask(task.id);
@@ -790,39 +801,39 @@ describe("unread mid-turn follow-ups on the other settlement endings (R-S12)", (
       orch.__setHarnessSwapSettleHookForTest(prevSettle);
       orch.__resetLaunchFreezeForTest();
       db.tasks.setHarnessState(task.id, null);
-      stacks.harnessStacks.clearLimitState(a);
+      await stacks.harnessStacks.clearLimitState(a);
     }
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 
-  test("a pane limit on a lone account drops the paused REPL and stashes them", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a pane limit on a lone account drops the paused REPL and stashes them", async () => {
     const FAKE_CLAUDE_LIMIT_PANE_PROMPT_MARKER = "__agetor_fake_claude_limit_pane__";
     const [a] = ids("midpane", 1);
     alias(a);
     const task = makeTask(a, `work ${FAKE_CLAUDE_LIMIT_PANE_PROMPT_MARKER}`);
-    const prev = orch.__setHarnessLimitObservedHookForTest((hooked, runId) => {
+    const prev = orch.__setHarnessLimitObservedHookForTest(async (hooked, runId) => {
       if (hooked !== task.id) return;
       db.runs.appendEvent(runId, "user", "then run the linter");
-      orch.__noteMidTurnFollowUpForTest(runId, "then run the linter");
+      await orch.__noteMidTurnFollowUpForTest(runId, "then run the linter");
     });
     try {
       expect(await orch.startTask(task.id)).toHaveProperty("runId");
       await waitFor(settledRuns(task.id, 1));
     } finally {
       orch.__setHarnessLimitObservedHookForTest(prev);
-      stacks.harnessStacks.clearLimitState(a);
+      await stacks.harnessStacks.clearLimitState(a);
     }
     expect(db.runs.listForTask(task.id)[0]!.status).toBe("failed");
     expect(backlogTexts(task.id)).toContain("then run the linter");
   }, 20_000);
 });
 
-describe("held swap messages reach the live successor (R-S13)", () => {
-  test("a message typed during the window lands on the successor while it is still running", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("held swap messages reach the live successor (R-S13)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a message typed during the window lands on the successor while it is still running", async () => {
     const [a, b] = ids("heldlive", 2);
     const rootA = codexAccount(a);
     codexAccount(b);
-    const stack = stacks.harnessStacks.create({ label: "heldlive", kind: "codex", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "heldlive", kind: "codex", members: [a, b] });
     const task = makeTask(a, `quota ${FAKE_CODEX_LIMIT_PROMPT_MARKER}`, { model: "fixture-codex-model" } as Partial<Task>);
     plantRollout(rootA, `fake-codex-thread-${task.id}`);
     const prev = orch.__setHarnessSwapSettleHookForTest(async (hooked, runId, phase) => {
@@ -851,8 +862,8 @@ describe("held swap messages reach the live successor (R-S13)", () => {
       );
     } finally {
       orch.__setHarnessSwapSettleHookForTest(prev);
-      stacks.harnessStacks.clearLimitState(a);
-      stacks.harnessStacks.clearLimitState(b);
+      await stacks.harnessStacks.clearLimitState(a);
+      await stacks.harnessStacks.clearLimitState(b);
     }
     // Delivered through the ordinary mid-turn path the moment the successor
     // registered (Codex queues it behind the live turn), not drained after
@@ -862,18 +873,18 @@ describe("held swap messages reach the live successor (R-S13)", () => {
     expect(rows[1]!.agent).toBe(b);
     expect(userRows(rows[1]!.id)).toContain("typed during the swap");
     expect(backlogTexts(task.id)).not.toContain("typed during the swap");
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 30_000);
 });
 
-describe("a Stop during an all-exhausted retry (R-S14)", () => {
-  test("a plain Stop during the retry's move aborts the move itself", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("a Stop during an all-exhausted retry (R-S14)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a plain Stop during the retry's move aborts the move itself", async () => {
     const [a, b] = ids("retrystop", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "retrystop", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "retrystop", kind: "claude-code", members: [a, b] });
     // A is still cooling, so the retry picks B and has to move the task.
-    stacks.harnessStacks.setLimitState(a, { reason: "quota", resetAtMs: Date.now() + 600_000, message: "x", source: "claude-pane" });
+    await stacks.harnessStacks.setLimitState(a, { reason: "quota", resetAtMs: Date.now() + 600_000, message: "x", source: "claude-pane" });
     const task = makeTask(a, "p");
     const lastRun = insertRun(task.id, a, { status: "failed", exitCode: -1 });
     db.tasks.update(task.id, { runId: lastRun, column: "blocked" });
@@ -893,7 +904,7 @@ describe("a Stop during an all-exhausted retry (R-S14)", () => {
       await waitFor(() => stopped !== null && db.tasks.get(task.id)!.harnessState?.allExhausted == null);
     } finally {
       orch.__setHarnessSwapSettleHookForTest(prev);
-      stacks.harnessStacks.clearLimitState(a);
+      await stacks.harnessStacks.clearLimitState(a);
     }
     expect(stopped).toBe(true);
     const after = db.tasks.get(task.id)!;
@@ -904,14 +915,57 @@ describe("a Stop during an all-exhausted retry (R-S14)", () => {
     expect(after.harnessState?.allExhausted ?? null).toBeNull();
     expect(failover.hasArmedAutoRetry(task.id)).toBe(false);
     expect(statusLines(lastRun).some((l) => l.includes("cancelled by user during the account retry"))).toBe(true);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 
-  test("a Stop the retry never consumed does not cancel a later, unrelated failover", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a plain Stop during the retry's login warm-up ends the retry instead of re-arming its countdown", async () => {
+    const [a, b] = ids("warmstop", 2);
+    alias(a);
+    alias(b);
+    const stack = await stacks.harnessStacks.create({ label: "warmstop", kind: "claude-code", members: [a, b] });
+    // Both accounts still cooling: left alone, this retry would plan a wait and re-arm.
+    await stacks.harnessStacks.setLimitState(a, { reason: "quota", resetAtMs: Date.now() + 600_000, message: "x", source: "claude-pane" });
+    await stacks.harnessStacks.setLimitState(b, { reason: "quota", resetAtMs: Date.now() + 600_000, message: "x", source: "claude-pane" });
+    const task = makeTask(a, "p");
+    const lastRun = insertRun(task.id, a, { status: "failed", exitCode: -1 });
+    db.tasks.update(task.id, { runId: lastRun, column: "blocked" });
+    const at = Date.now();
+    db.tasks.setHarnessState(task.id, {
+      stackId: stack.id, position: 0, count: 2, tried: [a, b], pendingSwap: null, lastMove: null,
+      allExhausted: exhausted(at, { attempts: 1, nextAttemptAt: at }),
+    });
+    let stopped = null as boolean | null;
+    let hooked = false;
+    const prev = orch.__setHarnessSwapSettleHookForTest(async (taskId, _runId, phase) => {
+      if (taskId !== task.id || phase !== "retry-after-warm") return;
+      orch.__setHarnessSwapSettleHookForTest(null);
+      hooked = true;
+      stopped = await orch.cancelRun(lastRun);
+    });
+    try {
+      failover.armAutoRetry(task.id, at);
+      await waitFor(() => stopped !== null && db.tasks.get(task.id)!.harnessState?.allExhausted == null);
+    } finally {
+      orch.__setHarnessSwapSettleHookForTest(prev);
+      await stacks.harnessStacks.clearLimitState(a);
+      await stacks.harnessStacks.clearLimitState(b);
+    }
+    expect(hooked).toBe(true);
+    expect(stopped).toBe(true);
+    const after = db.tasks.get(task.id)!;
+    expect(after.agent).toBe(a);
+    expect(db.runs.listForTask(task.id)).toHaveLength(1);
+    expect(after.column).toBe("blocked");
+    expect(after.harnessState?.allExhausted ?? null).toBeNull();
+    expect(failover.hasArmedAutoRetry(task.id)).toBe(false);
+    await stacks.harnessStacks.delete(stack.id);
+  }, 20_000);
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a Stop the retry never consumed does not cancel a later, unrelated failover", async () => {
     const [a, b] = ids("stalestop", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "stalestop", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "stalestop", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, `later ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
     const lastRun = insertRun(task.id, a, { status: "failed", exitCode: -1 });
     db.tasks.update(task.id, { runId: lastRun, column: "blocked" });
@@ -948,17 +1002,269 @@ describe("a Stop during an all-exhausted retry (R-S14)", () => {
     expect(statusLines(rows[1]!.id).some((l) => l.includes("cancelled by user"))).toBe(false);
     expect(rows[2]!.agent).toBe(b);
     expect(rows[2]!.origin).toBe("harness-swap");
-    stacks.harnessStacks.clearLimitState(a);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.clearLimitState(a);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 });
 
-describe("Codex limit settle and the retry timer at the orchestrator (R-S16)", () => {
-  test("a recovered 429 on a turn that completes settles succeeded: no swap, no cooldown", async () => {
+// A Stop pressed while the retry holds its window is recorded for the retry
+// (`cancelRun` sees the window and returns true). When the retry then ends on
+// a path that never reads it, the Stop must still do what it does outside the
+// window: end the countdown, and stop the background agents it would have
+// stopped. It must not be dropped while the retry re-arms.
+describe.skipIf(AGETOR_WINDOWS_SKIP)("a Stop the firing retry records but never reads (R-S28)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a Stop while the retry waits on background agents stops them and ends the countdown", async () => {
+    const [a, b] = ids("deferstop", 2);
+    alias(a);
+    alias(b);
+    const stack = await stacks.harnessStacks.create({ label: "deferstop", kind: "claude-code", members: [a, b] });
+    const task = makeTask(a, "p");
+    const lastRun = insertRun(task.id, a, { status: "failed", exitCode: -1 });
+    db.tasks.update(task.id, { runId: lastRun, column: "blocked" });
+    // A background shell the failed turn left running: the retry defers for it.
+    const subagentId = `agent-${randomUUID()}`;
+    db.subagents.insertIfAbsent({
+      id: subagentId,
+      taskId: task.id,
+      runId: lastRun,
+      parentKind: "subagent",
+      agentType: "general-purpose",
+      description: "background shell",
+      spawnDepth: 1,
+      sourcePath: path.join(DATA_DIR, `${subagentId}.jsonl`),
+      status: "running",
+      startedAt: Date.now() - 1_000,
+      endedAt: null,
+    } as never);
+    expect(await orch.backgroundAgentsHoldTask(task.id)).toBe(true);
+    const at = Date.now();
+    db.tasks.setHarnessState(task.id, {
+      stackId: stack.id, position: 0, count: 2, tried: [a], pendingSwap: null, lastMove: null,
+      allExhausted: exhausted(at, { attempts: 1, nextAttemptAt: at }),
+    });
+    // The retry claims the task and opens its window before its first await,
+    // so a Stop pressed as the handler returns lands inside that window.
+    let stop: Promise<boolean> | null = null;
+    let agentsRunningWhenStopReturned = null as boolean | null;
+    const original = failover.setHarnessFailoverHooks(null)!;
+    failover.setHarnessFailoverHooks({
+      ...original,
+      onAutoRetry: (taskId) => {
+        const firing = original.onAutoRetry(taskId);
+        if (taskId === task.id && !stop) {
+          stop = orch.cancelRun(lastRun).then((ok) => {
+            agentsRunningWhenStopReturned = db.subagents.hasRunning(task.id);
+            return ok;
+          });
+        }
+        return firing;
+      },
+    });
+    try {
+      failover.armAutoRetry(task.id, at);
+      await waitFor(() => stop !== null);
+      expect(await stop!).toBe(true);
+      // Positive control: the Stop was recorded for the firing retry, which
+      // had not acted on it yet. A Stop after the window would have stopped
+      // the agents before returning.
+      expect(agentsRunningWhenStopReturned).toBe(true);
+      await waitFor(() => !db.subagents.hasRunning(task.id)
+        && db.tasks.get(task.id)!.harnessState?.allExhausted == null
+        && !failover.hasArmedAutoRetry(task.id));
+    } finally {
+      failover.setHarnessFailoverHooks(original);
+      failover.cancelAutoRetry(task.id);
+    }
+    // What the same Stop does outside the window: the background shell is
+    // stopped, the countdown ends, nothing ran, the card stays where it is.
+    expect(db.subagents.hasRunning(task.id)).toBe(false);
+    expect(db.tasks.get(task.id)!.harnessState?.allExhausted ?? null).toBeNull();
+    expect(failover.hasArmedAutoRetry(task.id)).toBe(false);
+    expect(db.runs.listForTask(task.id)).toHaveLength(1);
+    expect(db.tasks.get(task.id)!.column).toBe("blocked");
+    await stacks.harnessStacks.delete(stack.id);
+  }, 20_000);
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a Stop while the retry's successor fails to launch ends the countdown instead of re-arming it", async () => {
+    const [a, b] = ids("spawnstop", 2);
+    alias(a);
+    alias(b);
+    const stack = await stacks.harnessStacks.create({ label: "spawnstop", kind: "claude-code", members: [a, b] });
+    // A is still cooling, so the retry moves to B.
+    await stacks.harnessStacks.setLimitState(a, { reason: "quota", resetAtMs: Date.now() + 600_000, message: "x", source: "claude-pane" });
+    // No effort on a model that takes one: the successor's launch is refused.
+    const task = makeTask(a, "p", { effort: null } as Partial<Task>);
+    const lastRun = insertRun(task.id, a, { status: "failed", exitCode: -1 });
+    db.tasks.update(task.id, { runId: lastRun, column: "blocked" });
+    const at = Date.now();
+    db.tasks.setHarnessState(task.id, {
+      stackId: stack.id, position: 0, count: 2, tried: [a], pendingSwap: null, lastMove: null,
+      allExhausted: exhausted(at, { attempts: 0, nextAttemptAt: at }),
+    });
+    // The successor's chunk handler is made just before its launch, after the
+    // checks that read a Stop recorded on the swap: press Stop there, on the
+    // run the card now shows.
+    let stop: Promise<boolean> | null = null;
+    const prevTap = orch.__setChunkHandlerTapForTest((runId, taskId) => {
+      if (taskId !== task.id || stop) return;
+      stop = orch.cancelRun(runId);
+    });
+    try {
+      failover.armAutoRetry(task.id, at);
+      await waitFor(() => stop !== null);
+      expect(await stop!).toBe(true);
+      await waitFor(() => {
+        const rows = db.runs.listForTask(task.id);
+        return rows.length === 2
+          && rows.every((r) => r.status !== "running")
+          && db.tasks.get(task.id)!.harnessState?.allExhausted == null
+          && !failover.hasArmedAutoRetry(task.id);
+      });
+    } finally {
+      orch.__setChunkHandlerTapForTest(prevTap);
+      failover.cancelAutoRetry(task.id);
+      await stacks.harnessStacks.clearLimitState(a);
+    }
+    const rows = sortedRuns(task.id);
+    expect(rows).toHaveLength(2);
+    // The successor really failed to launch, and no check before or after
+    // the launch consumed the Stop.
+    expect(statusLines(rows[1]!.id).some((l) => l.includes("could not start the turn"))).toBe(true);
+    expect(statusLines(rows[1]!.id).some((l) => l.includes("cancelled by user during the account switch"))).toBe(false);
+    // The Stop ends the countdown: no retry is armed and none will start.
+    expect(db.tasks.get(task.id)!.harnessState?.allExhausted ?? null).toBeNull();
+    expect(failover.hasArmedAutoRetry(task.id)).toBe(false);
+    await stacks.harnessStacks.delete(stack.id);
+  }, 20_000);
+});
+
+describe.skipIf(AGETOR_WINDOWS_SKIP)("a leftover window Stop is replayed, and only on what it stopped (R-S1, R-S2, R-S3)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a Stop pressed as the limit settlement blocks the card ends the countdown it arms (R-S3)", async () => {
+    const [a, b] = ids("limitstop", 2);
+    alias(a);
+    alias(b);
+    const stack = await stacks.harnessStacks.create({ label: "limitstop", kind: "claude-code", members: [a, b] });
+    // B is cooling too: the limit on A exhausts the stack and arms a countdown.
+    await stacks.harnessStacks.setLimitState(b, { reason: "quota", resetAtMs: Date.now() + 120_000, message: "x", source: "claude-pane" });
+    const task = makeTask(a, `limit ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
+    // The card turns blocked after the settlement's last Stop check, while its
+    // window is still open: press Stop right there, on the limited run.
+    let stop: Promise<boolean> | null = null;
+    const unsubscribe = orch.subscribeGlobal((e) => {
+      if (e.kind !== "run-status" || e.taskId !== task.id || e.reason !== "harness-exhausted" || stop) return;
+      stop = orch.cancelRun(e.runId);
+    });
+    try {
+      await orch.startTask(task.id);
+      await waitFor(() => stop !== null);
+      expect(await stop!).toBe(true);
+      await waitFor(() => db.tasks.get(task.id)?.column === "blocked"
+        && db.tasks.get(task.id)!.harnessState?.allExhausted == null
+        && !failover.hasArmedAutoRetry(task.id));
+    } finally {
+      unsubscribe();
+      failover.cancelAutoRetry(task.id);
+      await stacks.harnessStacks.clearLimitState(b);
+    }
+    // The Stop ends the countdown it would otherwise have left armed: nothing
+    // will start on the user's behalf, and the card stays where it is.
+    expect(db.tasks.get(task.id)!.harnessState?.allExhausted ?? null).toBeNull();
+    expect(failover.hasArmedAutoRetry(task.id)).toBe(false);
+    expect(db.tasks.get(task.id)!.column).toBe("blocked");
+    expect(db.runs.listForTask(task.id)).toHaveLength(1);
+    await stacks.harnessStacks.delete(stack.id);
+  }, 20_000);
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a Stop the firing retry leaves behind drops a scheduled account switch instead of performing it (R-S2)", async () => {
+    const [a, b] = ids("switchstop", 2);
+    alias(a);
+    alias(b);
+    const stack = await stacks.harnessStacks.create({ label: "switchstop", kind: "claude-code", members: [a, b] });
+    await stacks.harnessStacks.setLimitState(a, { reason: "quota", resetAtMs: Date.now() + 600_000, message: "x", source: "claude-pane" });
+    // No effort on a model that takes one: the retry's successor is refused.
+    const task = makeTask(a, "p", { effort: null } as Partial<Task>);
+    const lastRun = insertRun(task.id, a, { status: "failed", exitCode: -1 });
+    db.tasks.update(task.id, { runId: lastRun, column: "blocked" });
+    const at = Date.now();
+    db.tasks.setHarnessState(task.id, {
+      stackId: stack.id, position: 0, count: 2, tried: [a], pendingSwap: null, lastMove: null,
+      allExhausted: exhausted(at, { attempts: 0, nextAttemptAt: at }),
+      // "Switch to next account" asked for while the card waited.
+      scheduledSwitch: { requestedAt: at - 1_000 },
+    });
+    let stop: Promise<boolean> | null = null;
+    const prevTap = orch.__setChunkHandlerTapForTest((runId, taskId) => {
+      if (taskId !== task.id || stop) return;
+      stop = orch.cancelRun(runId);
+    });
+    try {
+      failover.armAutoRetry(task.id, at);
+      await waitFor(() => stop !== null);
+      expect(await stop!).toBe(true);
+      await waitFor(() => db.tasks.get(task.id)!.harnessState?.scheduledSwitch == null
+        && db.tasks.get(task.id)!.harnessState?.allExhausted == null
+        && !failover.hasArmedAutoRetry(task.id));
+    } finally {
+      orch.__setChunkHandlerTapForTest(prevTap);
+      failover.cancelAutoRetry(task.id);
+      await stacks.harnessStacks.clearLimitState(a);
+    }
+    const lines = db.runs.listForTask(task.id).flatMap((r) => statusLines(r.id));
+    // The switch is dropped as a Stop anywhere else drops it, and the task
+    // stays on the account the retry moved it to.
+    expect(lines).toContain("scheduled account switch cancelled (stopped)");
+    expect(db.tasks.get(task.id)!.harnessState?.scheduledSwitch ?? null).toBeNull();
+    expect(db.tasks.get(task.id)!.agent).toBe(b);
+    await stacks.harnessStacks.delete(stack.id);
+  }, 20_000);
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("the replay never stops a run that replaced the one the Stop was pressed on (R-S1)", async () => {
+    const [a, b] = ids("replaytarget", 2);
+    alias(a);
+    alias(b);
+    const stack = await stacks.harnessStacks.create({ label: "replaytarget", kind: "claude-code", members: [a, b] });
+    const task = makeTask(a, "p");
+    const stopped = insertRun(task.id, a, { status: "failed", exitCode: -1 });
+    // A start after the window closed minted its own run.
+    const newer = insertRun(task.id, a, { status: "failed", exitCode: -1 });
+    db.tasks.update(task.id, { runId: newer, column: "blocked" });
+    const at = Date.now() + 600_000;
+    db.tasks.setHarnessState(task.id, {
+      stackId: stack.id, position: 0, count: 2, tried: [a], pendingSwap: null, lastMove: null,
+      allExhausted: exhausted(at, { nextAttemptAt: at }),
+    });
+    failover.armAutoRetry(task.id, at);
+    try {
+      await orch.__testing.replayLeftoverWindowStop(task.id, stopped);
+      // Not applied: what the task shows now is not what the user stopped.
+      expect(failover.hasArmedAutoRetry(task.id)).toBe(true);
+      expect(db.tasks.get(task.id)!.harnessState?.allExhausted).not.toBeNull();
+      // A start holding the claim is spared too.
+      expect(orch.__testing.holdSwitchClaimForTest(task.id)).toBe(true);
+      try {
+        await orch.__testing.replayLeftoverWindowStop(task.id, newer);
+      } finally {
+        orch.__testing.releaseSwitchClaimForTest(task.id);
+      }
+      expect(failover.hasArmedAutoRetry(task.id)).toBe(true);
+      // Positive control: on the run it was pressed on, with no claim, the
+      // replay is the Stop: the countdown ends.
+      await orch.__testing.replayLeftoverWindowStop(task.id, newer);
+      expect(failover.hasArmedAutoRetry(task.id)).toBe(false);
+      expect(db.tasks.get(task.id)!.harnessState?.allExhausted ?? null).toBeNull();
+    } finally {
+      failover.cancelAutoRetry(task.id);
+      await stacks.harnessStacks.delete(stack.id);
+    }
+  });
+});
+
+describe.skipIf(AGETOR_WINDOWS_SKIP)("Codex limit settle and the retry timer at the orchestrator (R-S16)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a recovered 429 on a turn that completes settles succeeded: no swap, no cooldown", async () => {
     const [a, b] = ids("recovered", 2);
     codexAccount(a);
     codexAccount(b);
-    const stack = stacks.harnessStacks.create({ label: "recovered", kind: "codex", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "recovered", kind: "codex", members: [a, b] });
     const task = makeTask(a, "plain codex work", { model: "fixture-codex-model" } as Partial<Task>);
     // The fake has no "429 then success" scenario: feed the live run's real
     // chunk handler the structured signal the codex driver writes for a
@@ -966,12 +1272,15 @@ describe("Codex limit settle and the retry timer at the orchestrator (R-S16)", (
     const signal = { reason: "rate_limit", resetAtMs: null, message: "429 Too Many Requests", source: "codex-error" };
     let sawCooldown = false;
     let cooldownAfter: unknown = "unset";
-    const prevTap = orch.__setChunkHandlerTapForTest((_runId, hooked, handler) => {
+    const prevTap = orch.__setChunkHandlerTapForTest((tapRunId, hooked, handler) => {
       if (hooked !== task.id) return;
       orch.__setChunkHandlerTapForTest(null);
       setTimeout(() => {
-        handler("status", `${HARNESS_LIMIT_STATUS_PREFIX}${JSON.stringify(signal)}`);
-        sawCooldown = stacks.harnessStacks.getLimitState(a) !== null;
+        void (async () => {
+          handler("status", `${HARNESS_LIMIT_STATUS_PREFIX}${JSON.stringify(signal)}`);
+          await orch.__settleChunkWorkForTest(tapRunId);
+          sawCooldown = await stacks.harnessStacks.getLimitState(a) !== null;
+        })().catch((e) => console.error("[test] deferred hook failed:", e));
       }, 150);
     });
     try {
@@ -980,13 +1289,13 @@ describe("Codex limit settle and the retry timer at the orchestrator (R-S16)", (
         async () => {
           expect(await orch.startTask(task.id)).toHaveProperty("runId");
           await waitFor(() => db.tasks.get(task.id)?.column === "review", 10_000);
-          cooldownAfter = stacks.harnessStacks.getLimitState(a);
+          cooldownAfter = await stacks.harnessStacks.getLimitState(a);
         },
       );
     } finally {
       orch.__setChunkHandlerTapForTest(prevTap);
-      stacks.harnessStacks.clearLimitState(a);
-      stacks.harnessStacks.clearLimitState(b);
+      await stacks.harnessStacks.clearLimitState(a);
+      await stacks.harnessStacks.clearLimitState(b);
     }
     // The signal really reached the live run (the chunk handler recorded it)…
     expect(sawCooldown).toBe(true);
@@ -1000,50 +1309,53 @@ describe("Codex limit settle and the retry timer at the orchestrator (R-S16)", (
     // No swap divider, and the successful settle cleared the cooldown.
     expect(statusLines(rows[0]!.id).some((l) => l.includes("switching"))).toBe(false);
     expect(cooldownAfter).toBeNull();
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 
-  test("the self-clear of a recovered 429 keeps a newer cooldown another task wrote", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("the self-clear of a recovered 429 keeps a newer cooldown another task wrote", async () => {
     const [a, b] = ids("recovered-newer", 2);
     codexAccount(a);
     codexAccount(b);
-    const stack = stacks.harnessStacks.create({ label: "recovered-newer", kind: "codex", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "recovered-newer", kind: "codex", members: [a, b] });
     const task = makeTask(a, "plain codex work", { model: "fixture-codex-model" } as Partial<Task>);
     const signal = { reason: "rate_limit", resetAtMs: null, message: "429 Too Many Requests", source: "codex-error" };
-    const prevTap = orch.__setChunkHandlerTapForTest((_runId, hooked, handler) => {
+    const prevTap = orch.__setChunkHandlerTapForTest((tapRunId, hooked, handler) => {
       if (hooked !== task.id) return;
       orch.__setChunkHandlerTapForTest(null);
       setTimeout(() => {
-        handler("status", `${HARNESS_LIMIT_STATUS_PREFIX}${JSON.stringify(signal)}`);
-        // Another task overwrites the account-wide row after this run's own.
-        stacks.harnessStacks.setLimitState(a, { ...signal, message: "another task" } as never, Date.now() + 5);
+        void (async () => {
+          handler("status", `${HARNESS_LIMIT_STATUS_PREFIX}${JSON.stringify(signal)}`);
+          await orch.__settleChunkWorkForTest(tapRunId);
+          // Another task overwrites the account-wide row after this run's own.
+          await stacks.harnessStacks.setLimitState(a, { ...signal, message: "another task" } as never, Date.now() + 5);
+        })().catch((e) => console.error("[test] deferred hook failed:", e));
       }, 150);
     });
-    let after: ReturnType<typeof stacks.harnessStacks.getLimitState> = null;
+    let after: Awaited<ReturnType<typeof stacks.harnessStacks.getLimitState>> = null;
     try {
       await withEnv(
         { AGETOR_CODEX_DRIVER: "fake", AGETOR_CODEX_BIN: "/bin/echo", AGETOR_FAKE_CODEX_RESOLVE_DELAY_MS: "800" },
         async () => {
           expect(await orch.startTask(task.id)).toHaveProperty("runId");
           await waitFor(() => db.tasks.get(task.id)?.column === "review", 10_000);
-          after = stacks.harnessStacks.getLimitState(a);
+          after = await stacks.harnessStacks.getLimitState(a);
         },
       );
     } finally {
       orch.__setChunkHandlerTapForTest(prevTap);
-      stacks.harnessStacks.clearLimitState(a);
-      stacks.harnessStacks.clearLimitState(b);
+      await stacks.harnessStacks.clearLimitState(a);
+      await stacks.harnessStacks.clearLimitState(b);
     }
     expect(after).not.toBeNull();
     expect(after!.message).toBe("another task");
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 
-  test("a retry timer that fires while a run is live is re-armed, not consumed", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a retry timer that fires while a run is live is re-armed, not consumed", async () => {
     const [a, b] = ids("liveretry", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "liveretry", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "liveretry", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, "a long turn");
     try {
       await withEnv({ AGETOR_FAKE_CLAUDE_TURN_MS: "1500" }, async () => {
@@ -1075,21 +1387,21 @@ describe("Codex limit settle and the retry timer at the orchestrator (R-S16)", (
       failover.cancelAutoRetry(task.id);
       db.tasks.setHarnessState(task.id, null);
     }
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 });
 
-describe("Stop while a frozen process left the swap for the next owner (N1)", () => {
-  test("the Stop clears the persisted swap so the next owner does not finish it", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("Stop while a frozen process left the swap for the next owner (N1)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("the Stop clears the persisted swap so the next owner does not finish it", async () => {
     const [a, b] = ids("frozenstop", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "frozenstop", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "frozenstop", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, `limit ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
     const prev = orch.__setHarnessSwapSettleHookForTest(async (hooked, _runId, phase) => {
       if (hooked !== task.id || phase !== "settle") return;
       orch.__setHarnessSwapSettleHookForTest(null);
-      orch.freezeLaunches();
+      await orch.freezeLaunches();
     });
     let oldRunId = "";
     try {
@@ -1112,23 +1424,23 @@ describe("Stop while a frozen process left the swap for the next owner (N1)", ()
     await orch.reconcileHarnessFailover();
     expect(db.runs.listForTask(task.id)).toHaveLength(1);
     expect(db.tasks.get(task.id)!.agent).toBe(a);
-    stacks.harnessStacks.clearLimitState(a);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.clearLimitState(a);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 });
 
-describe("clean-retry prompts (N2, N5)", () => {
-  test("a slash command goes out alone; the folded follow-ups follow it, never as its arguments", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("clean-retry prompts (N2, N5)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a slash command goes out alone; the folded follow-ups follow it, never as its arguments", async () => {
     const [a, b] = ids("slashrest", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "slashrest", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "slashrest", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, `/review ${FAKE_CLAUDE_LIMIT_CLEAN_PROMPT_MARKER}`);
     const prompts: string[] = [];
     const prevPrompt = orch.__setHarnessSwapPromptHookForTest((hooked, prompt) => {
       if (hooked === task.id) prompts.push(prompt);
     });
-    const prevObserved = orch.__setHarnessLimitObservedHookForTest((hooked, runId) => {
+    const prevObserved = orch.__setHarnessLimitObservedHookForTest(async (hooked, runId) => {
       if (hooked !== task.id) return;
       // A follow-up folded into the limited turn.
       db.runs.appendEvent(runId, "user", "and also check the tests");
@@ -1139,25 +1451,26 @@ describe("clean-retry prompts (N2, N5)", () => {
     } finally {
       orch.__setHarnessSwapPromptHookForTest(prevPrompt);
       orch.__setHarnessLimitObservedHookForTest(prevObserved);
-      stacks.harnessStacks.clearLimitState(a);
+      await stacks.harnessStacks.clearLimitState(a);
     }
     expect(prompts).toEqual([task.prompt]);
-    // The remainder is never lost: it reached the successor as a follow-up
-    // (a live REPL folds it), or — the fake has no REPL to fold into — it is
-    // back in the tray as the user's own words, never the hidden wrapper.
-    const successor = sortedRuns(task.id)[1]!;
-    const delivered = userRows(successor.id).some((d) => d.includes("and also check the tests"));
+    // The remainder is never lost: it is a held `queued_inputs` row (T61) that reached the successor as a follow-up
+    // (a live REPL folds it), or — the fake has no REPL to fold into — the queue pump starts it as a run of its own right
+    // after the successor (the hidden wrapper is applied at delivery), or it is back in the tray as the user's own words.
+    // Never the hidden wrapper in the tray.
+    await waitFor(settledRuns(task.id, 3), 5000).catch(() => undefined);
+    const delivered = sortedRuns(task.id).slice(1).some((r) => userRows(r.id).some((d) => d.includes("and also check the tests")));
     const stashed = backlogTexts(task.id).includes("and also check the tests");
     expect(delivered || stashed).toBe(true);
     expect(backlogTexts(task.id).some((t) => t.includes("<harness-stack-continuation>"))).toBe(false);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 
-  test("a clean retry of text that quotes the tag is still exactly one hidden wrapper", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a clean retry of text that quotes the tag is still exactly one hidden wrapper", async () => {
     const [a, b] = ids("quoted", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "quoted", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "quoted", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, `what does <harness-stack-continuation> mean? ${FAKE_CLAUDE_LIMIT_CLEAN_PROMPT_MARKER}`);
     const prompts: string[] = [];
     const prev = orch.__setHarnessSwapPromptHookForTest((hooked, prompt) => {
@@ -1168,23 +1481,23 @@ describe("clean-retry prompts (N2, N5)", () => {
       await waitFor(settledRuns(task.id, 2));
     } finally {
       orch.__setHarnessSwapPromptHookForTest(prev);
-      stacks.harnessStacks.clearLimitState(a);
+      await stacks.harnessStacks.clearLimitState(a);
     }
     expect(prompts).toHaveLength(1);
     expect(shared.isHarnessStackContinuation(prompts[0]!)).toBe(true);
     expect(shared.stripHarnessStackContinuation(prompts[0]!)).toBe(
       `what does < harness-stack-continuation> mean? ${FAKE_CLAUDE_LIMIT_CLEAN_PROMPT_MARKER}`,
     );
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 });
 
-describe("a same-stack switch on a held task (N3)", () => {
-  test("is refused: the claim fails and a direct reconcile puts the account back without touching the session", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("a same-stack switch on a held task (N3)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("is refused: the claim fails and a direct reconcile puts the account back without touching the session", async () => {
     const [a, b] = ids("heldswitch", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "heldswitch", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "heldswitch", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, "p");
     const runId = insertRun(task.id, a, { status: "succeeded", claudeSessionId: `held-${task.id}` });
     db.tasks.update(task.id, { runId, column: "running" });
@@ -1195,8 +1508,8 @@ describe("a same-stack switch on a held task (N3)", () => {
       status: "running", startedAt: Date.now() - 1000, endedAt: null,
     } as never);
     try {
-      expect(orch.isHeldByBackgroundAgents(task.id)).toBe(true);
-      expect(orch.claimTaskForAccountSwitch(task.id)).toBe(false);
+      expect(await orch.isHeldByBackgroundAgents(task.id)).toBe(true);
+      expect(await orch.claimTaskForAccountSwitch(task.id)).toBe(false);
 
       const before = db.tasks.get(task.id)!;
       db.tasks.update(task.id, { agent: b });
@@ -1207,11 +1520,11 @@ describe("a same-stack switch on a held task (N3)", () => {
       expect(statusLines(runId).some((l) => l.includes("account switch refused"))).toBe(true);
       // The background agent was not abandoned.
       expect(db.subagents.hasRunning(task.id)).toBe(true);
-      expect(orch.isHeldByBackgroundAgents(task.id)).toBe(true);
+      expect(await orch.isHeldByBackgroundAgents(task.id)).toBe(true);
     } finally {
       db.tasks.update(task.id, { column: "review" });
     }
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 15_000);
 });
 
@@ -1219,14 +1532,14 @@ describe("a same-stack switch on a held task (N3)", () => {
 // Phase 5 fix round, group F-A
 // ---------------------------------------------------------------------------
 
-describe("clean-retry chain (review M1, S6)", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("clean-retry chain (review M1, S6)", () => {
   /** A blocked task whose clean retry replays `original` (rows P, F), with an
    *  empty failed successor as its latest run (a retry spawn that failed). */
-  function chainTask(prefix: string, rows: string[], prompt: string) {
+  async function chainTask(prefix: string, rows: string[], prompt: string) {
     const [a, b] = ids(prefix, 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: prefix, kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: prefix, kind: "claude-code", members: [a, b] });
     const task = makeTask(a, prompt, { column: "blocked" });
     const original = insertRun(task.id, a, { status: "failed", exitCode: -1, startedAt: Date.now() - 5_000, endedAt: Date.now() - 4_900 });
     for (const row of rows) db.runs.appendEvent(original, "user", row);
@@ -1237,8 +1550,8 @@ describe("clean-retry chain (review M1, S6)", () => {
     return { a, b, stack, task, original, successor };
   }
 
-  test("M1: a retry after a failed retry spawn still sends the follow-ups", async () => {
-    const { a, stack, task, original } = chainTask("chain", ["first ask", "also the docs"], "first ask");
+  test.skipIf(AGETOR_WINDOWS_SKIP)("M1: a retry after a failed retry spawn still sends the follow-ups", async () => {
+    const { a, stack, task, original } = await chainTask("chain", ["first ask", "also the docs"], "first ask");
     const at = Date.now();
     db.tasks.setHarnessState(task.id, {
       stackId: stack.id, position: 0, count: 2, tried: [a], pendingSwap: null, lastMove: null,
@@ -1258,29 +1571,29 @@ describe("clean-retry chain (review M1, S6)", () => {
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toContain("first ask");
     expect(prompts[0]).toContain("also the docs");
-    stacks.harnessStacks.clearLimitState(a);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.clearLimitState(a);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 
-  test("S6: a cancelled clean retry whose first row is not the task prompt stashes every part", async () => {
-    const { a, stack, task, original } = chainTask("nofirst", ["fresh start message", "and a follow-up"], "the task prompt");
+  test.skipIf(AGETOR_WINDOWS_SKIP)("S6: a cancelled clean retry whose first row is not the task prompt stashes every part", async () => {
+    const { a, stack, task, original } = await chainTask("nofirst", ["fresh start message", "and a follow-up"], "the task prompt");
     const at = Date.now();
     db.tasks.setHarnessState(task.id, {
       stackId: stack.id, position: 0, count: 2, tried: [a], pendingSwap: null, lastMove: null,
       allExhausted: exhausted(at, { nextAttemptAt: at + 3_600_000, cleanRetryOf: original }),
     });
-    expect(orch.cancelHarnessRetryForTask(task.id, "cancelled for test")).toBe(true);
+    expect(await orch.cancelHarnessRetryForTask(task.id, "cancelled for test")).toBe(true);
     expect(backlogTexts(task.id)).toEqual(["fresh start message", "and a follow-up"]);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   });
 });
 
-describe("blocked history after a failed move (review S5)", () => {
-  test("a limit whose transfer failed is recorded with the limit's reason and why", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("blocked history after a failed move (review S5)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a limit whose transfer failed is recorded with the limit's reason and why", async () => {
     const [a, b] = ids("blockhist", 2);
     const homeA = alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "blockhist", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "blockhist", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, `work ${FAKE_CLAUDE_LIMIT_PROMPT_MARKER}`);
     // The limited run did work, so the conversation must move; its transcript
     // is gone by the time the swap copies it, which blocks the task.
@@ -1295,23 +1608,23 @@ describe("blocked history after a failed move (review S5)", () => {
       orch.__setHarnessLimitObservedHookForTest(prev);
     }
     const history = await import("./harness-swap-history.ts");
-    const rows = history.harnessSwapEvents.page(stack.id, { limit: 20 }).events.filter((e) => e.taskId === task.id);
+    const rows = (await history.harnessSwapEvents.page(stack.id, { limit: 20 })).events.filter((e) => e.taskId === task.id);
     expect(rows).toHaveLength(1);
     expect(rows[0]!.trigger).toBe("blocked");
     expect(rows[0]!.reason).not.toBe("no-usable-member");
     expect(rows[0]!.source).not.toBeNull();
     expect(rows[0]!.message).toContain("the account switch failed");
-    stacks.harnessStacks.clearLimitState(a);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.clearLimitState(a);
+    await stacks.harnessStacks.delete(stack.id);
   }, 20_000);
 });
 
-describe("held messages go behind the turn's queued follow-ups (review S2)", () => {
-  test("Codex: the queued follow-up runs before the message held during the move", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("held messages go behind the turn's queued follow-ups (review S2)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("Codex: the queued follow-up runs before the message held during the move", async () => {
     const [a, b] = ids("heldorder", 2);
     const rootA = codexAccount(a);
     codexAccount(b);
-    const stack = stacks.harnessStacks.create({ label: "heldorder", kind: "codex", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "heldorder", kind: "codex", members: [a, b] });
     const task = makeTask(a, "plain codex work", { model: "fixture-codex-model" } as Partial<Task>);
     plantRollout(rootA, `fake-codex-thread-${task.id}`);
     const originalUpsert = db.harnessSessionHandoffs.upsert;
@@ -1332,30 +1645,34 @@ describe("held messages go behind the turn's queued follow-ups (review S2)", () 
           firstRunId = (started as { runId: string }).runId;
           expect((await orch.sendInput(firstRunId, "queued before the move")).delivered).toBe(true);
           expect((await orch.switchTaskAccountNow(task.id)).status).toBe("scheduled");
-          await waitFor(() => userTurnRuns().length >= 2, 15_000);
+          await waitFor(() => sortedRuns(task.id).length >= 3, 15_000);
           await waitFor(settledRuns(task.id, 3), 15_000);
         },
       );
     } finally {
       db.harnessSessionHandoffs.upsert = originalUpsert;
     }
-    function userTurnRuns() {
-      return sortedRuns(task.id).slice(1).filter((r) => userRows(r.id).length > 0);
-    }
-    const order = userTurnRuns().flatMap((r) => userRows(r.id));
+    // A queued message's bubble is saved when it is queued (S42: on the run it was sent to), so the order they ran in is the
+    // order of the runs that took them, not of the bubbles.
+    const { listAllForTask } = await import("./queued-inputs.ts");
+    const startedAt = (runId: string | null) => sortedRuns(task.id).find((r) => r.id === runId)?.startedAt ?? Number.POSITIVE_INFINITY;
+    const order = (await listAllForTask(task.id))
+      .filter((m) => m.state === "delivered" && m.deliveredRunId !== null)
+      .sort((x, y) => startedAt(x.deliveredRunId) - startedAt(y.deliveredRunId))
+      .map((m) => m.raw);
     expect(heldSent).toBe(true);
     expect(order.indexOf("queued before the move")).toBeGreaterThanOrEqual(0);
     expect(order.indexOf("held during the move")).toBeGreaterThan(order.indexOf("queued before the move"));
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   }, 40_000);
 });
 
-describe("rearmRetriesAfterCooldownClear and the one-member cut", () => {
-  test("re-arms a blocked task waiting on the account, refreshes reasons, writes one status line", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("rearmRetriesAfterCooldownClear and the one-member cut", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("re-arms a blocked task waiting on the account, refreshes reasons, writes one status line", async () => {
     const [a, b] = ids("rearm", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "rearm", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "rearm", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, "p", { column: "blocked" });
     const runId = insertRun(task.id, a, { status: "failed", exitCode: -1 });
     db.tasks.update(task.id, { runId });
@@ -1369,8 +1686,8 @@ describe("rearmRetriesAfterCooldownClear and the one-member cut", () => {
       stackId: stack.id, position: 0, count: 2, tried: [], pendingSwap: null, lastMove: null,
       allExhausted: exhausted(Date.now(), { reason: "no-usable-member", nextAttemptAt: 0 }),
     });
-    expect(orch.rearmRetriesAfterCooldownClear(`not-a-member-${seq}`)).toBe(0);
-    expect(orch.rearmRetriesAfterCooldownClear(a)).toBe(1);
+    expect(await orch.rearmRetriesAfterCooldownClear(`not-a-member-${seq}`)).toBe(0);
+    expect(await orch.rearmRetriesAfterCooldownClear(a)).toBe(1);
     const ex = db.tasks.get(task.id)!.harnessState!.allExhausted!;
     expect(ex.nextAttemptAt).toBeLessThan(far);
     expect(ex.attempts).toBe(1);
@@ -1379,14 +1696,91 @@ describe("rearmRetriesAfterCooldownClear and the one-member cut", () => {
     expect(statusLines(runId).filter((l) => l.startsWith("cooldown cleared on"))).toEqual([`cooldown cleared on ${a} — retrying soon`]);
     expect(db.tasks.get(noMember.id)!.harnessState!.allExhausted!.nextAttemptAt).toBe(0);
     failover.cancelAutoRetry(task.id);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   });
 
-  test("cutting the stack to one account drops a scheduled switch and says so", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("re-enabling an account re-arms its no-usable-member and capped blocked tasks, and a capped retry fires once", async () => {
+    const [a, b] = ids("rearm-enable", 2);
+    const [c, d] = ids("rearm-enable-fire", 2);
+    for (const id of [a, b, c, d]) alias(id);
+    const stack = await stacks.harnessStacks.create({ label: "rearm-enable", kind: "claude-code", members: [a, b] });
+    // A task blocked because A was disabled (no reset can fix that on its own).
+    const noMember = makeTask(a, "p", { column: "blocked" });
+    const noMemberRun = insertRun(noMember.id, a, { status: "failed", exitCode: -1 });
+    db.tasks.update(noMember.id, { runId: noMemberRun });
+    db.tasks.setHarnessState(noMember.id, {
+      stackId: stack.id, position: 0, count: 2, tried: [], pendingSwap: null, lastMove: null,
+      allExhausted: exhausted(Date.now(), { reason: "no-usable-member", nextAttemptAt: 0 }),
+    });
+    // A task whose three retries were already spent waiting on C. Its own
+    // stack keeps the timer focused on the capped task.
+    const fireStack = await stacks.harnessStacks.create({ label: "rearm-enable-fire", kind: "claude-code", members: [c, d] });
+    const capped = makeTask(c, "q", { column: "blocked" });
+    const cappedRun = insertRun(capped.id, c, { status: "failed", exitCode: -1 });
+    db.tasks.update(capped.id, { runId: cappedRun });
+    db.tasks.setHarnessState(capped.id, {
+      stackId: fireStack.id, position: 0, count: 2, tried: [], pendingSwap: null, lastMove: null,
+      allExhausted: exhausted(Date.now(), { attempts: 3, nextAttemptAt: 0 }),
+    });
+
+    const before = Date.now();
+    expect(await orch.rearmRetriesAfterHarnessEnable(a)).toBe(1);
+    const noMemberEx = db.tasks.get(noMember.id)!.harnessState!.allExhausted!;
+    expect(noMemberEx.nextAttemptAt).toBeGreaterThanOrEqual(before);
+    expect(failover.hasArmedAutoRetry(noMember.id)).toBe(true);
+    expect(statusLines(noMemberRun)).toContain(`${a} is available again — retrying soon`);
+    failover.cancelAutoRetry(noMember.id);
+
+    await withEnv({ AGETOR_HARNESS_RETRY_MIN_MS: "500" }, async () => {
+      const fireBefore = Date.now();
+      expect(await orch.rearmRetriesAfterHarnessEnable(c)).toBe(1);
+      const capEx = db.tasks.get(capped.id)!.harnessState!.allExhausted!;
+      expect(capEx.nextAttemptAt).toBeGreaterThan(fireBefore);
+      // The one-shot marker is what lets the firing path past the cap.
+      expect(capEx.capBypass).toBe(true);
+      expect(failover.hasArmedAutoRetry(capped.id)).toBe(true);
+      expect(statusLines(cappedRun)).toContain(`${c} is available again — retrying soon`);
+      // Let the timer fire: the permitted retry must actually start and finish
+      // (without the bypass it returned at the cap check and nothing ran).
+      await waitFor(
+        () => {
+          const rows = db.runs.listForTask(capped.id);
+          return rows.length >= 2
+            && rows.every((r) => r.status !== "running")
+            && (db.tasks.get(capped.id)?.harnessState?.allExhausted ?? null) === null;
+        },
+        8000,
+      );
+    });
+
+    const runs = [...db.runs.listForTask(capped.id)].sort((x, y) => x.startedAt - y.startedAt);
+    expect(runs).toHaveLength(2);
+    expect(runs[1]!.origin).toBe("harness-swap");
+    expect(db.tasks.get(capped.id)!.harnessState?.allExhausted ?? null).toBeNull();
+    await stacks.harnessStacks.delete(fireStack.id);
+    await stacks.harnessStacks.delete(stack.id);
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("re-enabling an account in a one-member stack does not re-arm a retry", async () => {
+    const [a] = ids("rearm-one", 1);
+    alias(a);
+    const stack = await stacks.harnessStacks.create({ label: "rearm-one", kind: "claude-code", members: [a] });
+    const task = makeTask(a, "p", { column: "blocked" });
+    db.tasks.setHarnessState(task.id, {
+      stackId: stack.id, position: 0, count: 1, tried: [], pendingSwap: null, lastMove: null,
+      allExhausted: exhausted(Date.now(), { attempts: 3, nextAttemptAt: 0 }),
+    });
+    expect(await orch.rearmRetriesAfterHarnessEnable(a)).toBe(0);
+    expect(failover.hasArmedAutoRetry(task.id)).toBe(false);
+    expect(db.tasks.get(task.id)!.harnessState!.allExhausted!.capBypass).toBeUndefined();
+    await stacks.harnessStacks.delete(stack.id);
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cutting the stack to one account drops a scheduled switch and says so", async () => {
     const [a, b] = ids("cut", 2);
     alias(a);
     alias(b);
-    const stack = stacks.harnessStacks.create({ label: "cut", kind: "claude-code", members: [a, b] });
+    const stack = await stacks.harnessStacks.create({ label: "cut", kind: "claude-code", members: [a, b] });
     const task = makeTask(a, "p", { column: "review" });
     const runId = insertRun(task.id, a);
     db.tasks.update(task.id, { runId });
@@ -1394,11 +1788,14 @@ describe("rearmRetriesAfterCooldownClear and the one-member cut", () => {
       stackId: stack.id, position: 0, count: 2, tried: [], pendingSwap: null, allExhausted: null, lastMove: null,
       scheduledSwitch: { requestedAt: Date.now() },
     });
-    stacks.harnessStacks.update(stack.id, { members: [a] });
+    await stacks.harnessStacks.update(stack.id, { members: [a] });
     const result = await failover.prepareTaskHarness(task.id, { manual: true });
     expect(result.ok).toBe(true);
     expect(db.tasks.get(task.id)!.harnessState ?? null).toBeNull();
     expect(statusLines(runId)).toContain("scheduled account switch dropped — the stack has fewer than two accounts");
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
   });
 });
+
+// A `running` row left here is read by the files after this one (boot reconcile, the daemon's idle check).
+afterAll(() => dropNewTasks?.());

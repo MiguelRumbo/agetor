@@ -3,18 +3,25 @@ import { Box, Text, useInput } from "ink";
 import { ApiError, type AgetorClient } from "../api-client.ts";
 import type { AnyRequest, AskQuestionsRequest, FxPermissionRequest } from "../../bun/interactions.ts";
 import {
+  askQuestionTakesText,
+  askTextTooLong,
   buildAskAnswer,
   buildOpencodeAnswerByIndex,
-  isOpencodeAsk,
+  isFormAsk,
   isOpencodePermission,
+  noteTargetIndexes,
   OPENCODE_REJECT_OPTION,
   planOpencodePermissionReply,
 } from "../answer-logic.ts";
 import { escapeControlChars, escapeFreeText } from "../../shared/terminal-text.ts";
-import { CURSOR_ASK_FREEFORM } from "../../shared/cursor-ask-verdict.ts";
 import { cursorAskOptionChoiceLabel, cursorAskOptionValue, cursorAskPicksFromValues } from "../../shared/cursor-ask.ts";
 import { sanitizeDrop } from "./paste.ts";
 import { ct } from "../i18n.ts";
+import {
+  claudeCardAnswerBody,
+  claudeCardAnswerFailure,
+  claudeCardRows,
+} from "../answer-logic.ts";
 
 const OTHER = "✎ Other — type a custom answer";
 const SKIP = "Skip";
@@ -24,12 +31,18 @@ const SKIP = "Skip";
  * `agetor answer`. Walks an ask_questions request question-by-question (↑/↓ to
  * move, space to toggle in multi-select, enter to advance/submit), with an
  * "Other" row that drops into a one-line text field for a free-text answer; or
- * a tmux_prompt or fx_permission as a single choice list (fx's trailing row is
+ * a Claude host card (`tmux_prompt`) or fx_permission as a single choice list (fx's trailing row is
  * "Dismiss (reject)" rather than "Reject / Esc"). OpenCode cards differ in
  * three ways: a permission has its own Reject, which asks for an optional
  * reason (none skips the action and the agent continues); a question has the "Other" row only
  * where it takes typed text; and a "Skip" row that also asks for a reason.
- * Esc always just closes the
+ * An Antigravity question is the same form card, and its Skip asks for none.
+ * On any question that takes typed text, `n` on an option opens the text box
+ * as a note for it: single choice sends the option and the note together;
+ * multiple choice sends the ticked rows plus the highlighted one, with the
+ * text (the core joins an option and its note). Esc in the box returns to the
+ * list; on Other, Skip or a question that takes no text, `n` does nothing.
+ * Esc otherwise always just closes the
  * overlay (`onCancel`) without answering — the interaction stays pending for
  * a later `agetor answer` / re-open, it does not submit a rejection to the
  * server. Mounted only in answer mode, so its useInput owns the keyboard.
@@ -46,6 +59,9 @@ export function AnswerOverlay({
   onCancel: () => void;
 }) {
   const [req, setReq] = useState<AnyRequest | null>(null);
+  // What the card's owner is when it isn't `taskId`; "task" until the lookup
+  // answers, and for good when it fails.
+  const [ownerNoun, setOwnerNoun] = useState<"step task" | "helper task" | "task">("task");
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [qIndex, setQIndex] = useState(0);
@@ -54,12 +70,17 @@ export function AnswerOverlay({
   const [answers, setAnswers] = useState<Array<{ selected: string[]; selectedOptionIds?: string[]; custom?: string }>>([]);
   // null = picking options; a string = typing a custom answer for this question.
   const [custom, setCustom] = useState<string | null>(null);
+  // Set while the text box is a note (`n`): the option positions it belongs to.
+  // null = the box, when open, is the Other row's custom answer.
+  const [noteIndexes, setNoteIndexes] = useState<number[] | null>(null);
   const [hint, setHint] = useState("");
   // OpenCode only: null = no reason being typed; a string = typing the reason
   // for a Reject (`reject`) or a Skip (`skip`). Enter with nothing typed sends
   // no reason.
   const [reason, setReason] = useState<string | null>(null);
   const [reasonFor, setReasonFor] = useState<"reject" | "skip">("reject");
+  // A Claude host card's text can be longer than the screen: the first row of the window onto it (PgUp / PgDn).
+  const [paneTop, setPaneTop] = useState(0);
 
   useEffect(() => {
     let alive = true;
@@ -73,6 +94,13 @@ export function AnswerOverlay({
         }
         setReq(pending[0]);
         setLoading(false);
+        const ownerId = pending[0].taskId;
+        if (ownerId === taskId) return;
+        // Wording only: the card is answerable while this is still in flight.
+        void (async () => {
+          const owner = (await client.getPipelineRun(taskId)).steps.find((t) => t.id === ownerId);
+          if (alive && owner) setOwnerNoun(owner.helperOfTaskId ? "helper task" : "step task");
+        })().catch(() => {});
       })
       .catch((e) => {
         if (alive) onDone(`! ${(e as Error).message}`);
@@ -85,54 +113,58 @@ export function AnswerOverlay({
 
   const labels = optionLabels(req, qIndex);
 
+  // Leave the text box (the note or the Other row) for the option list.
+  const closeTextBox = () => {
+    setHint("");
+    setCustom(null);
+    setNoteIndexes(null);
+  };
+
   // Record this question's answer, then advance or submit. Returns false when
   // the (selected, custom) pair is empty so the caller can surface a hint.
-  // `indexes` are the picked rows' positions in `question.options`: an OpenCode
+  // `indexes` are the picked rows' positions in `question.options`: a form
   // card is answered by position, so a model-chosen id equal to a sentinel
   // (`__agetor_custom__`) is still just an option.
   const commitAnswer = (selected: string[], customText: string | null, indexes: number[] = []): boolean => {
     if (!req || req.kind !== "ask_questions") return true;
     const question = req.questions[qIndex];
+    if (question && customText !== null) {
+      // Checked before moving on; the box stays open with the text in it.
+      const problem = askTextTooLong(req, question, question.options[indexes[0] ?? -1]?.label, customText);
+      if (problem) {
+        setHint(problem);
+        return false;
+      }
+    }
     let posted: { selected: string[]; selectedOptionIds?: string[]; custom?: string };
-    // The typed text a Cursor card cannot take (only a non-OpenCode card has any).
-    let typed: string | undefined;
-    if (isOpencodeAsk(req) && question) {
+    if (isFormAsk(req) && question) {
       // Option ids and typed text, checked against what the question takes.
       const built = buildOpencodeAnswerByIndex(question, indexes, customText);
       if (!built.ok) {
+        closeTextBox();
         setHint(built.error);
-        setCustom(null);
         return false;
       }
       posted = built.entry;
     } else {
+      // Option(s) and text together go out as one answer; the core joins a
+      // single choice's pick and note.
       const entry = buildAskAnswer(selected, customText);
       if (!entry) return false;
       posted = entry;
-      typed = entry.custom;
       if (req.source === "cursor" && question) {
         const mapped = cursorAskPicksFromValues(question.options, entry.selected);
         posted = entry.custom ? { ...mapped, custom: entry.custom } : mapped;
       }
     }
-    if (
-      req.source === "cursor"
-      && CURSOR_ASK_FREEFORM === "unsupported"
-      && typed
-    ) {
-      // Options plus typed text (multi-select Other) must not submit: Cursor
-      // would receive only the options, and the overlay would say answered.
-      setHint(ct("Cursor cannot accept a custom answer — pick an option"));
-      setCustom(null);
-      return false;
-    }
+
     const next = [...answers, posted];
     if (qIndex + 1 < req.questions.length) {
       setAnswers(next);
       setQIndex((i) => i + 1);
       setCursor(0);
       setToggled(new Set());
-      setCustom(null);
+      closeTextBox();
       setHint("");
     } else {
       setSubmitting(true);
@@ -144,10 +176,8 @@ export function AnswerOverlay({
           // the question with no way to pick an option except reopening.
           if (e instanceof ApiError && e.status === 400) {
             setSubmitting(false);
-            setCustom(null);
-            setHint(
-              e.message || (req.source === "cursor" ? "Cursor cannot accept a custom answer — pick an option" : "could not answer"),
-            );
+            closeTextBox();
+            setHint(escapeFreeText(e.message) || "could not answer");
             return;
           }
           onDone(`! ${(e as Error).message}`);
@@ -167,7 +197,7 @@ export function AnswerOverlay({
         // the same way a refused submit used to.
         if (e instanceof ApiError && e.status === 400) {
           setSubmitting(false);
-          setHint(e.message || "could not skip");
+          setHint(escapeFreeText(e.message) || "could not skip");
           return;
         }
         onDone(`! ${(e as Error).message}`);
@@ -209,6 +239,16 @@ export function AnswerOverlay({
         return;
       }
 
+      // A card text taller than its window scrolls by pages; the options below stay where they are.
+      if (req.kind === "tmux_prompt" && (key.pageDown || key.pageUp)) {
+        const count = optionLabels(req, qIndex).length;
+        setPaneTop((top) => {
+          const view = paneView(req.paneText, count, top);
+          return key.pageDown ? Math.min(view.max, view.top + view.size) : Math.max(0, view.top - view.size);
+        });
+        return;
+      }
+
       // Typing the reason for an OpenCode Reject or Skip. Enter with nothing
       // typed sends no reason; Esc goes back to the list.
       if (reason !== null) {
@@ -216,7 +256,7 @@ export function AnswerOverlay({
         if (key.return) {
           const text = reason.trim();
           setReason(null);
-          if (reasonFor === "skip" && isOpencodeAsk(req)) postSkip(req, text || undefined);
+          if (reasonFor === "skip" && isFormAsk(req)) postSkip(req, text || undefined);
           else if (isOpencodePermission(req)) postOpencodePermission(req, OPENCODE_REJECT_OPTION, text || undefined);
           return;
         }
@@ -228,20 +268,29 @@ export function AnswerOverlay({
         return;
       }
 
-      // Typing a custom (free-text) answer.
+      // Typing a custom (free-text) answer, or a note on the chosen option(s).
       if (custom !== null) {
-        if (key.escape) return setCustom(null); // back to the option list
+        if (key.escape) return closeTextBox(); // back to the option list
         if (key.return) {
           const text = custom.trim();
-          if (!text) return setCustom(null);
+          if (!text) return closeTextBox();
           const q = req.kind === "ask_questions" ? req.questions[qIndex] : undefined;
+          if (q && noteIndexes) {
+            // A note: the chosen option(s) and the text, as one answer.
+            commitAnswer(noteIndexes.map((i) => optionPickValue(req, q.options[i]!)), text, noteIndexes);
+            return;
+          }
           const indexes = q?.multiSelect ? [...toggled].filter((i) => i < q.options.length) : [];
           const selected = q ? indexes.map((i) => optionPickValue(req, q.options[i]!)) : [];
           commitAnswer(selected, text, indexes);
           return;
         }
-        if (key.backspace || key.delete) return setCustom((s) => (s ?? "").slice(0, -1));
+        if (key.backspace || key.delete) {
+          setHint("");
+          return setCustom((s) => (s ?? "").slice(0, -1));
+        }
         if (input && !key.ctrl && !key.meta) {
+          setHint("");
           const chunk = input.length > 1 ? sanitizeDrop(input) : input;
           return setCustom((s) => (s ?? "") + chunk);
         }
@@ -262,19 +311,29 @@ export function AnswerOverlay({
 
       if (req.kind === "ask_questions") {
         const q = req.questions[qIndex]!;
-        const opencode = isOpencodeAsk(req);
-        // An OpenCode question shows "✎ Other" only where it takes typed text.
-        const hasOther = !opencode || q.allowCustom === true;
+        const form = isFormAsk(req);
+        // A form question shows "✎ Other" only where it takes typed text.
+        const hasOther = !form || q.allowCustom === true;
         const otherIndex = hasOther ? q.options.length : -1; // the appended "✎ Other" row
-        const skipIndex = req.source === "cursor" || opencode ? q.options.length + (hasOther ? 1 : 0) : -1;
+        const skipIndex = req.source === "cursor" || form ? q.options.length + (hasOther ? 1 : 0) : -1;
         if (skipIndex >= 0 && cursor === skipIndex && (key.return || input === " ")) {
-          if (opencode && req.allowReason) {
+          if (form && req.allowReason) {
             setReasonFor("skip");
             setReason("");
             return;
           }
           postSkip(req);
           return;
+        }
+        // `n`: a note for the highlighted option (and, in a multiple choice,
+        // the ticked ones). Nothing on Other, Skip or a question with no text.
+        if (input === "n" && !key.ctrl && !key.meta) {
+          if (!askQuestionTakesText(req, q)) return;
+          const targets = noteTargetIndexes(!!q.multiSelect, q.options.length, cursor, toggled);
+          if (!targets) return;
+          setHint("");
+          setNoteIndexes(targets);
+          return setCustom("");
         }
         if (q.multiSelect && input === " ") {
           setHint("");
@@ -302,15 +361,15 @@ export function AnswerOverlay({
         return;
       }
 
-      // tmux_prompt — last entry is the synthetic "reject".
+      // A Claude host card (`tmux_prompt`) — last entry is the synthetic "reject".
       if (key.return && req.kind === "tmux_prompt") {
-        const isReject = cursor === req.choices.length;
+        const row = claudeCardRows(req)[cursor];
+        if (!row) return;
         setSubmitting(true);
-        const body = isReject ? { reject: true } : { key: req.choices[cursor]!.key };
         client
-          .answerTmuxPrompt(req.id, body)
+          .answerTmuxPrompt(req.id, claudeCardAnswerBody(row.value))
           .then((r) => onDone(r.ok ? "✓ answered" : `! ${r.error ?? "failed"}`))
-          .catch((e) => onDone(`! ${(e as Error).message}`));
+          .catch((e) => onDone(`! ${cardFailureText(e)}`));
       }
 
       // fx_permission — last entry is the synthetic "Dismiss (reject)".
@@ -348,6 +407,20 @@ export function AnswerOverlay({
   if (!req) return <Text dimColor>{ct("nothing pending — esc to close")}</Text>;
 
   const multi = req.kind === "ask_questions" && !!req.questions[qIndex]?.multiSelect;
+  const question = req.kind === "ask_questions" ? req.questions[qIndex] : undefined;
+  // `n note` is listed only where it works: on an option of a question that
+  // takes typed text.
+  const canNote =
+    req.kind === "ask_questions" && !!question && askQuestionTakesText(req, question)
+    && noteTargetIndexes(multi, question.options.length, cursor, toggled) !== null;
+  const keyHint = ["↑/↓ move", multi ? "space tick" : null, "enter answer", canNote ? "n note" : null, "esc close"]
+    .filter(Boolean)
+    .join(" · ");
+  // The options a note in progress belongs to, as labels (model text, escaped).
+  const noteTargets =
+    question && noteIndexes
+      ? noteIndexes.map((i) => escapeControlChars(question.options[i]?.label ?? "")).join(", ")
+      : null;
   const width = (process.stdout.columns || 80) - 6;
   return (
     <Box flexDirection="column">
@@ -358,10 +431,10 @@ export function AnswerOverlay({
         {req.kind === "ask_questions"
           ? `Question ${qIndex + 1}/${req.questions.length}`
           : "Prompt"}
-        {/* A pipeline parent's pending list aggregates its hidden step
-            tasks' cards — name the step task when it isn't the one the
+        {/* A pipeline parent's pending list aggregates the cards of its hidden
+            step and helper tasks — name that task when it isn't the one the
             user pressed `g` on. */}
-        {req.taskId !== taskId ? <Text dimColor> ↳ on step task {req.taskId.slice(0, 8)}</Text> : null}
+        {req.taskId !== taskId ? <Text dimColor> ↳ on {ownerNoun} {req.taskId.slice(0, 8)}</Text> : null}
       </Text>
       {req.kind === "ask_questions" ? (
         <Text wrap="truncate-end">{shown(req, req.questions[qIndex]?.question ?? "")}</Text>
@@ -374,9 +447,9 @@ export function AnswerOverlay({
           ) + `  (${req.mode})`}
         </Text>
       ) : (
-        <Text dimColor wrap="truncate-end">
-          {req.paneText.split("\n").filter(Boolean).slice(-2).join("  ")}
-        </Text>
+        // The whole card text, wrapped: for the folder-trust card it is the list of folders the user is trusting. A text taller
+        // than the window scrolls (PgUp / PgDn). It is third-party text, escaped like every other stored string.
+        <PaneText req={req} optionCount={labels.length} top={paneTop} />
       )}
       {reason !== null ? (
         <Box flexDirection="column" marginTop={1} width={width}>
@@ -392,7 +465,12 @@ export function AnswerOverlay({
           </Text>
         </Box>
       ) : custom !== null ? (
-        <Box marginTop={1} width={width}>
+        <Box flexDirection="column" marginTop={1} width={width}>
+          {noteTargets ? (
+            <Text dimColor wrap="truncate-end">
+              Note for {noteTargets} (Enter sends, Esc goes back)
+            </Text>
+          ) : null}
           <Text wrap="truncate-start">
             <Text color="cyan">✎ </Text>
             {custom}
@@ -408,6 +486,7 @@ export function AnswerOverlay({
               {label}
             </Text>
           ))}
+          {req.kind === "ask_questions" ? <Text dimColor>{keyHint}</Text> : null}
         </Box>
       )}
       {hint ? <Text color="yellow">{hint}</Text> : null}
@@ -415,17 +494,54 @@ export function AnswerOverlay({
   );
 }
 
+/** A Claude host card's text as terminal rows: each line escaped (no control character reaches the terminal) and cut to the width. */
+function paneRows(paneText: string, width: number): string[] {
+  const rows: string[] = [];
+  for (const raw of paneText.split("\n")) {
+    const chars = Array.from(escapeFreeText(raw));
+    if (chars.join("").trim() === "") continue;
+    for (let i = 0; i < chars.length; i += width) rows.push(chars.slice(i, i + width).join(""));
+  }
+  return rows;
+}
+
+/** The window onto a card's text: the rows, how many fit above `optionCount` option rows on this terminal, and the clamped first row. */
+function paneView(paneText: string, optionCount: number, requestedTop: number): { rows: string[]; size: number; top: number; max: number } {
+  const rows = paneRows(paneText, Math.max(20, (process.stdout.columns || 80) - 6));
+  const size = Math.max(4, (process.stdout.rows || 24) - optionCount - 8);
+  const max = Math.max(0, rows.length - size);
+  return { rows, size, top: Math.min(Math.max(0, requestedTop), max), max };
+}
+
+function PaneText({ req, optionCount, top }: { req: Extract<AnyRequest, { kind: "tmux_prompt" }>; optionCount: number; top: number }) {
+  const view = paneView(req.paneText, optionCount, top);
+  const shownRows = view.rows.slice(view.top, view.top + view.size);
+  return (
+    <Box flexDirection="column">
+      {shownRows.map((row, i) => (
+        <Text key={i} dimColor wrap="truncate-end">{row}</Text>
+      ))}
+      {view.max > 0 ? (
+        <Text color="yellow">
+          {`lines ${view.top + 1}-${view.top + shownRows.length} of ${view.rows.length} · PgUp/PgDn to scroll`}
+        </Text>
+      ) : null}
+    </Box>
+  );
+}
+
 function optionPickValue(req: AnyRequest, option: { id?: string; label: string }): string {
   if (req.kind === "ask_questions" && req.source === "cursor") return cursorAskOptionValue(option);
-  // An OpenCode option is picked by its id, so two options sharing a label stay distinct.
-  if (isOpencodeAsk(req)) return option.id ?? option.label;
+  // A form option is picked by its id, so two options sharing a label stay distinct.
+  if (isFormAsk(req)) return option.id ?? option.label;
   return option.label;
 }
 
-/** Text from a card for one terminal line. An OpenCode card's text comes from
- *  the model and the server, so it is escaped; the other cards print as before. */
+/** Text from a card for one terminal line. A form card's or an OpenCode
+ *  permission's text comes from the model and the agent, so it is escaped; the
+ *  other cards print as before. */
 function shown(req: AnyRequest, text: string): string {
-  return isOpencodeAsk(req) || isOpencodePermission(req) ? escapeFreeText(text) : text;
+  return isFormAsk(req) || isOpencodePermission(req) ? escapeFreeText(text) : text;
 }
 
 function optionLabels(req: AnyRequest | null, qIndex: number): string[] {
@@ -433,7 +549,7 @@ function optionLabels(req: AnyRequest | null, qIndex: number): string[] {
   if (req.kind === "ask_questions") {
     const question = req.questions[qIndex];
     const options = question?.options ?? [];
-    if (isOpencodeAsk(req)) {
+    if (isFormAsk(req)) {
       return [
         ...options.map((option) => escapeFreeText(option.label)),
         ...(question?.allowCustom ? [OTHER] : []),
@@ -451,5 +567,10 @@ function optionLabels(req: AnyRequest | null, qIndex: number): string[] {
     if (isOpencodePermission(req)) return req.options.map((o) => escapeControlChars(o.name));
     return [...req.options.map((o) => o.name), "Dismiss (reject)"];
   }
-  return [...req.choices.map((ch) => ch.label), "Reject / Esc"];
+  return claudeCardRows(req).map((row) => escapeFreeText(row.label));
+}
+
+/** The line for a refused card answer: the route's fixed sentence, or the error's own message. */
+function cardFailureText(e: unknown): string {
+  return e instanceof ApiError ? claudeCardAnswerFailure(e.status, e.message, e.body) : (e as Error).message;
 }

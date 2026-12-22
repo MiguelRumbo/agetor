@@ -22,7 +22,6 @@ const ENV_KEYS = [
   "AGETOR_API_PORT",
   "AGETOR_CLAUDE_DRIVER",
   "AGETOR_CLAUDE_BIN",
-  "AGETOR_TMUX_BIN",
   "SHELL",
 ] as const;
 const SAVED_ENV: Record<string, string | undefined> = {};
@@ -36,7 +35,6 @@ beforeAll(async () => {
   process.env.AGETOR_API_PORT = String(PORT);
   process.env.AGETOR_CLAUDE_DRIVER = "fake";
   process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
-  process.env.AGETOR_TMUX_BIN = "/bin/echo";
   // Terminals spawn `$SHELL -l`; keep it cheap and deterministic.
   process.env.SHELL = "/bin/sh";
   await import("./db.ts");
@@ -48,7 +46,7 @@ beforeAll(async () => {
 afterAll(async () => {
   const { tasks } = await import("./db.ts");
   const { killTerminalsForTask } = await import("./terminals.ts");
-  for (const t of tasks.list()) killTerminalsForTask(t.id);
+  for (const t of tasks.list()) await killTerminalsForTask(t.id);
   server?.stop?.();
   for (const k of ENV_KEYS) {
     if (SAVED_ENV[k] === undefined) delete process.env[k];
@@ -174,7 +172,7 @@ test("POST /tasks/:id/terminals treats a null JSON body as an empty one (never 5
     await res.text();
   }
   const { killTerminalsForTask } = await import("./terminals.ts");
-  killTerminalsForTask(task.id);
+  await killTerminalsForTask(task.id);
   // An unknown task with a null body is still a plain 404.
   const missing = await call("/tasks/no-such-task/terminals", { method: "POST", body: "null" });
   expect(missing.status).toBe(404);

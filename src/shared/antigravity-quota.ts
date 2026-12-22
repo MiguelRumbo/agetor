@@ -1,4 +1,4 @@
-/** Stable bucket IDs from agy's retrieveUserQuotaSummary response. */
+/** Stable bucket ids that `agy usage --json` reports, one pool per model family. */
 export const ANTIGRAVITY_QUOTA_POOLS = [
   { id: "gemini", label: "Gemini", windows: [
     { id: "gemini-weekly", label: "Weekly" },

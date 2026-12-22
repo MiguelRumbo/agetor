@@ -1,7 +1,8 @@
 import type { GlobalEvent } from "../shared/types.ts";
 import type { NotificationKind } from "../shared/os-notification.ts";
 import { escapeFreeText } from "../shared/terminal-text.ts";
-import { buildTaskNotifierPostArgs, resolveInstalledAppNotifier } from "../bun/notifier.ts";
+import { buildTaskNotifierPostArgs, notifierArgv, resolveInstalledAppNotifier, resolveNotifier } from "../bun/notifier.ts";
+import { IS_WINDOWS } from "../bun/platform.ts";
 
 const BELL = String.fromCharCode(7);
 
@@ -53,6 +54,8 @@ export function notifyFor(
   if (e.kind === "run-status" && e.taskId === taskId) {
     // A failover's old run is recorded failed while the task keeps running.
     if (e.reason === "harness-swap" || e.reason === "harness-exhausted") return null;
+    // The turn ended while the agent host still runs the task's background work: the end of the work says "succeeded".
+    if (e.reason === "held") return null;
     if (e.status === "succeeded") return { title: "Agetor — succeeded", body: short, kind: "succeeded" };
     if (e.status === "failed") return { title: "Agetor — failed", body: short, kind: "failed" };
     if (e.status === "orphaned") return { title: "Agetor — orphaned", body: short, kind: "failed" };
@@ -81,7 +84,6 @@ export function notifyFor(
 function blockedKind(reason: string | undefined): NotificationKind {
   if (reason === "api-error") return "api-error";
   if (reason === "session-died") return "session-ended";
-  if (reason === "unknown-command") return "unknown-command";
   return "blocked";
 }
 
@@ -169,15 +171,12 @@ function postViaHelper(
     try {
       const bin = deps.resolveBin();
       if (!bin) return false;
-      const code = await deps.spawn([
-        bin,
-        ...buildTaskNotifierPostArgs({
-          title: input.title,
-          body: input.body,
-          taskId: input.taskId,
-          kind: input.kind,
-        }),
-      ]);
+      const code = await deps.spawn(notifierArgv(bin, buildTaskNotifierPostArgs({
+        title: input.title,
+        body: input.body,
+        taskId: input.taskId,
+        kind: input.kind,
+      })));
       return code === 0 || code === HELPER_EXIT_PERMISSION_DENIED;
     } catch {
       return false;
@@ -218,7 +217,14 @@ export async function osNotify(n: OsNotifyInput, deps: OsNotifyDeps = {}): Promi
       }
       const settled = await postViaHelper(
         { ...n, taskId },
-        { resolveBin: deps.resolveBin ?? resolveInstalledAppNotifier, spawn: deps.spawn ?? defaultSpawn },
+        {
+          // macOS keeps the installed app's signed helper (the identity a
+          // notification click needs); Windows has no .app helper, so its
+          // inline PowerShell notifier is the equivalent.
+          resolveBin: deps.resolveBin
+            ?? (() => (IS_WINDOWS ? resolveNotifier() : resolveInstalledAppNotifier())),
+          spawn: deps.spawn ?? defaultSpawn,
+        },
       );
       if (settled) return;
     }

@@ -487,7 +487,7 @@ export function StackEditor({ stackId, stacks, limitStates, harnesses, onChange,
           disabled={saving || previewing || blockers.length > 0 || (stackId !== null && !base)}
           onClick={() => void save()}
         >
-          {previewing ? "Checking mirror…" : saving ? "Saving…" : stackId ? "Save stack" : "Create stack"}
+          {previewing ? "Checking mirror…" : saving ? t("Saving…") : stackId ? "Save stack" : "Create stack"}
         </Button>
       </div>
 

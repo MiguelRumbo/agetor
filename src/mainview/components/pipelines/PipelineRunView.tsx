@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ReactFlow, ReactFlowProvider, Background, BackgroundVariant, Controls, useNodesState, useEdgesState } from "@xyflow/react";
-import { AnimatePresence, motion } from "motion/react";
-import { ArrowLeft, CheckCircle2, ChevronDown, RotateCcw, Square, Workflow } from "lucide-react";
+import { AnimatePresence, motion, useIsPresent } from "motion/react";
+import { ArrowLeft, CheckCircle2, ChevronDown, ChevronRight, RotateCcw, Square, Workflow } from "lucide-react";
+import { Tooltip } from "@/components/ui/tooltip";
+import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -11,6 +13,7 @@ import { MultiSearchSelect, type MultiSearchSelectItem } from "@/components/ui/m
 import { useTheme } from "@/components/theme-provider";
 import { useAgentProfiles } from "@/lib/agent-profiles";
 import { api, ApiError } from "@/lib/api";
+import { useHarnesses } from "@/lib/use-harnesses";
 import { subscribePipelineGlobalEvents } from "@/lib/pipeline-events";
 import {
   historyExpansionKey,
@@ -25,6 +28,8 @@ import {
 } from "@/lib/pipeline-scroll-memory";
 import {
   edgeVisualState,
+  executionAwaitingHelpers,
+  executionCancelled,
   latestTransition,
   reconcileFlowItems,
   handoffSourceChip,
@@ -32,6 +37,7 @@ import {
   sameStepAttention,
   satellitesSignature,
   stepAttention,
+  stepHelpers,
   stepNodeTaskFor,
   stepReminded,
   stepTaskFor,
@@ -53,7 +59,7 @@ import {
   type SubagentFlowNode,
   type SubagentSatellite,
 } from "@/lib/pipelines";
-import { pipelineStepProgress, stepNameById } from "../../../shared/pipeline.ts";
+import { pipelineHasRunningHelpers, pipelineRunHeaderText, pipelineStepProgress, stepNameById } from "../../../shared/pipeline.ts";
 import type {
   Handoff,
   PipelineBlockKind,
@@ -61,7 +67,6 @@ import type {
   PipelineRunState,
   PipelineRunStatus,
   PipelineStepRecord,
-  Subagent,
   Task,
 } from "../../../shared/types.ts";
 import { HandoffCard } from "@/components/handoff/HandoffCard";
@@ -69,13 +74,13 @@ import { HandoffViewContext, stepNameFor, type HandoffViewValue } from "@/compon
 import { MdImageScopeContext, type MdImageScope } from "@/components/kanban/md-components";
 import { PipelineCanvasContext, type PipelineCanvasContextValue, type StepProfileResolution } from "./pipeline-canvas-context";
 import { HumanStepPanel } from "./HumanStepPanel";
+import { useSubmitScope } from "../../lib/dictation/submit-scope.ts";
 import { StepEdge } from "./StepEdge";
 import { StepNode } from "./StepNode";
 import { SubagentDetailsDialog } from "./SubagentDetailsDialog";
 import { SubagentEdge } from "./SubagentEdge";
 import { SubagentNode } from "./SubagentNode";
 import { t } from "@/lib/i18n";
-import { mapWithConcurrency } from "@/lib/map-with-concurrency";
 
 const NODE_TYPES = { step: StepNode, subagent: SubagentNode };
 const EDGE_TYPES = { step: StepEdge, subagent: SubagentEdge };
@@ -83,22 +88,6 @@ const EDGE_TYPES = { step: StepEdge, subagent: SubagentEdge };
 /** State-held step nodes/edges plus the DERIVED subagent satellites. */
 type CanvasNode = StepFlowNode | SubagentFlowNode;
 type CanvasEdge = StepFlowEdge | SubagentFlowEdge;
-
-/** Content signature of an observed-subagents map — what the satellite
- *  derivation keys on, so a poll that changed nothing keeps every
- *  satellite's identity. */
-function liveSubagentsSignature(map: Map<string, Subagent[]>): string {
-  const parts: string[] = [];
-  for (const [taskId, list] of map) parts.push(`${taskId}=${list.map((s) => `${s.id}:${s.status}`).join(",")}`);
-  return parts.sort().join("|");
-}
-
-/** How many `GET /tasks/:id/subagents` requests one poll tick may have in
- *  flight at once. WKWebView caps HTTP/1.1 connections per host at ~6 and
- *  two are permanently spent on SSE channels (`/app/events` plus the open
- *  task's `/tasks/:id/events`), so a fan-out with N active steps must not
- *  fire N parallel listings every 2s — that starved the stream itself. */
-const SUBAGENT_LIST_CONCURRENCY = 2;
 
 /** Keyboard activation of a focused React Flow node: Enter/Space on the
  *  focused `.react-flow__node` (React Flow gives every node `tabIndex=0`
@@ -113,12 +102,6 @@ function keyboardActivatedNodeId(e: KeyboardEvent, container: HTMLElement | null
   const nodeEl = e.target.closest(".react-flow__node[data-id]");
   if (!nodeEl || !container?.contains(nodeEl)) return null;
   return nodeEl.getAttribute("data-id");
-}
-
-/** A run that will never launch another step on its own — nothing left to
- *  observe live once its still-listed executions have been re-read. */
-function isTerminalRunStatus(status: PipelineRunStatus): boolean {
-  return status === "done" || status === "cancelled";
 }
 
 const STATUS_LABEL: Record<PipelineRunStatus, string> = {
@@ -177,9 +160,8 @@ const ADVANCE_BLOCK_KINDS: PipelineBlockKind[] = [
 
 interface PipelineRunViewProps {
   taskId: string;
-  /** Open a step task's panel — optionally landing on one of its helpers'
-   *  transcript tabs (a satellite's "Open transcript"). */
-  onOpenTask: (task: Task, opts?: { subagentId?: string }) => void;
+  /** Open a step or helper task's panel. */
+  onOpenTask: (task: Task) => void;
   onBack: () => void;
   /** Offered as "Edit in Settings" from a satellite's details. */
   onOpenSettingsAgents?: (profileId?: string) => void;
@@ -217,15 +199,18 @@ function formatDuration(ms: number): string {
   return `${minutes}m ${seconds}s`;
 }
 
-/** Any execution's step task is actively running, or blocked with a
- *  genuinely pending interaction — used to decide whether Stop should be
+/** Any execution's step task is actively running, blocked with a genuinely
+ *  pending interaction, waiting for its helpers, or still has one working (a
+ *  failed step keeps its helpers) — used to decide whether Stop should be
  *  offered. A `blocked` column with nothing pending (e.g. it already got
  *  answered and is between ticks) has nothing left to stop. Distinct from
  *  `run.status === "running"`: a run can be mid-block on one branch while
  *  another branch is still actively executing. */
-function hasLiveExecution(steps: Task[], run: { active: { taskId: string }[] } | null): boolean {
+function hasLiveExecution(steps: Task[], run: PipelineRunState | null): boolean {
   if (!run) return false;
+  if (pipelineHasRunningHelpers(run)) return true;
   return run.active.some((entry) => {
+    if (executionAwaitingHelpers(run, entry.taskId)) return true;
     const stepTask = steps.find((t) => t.id === entry.taskId);
     if (!stepTask) return false;
     if (stepTask.column === "running") return true;
@@ -283,6 +268,7 @@ function hasLiveExecution(steps: Task[], run: { active: { taskId: string }[] } |
 export function PipelineRunView({ taskId, onOpenTask, onBack, onOpenSettingsAgents, onMarkDone, homeDir = null, focusGateStepId = null, focusGateSeq = null, focusGateNonce = null }: PipelineRunViewProps) {
   const { resolved } = useTheme();
   const { profiles: liveProfiles, loaded: liveProfilesLoaded } = useAgentProfiles();
+  const harnesses = useHarnesses();
   const confirm = useConfirm();
 
   const [task, setTask] = useState<Task | null>(null);
@@ -306,21 +292,6 @@ export function PipelineRunView({ taskId, onOpenTask, onBack, onOpenSettingsAgen
   // to the primary gate would remount it and lose the draft (R-N1). A
   // remembered gate that is no longer pending falls back to the primary.
   const lastPanelGateKeyRef = useRef<string | null>(null);
-  // Subagents observed on each step task (`GET /tasks/:id/subagents`), keyed
-  // by step TASK id. Refreshed for every currently-active execution on each
-  // poll; entries for executions that have since settled are kept as last
-  // observed, so a finished step's satellites keep reading "finished"
-  // rather than snapping back to idle — and pruned of any task that's no
-  // longer one of this run's step tasks (a Restart replaces every step
-  // row). There is deliberately NO per-`taskId` reset effect in this view:
-  // `App.tsx` mounts it under a `pipeline-run-${taskId}` key, so switching
-  // pipeline tasks always remounts it with fresh state — a reset effect
-  // here would be dead code that only ever ran once, on mount.
-  const [liveSubagents, setLiveSubagents] = useState<Map<string, Subagent[]>>(() => new Map());
-  // Latest-value mirror for `load` (declared below, before this state's
-  // consumers) — assigned every render, like the other refs in this view.
-  const liveSubagentsRef = useRef(liveSubagents);
-  liveSubagentsRef.current = liveSubagents;
 
   const fetchingRef = useRef(false);
   // Set when a refetch is requested (an event, or the 2s poll) WHILE a
@@ -366,41 +337,6 @@ export function PipelineRunView({ taskId, onOpenTask, onBack, onOpenSettingsAgen
       const stepIds = new Set(result.steps.map((s) => s.id));
       stepIdsRef.current = stepIds;
       setLoadError(null);
-      // Live subagents ride the per-task SSE, not the global bus, so the run
-      // view refreshes them here, on the same cadence as everything else —
-      // for executions still active (a handful at most), PLUS any task
-      // whose last-observed list still shows a running subagent: a step's
-      // helper settles moments before the step itself hands off, and once
-      // the step leaves `run.active` nothing else would ever re-read it, so
-      // its satellite would stay "working" forever. Once the run is
-      // TERMINAL (done/cancelled), only a task whose last-observed list
-      // still shows a running helper is re-read — never the whole
-      // `run.active` list, which a cancelled run keeps populated forever
-      // (so Retry can re-attempt those executions) and which would
-      // otherwise be re-listed every 2s for as long as the view is open. A
-      // failed listing keeps that task's last-known list.
-      const pipelineRun = result.task.pipelineRun ?? null;
-      const terminal = pipelineRun ? isTerminalRunStatus(pipelineRun.status) : true;
-      const activeTaskIds = new Set(pipelineRun?.active.map((a) => a.taskId) ?? []);
-      const toRefresh = new Set<string>();
-      for (const [id, list] of liveSubagentsRef.current) {
-        if (!stepIds.has(id)) continue;
-        if (list.some((sub) => sub.status === "running")) toRefresh.add(id);
-      }
-      if (!terminal) for (const id of activeTaskIds) toRefresh.add(id);
-      const lists = toRefresh.size > 0
-        ? await mapWithConcurrency([...toRefresh], SUBAGENT_LIST_CONCURRENCY, (id) =>
-            api.listSubagents(id).then((l) => [id, l] as const).catch(() => null),
-          )
-        : [];
-      if (!aliveRef.current) return;
-      setLiveSubagents((prev) => {
-        const next = new Map<string, Subagent[]>();
-        // Prune: drop anything that isn't one of this run's step tasks any more.
-        for (const [id, list] of prev) if (stepIds.has(id)) next.set(id, list);
-        for (const entry of lists) if (entry) next.set(entry[0], entry[1]);
-        return liveSubagentsSignature(next) === liveSubagentsSignature(prev) ? prev : next;
-      });
     } catch (err) {
       if (!aliveRef.current) return;
       setLoadError(err instanceof ApiError ? err.message : "Failed to load pipeline run.");
@@ -452,9 +388,16 @@ export function PipelineRunView({ taskId, onOpenTask, onBack, onOpenSettingsAgen
 
   useEffect(() => {
     const id = setInterval(() => {
-      if (!fetchingRef.current) void load();
+      if (!document.hidden && !fetchingRef.current) void load();
     }, 2000);
-    return () => clearInterval(id);
+    const onVisible = () => {
+      if (!document.hidden && !fetchingRef.current) void load();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [load]);
 
   const run = task?.pipelineRun ?? null;
@@ -683,29 +626,19 @@ export function PipelineRunView({ taskId, onOpenTask, onBack, onOpenSettingsAgen
   );
 
   const canvasContextValue = useMemo<PipelineCanvasContextValue>(
-    () => ({ startStepId: effectiveGraph?.startStepId ?? null, resolveProfile }),
-    [effectiveGraph?.startStepId, resolveProfile],
+    () => ({ startStepId: effectiveGraph?.startStepId ?? null, resolveProfile, harnesses }),
+    [effectiveGraph?.startStepId, resolveProfile, harnesses],
   );
 
   // ---- Subagent satellites (see PipelineEditor's twin block): one node
-  // per persona each step may delegate to, plus a transient one per
-  // running subagent that matched no persona. `visual` comes from the
-  // subagents observed on the step's CURRENT task (`subagentSatellites`):
-  // working / done / idle. Derived, identity-reconciled, never in state. ----
-  const liveSubagentsKey = useMemo(() => liveSubagentsSignature(liveSubagents), [liveSubagents]);
-  const satellites = useMemo<SubagentSatellite[]>(() => {
-    const g = effectiveGraphRef.current;
-    if (!g) return [];
-    const r = runRef.current;
-    const s = stepsRef.current;
-    const live = liveSubagentsRef.current;
-    return g.steps.flatMap((step) => {
-      const stepTask = stepTaskFor(s, r, step.id);
-      const observed = stepTask ? (live.get(stepTask.id) ?? []) : [];
-      return subagentSatellites(step, observed, (id) => resolveProfile(id).profile?.name ?? null);
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on content signatures (graph, node visuals, observed subagents), not the churning run/steps/graph objects; the refs carry current values.
-  }, [graphSignature, nodeVisualSignature, liveSubagentsKey, resolveProfile]);
+  // per persona each step may delegate to, its state read off the helper
+  // tasks of the step's current execution (`stepHelpers`). Derived and never
+  // in state; the nodes/edges below are identity-reconciled on the
+  // satellites' content, so a poll that changed nothing keeps each one. ----
+  const satellites = useMemo<SubagentSatellite[]>(
+    () => (effectiveGraph?.steps ?? []).flatMap((step) => subagentSatellites(step, stepHelpers(steps, run, step.id))),
+    [effectiveGraph, steps, run],
+  );
   const satelliteNodeMemory = useRef(new Map<string, { key: string; item: SubagentFlowNode }>());
   const satelliteEdgeMemory = useRef(new Map<string, { key: string; item: SubagentFlowEdge }>());
   const satellitesKey = satellitesSignature(satellites);
@@ -739,8 +672,8 @@ export function PipelineRunView({ taskId, onOpenTask, onBack, onOpenSettingsAgen
 
   // What activating a canvas node does — shared by a click and by
   // Enter/Space on a focused node (see the keyboard effect below): a
-  // satellite opens its own details (persona, status, the helpers spawned
-  // for it, each openable on its transcript tab); a step node opens the
+  // satellite opens its own details (persona, status, the helpers launched
+  // for it, each openable in its own panel); a step node opens the
   // step task's panel, or the "hasn't started yet" note when it has none.
   const activateNode = useCallback(
     (node: CanvasNode) => {
@@ -796,13 +729,13 @@ export function PipelineRunView({ taskId, onOpenTask, onBack, onOpenSettingsAgen
   );
   const detailsStep = detailsSatellite ? (effectiveGraph?.steps.find((st) => st.id === detailsSatellite.stepId) ?? null) : null;
   const detailsStepTask = detailsSatellite ? stepTaskFor(steps, run, detailsSatellite.stepId) : null;
-  const detailsProfile = detailsSatellite?.profileId ? resolveProfile(detailsSatellite.profileId) : { profile: null, profileDeleted: false };
+  const detailsProfile = resolveProfile(detailsSatellite?.profileId ?? null);
 
   const handleStop = useCallback(async () => {
     const ok = await confirm({
       title: t("Stop this run?"),
       description: pendingGates.length > 0
-        ? "Live steps will be cancelled and the pending review dismissed. History is kept."
+        ? t("Live steps will be cancelled and the pending review dismissed. History is kept.")
         : "Live steps will be cancelled. History is kept.",
       confirmLabel: t("Stop"),
       variant: "destructive",
@@ -943,31 +876,105 @@ export function PipelineRunView({ taskId, onOpenTask, onBack, onOpenSettingsAgen
     const stepTask = steps.find((t) => t.id === active.taskId);
     if (!stepTask || stepTask.column !== "review") return [];
     const alreadyBlocked = run.blocked.some((b) => b.taskId != null && b.taskId === active.taskId);
-    if (alreadyBlocked) return [];
+    if (alreadyBlocked || executionAwaitingHelpers(run, active.taskId) || executionCancelled(run, active)) return [];
     return [{ active, task: stepTask }];
   });
 
   return (
     <div data-testid="pipeline-run-view" className="flex h-full min-h-0 w-full flex-col">
-      <div className="flex flex-wrap items-center gap-2 border-b border-border bg-card px-4 py-2.5">
-        <Button type="button" variant="ghost" size="sm" data-testid="pipeline-run-back" onClick={onBack} className="gap-1.5">
-          <ArrowLeft className="size-4" aria-hidden />
-          Back to board
-        </Button>
-        <span className="flex min-w-0 items-center gap-1.5 text-sm font-semibold">
-          <Workflow className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-          <span className="truncate">{run.pipelineName}</span>
-        </span>
-        <Badge
-          variant="secondary"
-          data-testid="pipeline-run-status"
-          className={`border-transparent font-normal ${STATUS_CLASSES[run.status]}`}
-        >
-          {STATUS_LABEL[run.status]}
-        </Badge>
-        {progress && <span className="text-xs text-muted-foreground">{progress.label}</span>}
-        <div className="ml-auto flex items-center gap-2">
-          {actionError && <span className="text-xs text-danger">{actionError}</span>}
+      {/* Top bar: back · task title › pipeline name · status · progress … actions.
+          The task title leads (it is what the user opened); the pipeline name
+          follows as context. Both truncate, never wrap, so the bar keeps one
+          height and the canvas never jumps. */}
+      <header
+        data-testid="pipeline-run-header"
+        className="flex h-12 shrink-0 items-center gap-3 border-b border-border bg-card px-3"
+      >
+        <Tooltip label={t("Back to board")}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            data-testid="pipeline-run-back"
+            aria-label={t("Back to board")}
+            onClick={onBack}
+            className="size-8 shrink-0"
+          >
+            <ArrowLeft className="size-4" aria-hidden />
+          </Button>
+        </Tooltip>
+        <div className="h-5 w-px shrink-0 bg-border" aria-hidden />
+
+        {/* Shrink order when the bar runs short: the title gives way fastest
+            (shrink-[3]), then the pipeline name and the progress text; the status
+            pill keeps its size. `overflow-hidden` guarantees nothing here can run
+            under the actions. With room to spare, each keeps its full width. */}
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+          <h1
+            data-testid="pipeline-run-task-title"
+            title={task.title}
+            className="min-w-0 shrink-[3] truncate text-sm font-semibold text-foreground"
+          >
+            {task.title}
+          </h1>
+          <ChevronRight className="size-3.5 shrink-0 text-muted-foreground/70" aria-hidden />
+          <span
+            data-testid="pipeline-run-pipeline-name"
+            title={`Pipeline: ${run.pipelineName}`}
+            className="flex min-w-0 max-w-[16rem] shrink items-center gap-1 text-sm text-muted-foreground"
+          >
+            <Workflow className="size-3.5 shrink-0 text-info" aria-hidden />
+            <span className="truncate">{run.pipelineName}</span>
+          </span>
+
+          <Badge
+            variant="secondary"
+            data-testid="pipeline-run-status"
+            className={cn("ml-1.5 shrink-0 gap-1.5 border-transparent font-medium", STATUS_CLASSES[run.status])}
+          >
+            <span
+              aria-hidden
+              className={cn("size-1.5 rounded-full bg-current", run.status === "running" && "animate-pulse")}
+            />
+            {STATUS_LABEL[run.status]}
+          </Badge>
+
+          {progress && pipelineRunHeaderText(progress) !== "" && (
+            // Squeezed only after the title (its full text is in its tooltip); the
+            // bar hides below `lg`, and the execution counts live in this tooltip.
+            <div
+              className="flex min-w-0 shrink items-center gap-2"
+              title={[progress.label, progress.runsLabel].filter(Boolean).join(" · ")}
+            >
+              {!progress.done && progress.total > 0 && (
+                <div
+                  role="progressbar"
+                  aria-label="Steps completed"
+                  aria-valuemin={0}
+                  aria-valuemax={progress.total}
+                  aria-valuenow={progress.completed}
+                  data-testid="pipeline-run-progress-bar"
+                  className="hidden h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-muted lg:block"
+                >
+                  <div
+                    className="h-full rounded-full bg-info transition-[width] duration-300 motion-reduce:transition-none"
+                    style={{ width: `${Math.round((progress.completed / progress.total) * 100)}%` }}
+                  />
+                </div>
+              )}
+              <span className="min-w-0 max-w-[14rem] truncate text-xs text-muted-foreground" data-testid="pipeline-run-progress">
+                {progress.done ? pipelineRunHeaderText(progress) : progress.label}
+              </span>
+            </div>
+          )}
+        </div>
+
+        <div data-testid="pipeline-run-actions" className="flex shrink-0 items-center gap-1.5">
+          {actionError && (
+            <span role="alert" title={actionError} className="max-w-[18rem] truncate text-xs text-danger">
+              {actionError}
+            </span>
+          )}
           {showMarkDone && (
             <Button
               type="button"
@@ -978,22 +985,8 @@ export function PipelineRunView({ taskId, onOpenTask, onBack, onOpenSettingsAgen
               onClick={() => void handleMarkDone()}
               className="gap-1.5"
             >
-              <CheckCircle2 className="size-3.5" aria-hidden />
-              Done
-            </Button>
-          )}
-          {showStop && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              data-testid="pipeline-run-stop"
-              disabled={actionBusy}
-              onClick={() => void handleStop()}
-              className="gap-1.5"
-            >
-              <Square className="size-3.5" aria-hidden />
-              Stop
+              <CheckCircle2 className="size-3.5 text-success" aria-hidden />
+              Move to Done
             </Button>
           )}
           {(run.status === "blocked" || run.status === "cancelled") && (
@@ -1007,25 +1000,39 @@ export function PipelineRunView({ taskId, onOpenTask, onBack, onOpenSettingsAgen
               className="gap-1.5"
             >
               <RotateCcw className="size-3.5" aria-hidden />
-              Retry
+              {t("Retry")}
             </Button>
           )}
           {showRestart && (
             <Button
               type="button"
-              variant="outline"
+              variant="ghost"
               size="sm"
               data-testid="pipeline-run-restart"
               disabled={actionBusy}
               onClick={() => void handleRestart()}
-              className="gap-1.5"
+              className="gap-1.5 text-muted-foreground"
             >
               <RotateCcw className="size-3.5" aria-hidden />
-              Restart
+              {t("Restart")}
+            </Button>
+          )}
+          {showStop && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="pipeline-run-stop"
+              disabled={actionBusy}
+              onClick={() => void handleStop()}
+              className="gap-1.5 border-danger/40 text-danger hover:bg-danger/10 hover:text-danger"
+            >
+              <Square className="size-3.5" aria-hidden />
+              {t("Stop")}
             </Button>
           )}
         </div>
-      </div>
+      </header>
 
       <div className="relative flex min-h-0 flex-1">
         <div ref={canvasRef} className="relative min-w-0 flex-1">
@@ -1057,19 +1064,16 @@ export function PipelineRunView({ taskId, onOpenTask, onBack, onOpenSettingsAgen
           <SubagentDetailsDialog
             open={detailsSatellite != null}
             onClose={() => setDetailsNodeId(null)}
+            harnesses={harnesses}
             satellite={detailsSatellite}
             stepName={detailsStep?.name ?? ""}
             cap={detailsStep?.subagents.cap ?? null}
             profile={detailsProfile.profile}
             profileDeleted={detailsProfile.profileDeleted}
-            onOpenTranscript={
-              detailsStepTask
-                ? (subagentId) => {
-                    setDetailsNodeId(null);
-                    onOpenTask(detailsStepTask, { subagentId });
-                  }
-                : undefined
-            }
+            onOpenTranscript={(helperTask) => {
+              setDetailsNodeId(null);
+              onOpenTask(helperTask);
+            }}
             onOpenStep={
               detailsStepTask
                 ? () => {
@@ -1107,7 +1111,7 @@ export function PipelineRunView({ taskId, onOpenTask, onBack, onOpenSettingsAgen
               }}
               className="flex w-full items-center justify-between gap-2 rounded-md border border-border px-2.5 py-1.5 text-left text-xs font-medium text-muted-foreground hover:bg-accent/40"
             >
-              Goal
+              {t("Goal")}
               <ChevronDown className={`size-3.5 shrink-0 transition-transform ${showGoal ? "rotate-180" : ""}`} aria-hidden />
             </button>
             {showGoal && (
@@ -1209,7 +1213,7 @@ export function PipelineRunView({ taskId, onOpenTask, onBack, onOpenSettingsAgen
                         <AdvanceForm
                           candidates={candidates}
                           busy={actionBusy}
-                          onSubmit={(nextStepIds, handoff) => void handleAdvance(entry.taskId, nextStepIds, handoff)}
+                          onSubmit={(nextStepIds, handoff) => handleAdvance(entry.taskId, nextStepIds, handoff)}
                         />
                       )}
                     </motion.div>
@@ -1249,7 +1253,7 @@ export function PipelineRunView({ taskId, onOpenTask, onBack, onOpenSettingsAgen
                       <AdvanceForm
                         candidates={candidates}
                         busy={actionBusy}
-                        onSubmit={(nextStepIds, handoff) => void handleAdvance(active.taskId, nextStepIds, handoff)}
+                        onSubmit={(nextStepIds, handoff) => handleAdvance(active.taskId, nextStepIds, handoff)}
                       />
                     </motion.div>
                   );
@@ -1314,7 +1318,7 @@ function AdvanceForm({
 }: {
   candidates: { value: string; label: string }[];
   busy: boolean;
-  onSubmit: (nextStepIds: string[] | null, handoff?: Partial<Handoff>) => void;
+  onSubmit: (nextStepIds: string[] | null, handoff?: Partial<Handoff>) => Promise<void>;
 }) {
   const [selected, setSelected] = useState<string[]>([]);
   const [finishHere, setFinishHere] = useState(false);
@@ -1323,13 +1327,24 @@ function AdvanceForm({
 
   const items: MultiSearchSelectItem[] = candidates;
 
-  const submit = () => {
-    const handoff = purpose.trim() || summary.trim() ? { purpose: purpose.trim(), summary: summary.trim() } : undefined;
-    onSubmit(finishHere ? null : selected, handoff);
-  };
+  const buildHandoff = () =>
+    purpose.trim() || summary.trim() ? { purpose: purpose.trim(), summary: summary.trim() } : undefined;
+
+  // Advancing awaits the request and a reload, after which the form (and its
+  // Purpose and Summary boxes) is usually gone. A transcript that lands meanwhile
+  // waits for it (R-M2): after a failure it joins the text still in the boxes,
+  // after a success it is offered behind a Copy button instead of vanishing.
+  // The reload does not unmount the form at once: its card plays an exit fade
+  // (`AnimatePresence`) with the boxes still connected, so a transcript placed
+  // after the commit would go into text that was already sent. While the card
+  // leaves (`!present`) the boxes stop taking dictation (`dictate` null drops
+  // `data-dictation-kind`), which sends the words behind Copy (R2-M1).
+  const present = useIsPresent();
+  const scope = useSubmitScope();
+  const submit = (): Promise<void> => scope.track(() => onSubmit(finishHere ? null : selected, buildHandoff()));
 
   return (
-    <div data-testid="pipeline-run-advance" className="mt-2 flex flex-col gap-2 rounded-md border border-border bg-background p-2">
+    <div ref={scope.ref} data-testid="pipeline-run-advance" className="mt-2 flex flex-col gap-2 rounded-md border border-border bg-background p-2">
       <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
         <Switch checked={finishHere} onCheckedChange={setFinishHere} data-testid="pipeline-run-advance-finish" />
         Finish here (no next step)
@@ -1348,19 +1363,21 @@ function AdvanceForm({
         onChange={(e) => setPurpose(e.target.value)}
         placeholder={t("Purpose (optional)")}
         className="min-h-[44px] text-xs"
+        dictate={present ? "prose" : null}
       />
       <Textarea
         value={summary}
         onChange={(e) => setSummary(e.target.value)}
         placeholder={t("Summary (optional)")}
         className="min-h-[44px] text-xs"
+        dictate={present ? "prose" : null}
       />
       <Button
         type="button"
         size="sm"
         className="h-7 text-xs"
         disabled={busy || (!finishHere && selected.length === 0)}
-        onClick={submit}
+        onClick={() => void submit()}
       >
         {t("Advance")}
       </Button>

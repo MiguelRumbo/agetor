@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterAll, afterEach } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,30 +16,27 @@ process.env.AGETOR_DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-test-"));
 
 // Every OTHER override is scoped to this file and restored afterwards. `bun
 // test` shares one process, so a top-level `process.env.X = …` leaks into every
-// file that runs later. Concretely: AGETOR_CODEX_DRIVER=fake and
-// AGETOR_TMUX_BIN=/bin/echo would break reconcile.test.ts's "startTask honors
-// cancel" test, which deliberately uses the REAL codex driver in a REAL tmux
-// session so there is something alive to cancel. spawnAgent and the
-// agent-status preflight both read these at CALL time, so beforeAll is early
-// enough.
+// file that runs later. Concretely: AGETOR_CODEX_DRIVER=fake would make a later
+// file that deliberately uses the REAL codex driver run the fake one. spawnAgent
+// and the agent-status preflight both read these at CALL time, so beforeAll is
+// early enough.
 const ENV_OVERRIDES: Record<string, string> = {
-  AGETOR_CLAUDE_DRIVER: "fake", // in-process fake instead of tmux + the real CLI
+  AGETOR_CLAUDE_DRIVER: "fake", // in-process fake instead of the real CLI
   AGETOR_CLAUDE_BIN: "/bin/echo", // agent-status preflight passes without claude
-  AGETOR_TMUX_BIN: "/bin/echo", // tmux probe in agent-status passes
   AGETOR_CLAUDE_ARGS: "",
   AGETOR_CODEX_DRIVER: "fake", // only the "codex is inert" test needs this
   AGETOR_CODEX_BIN: "/bin/echo",
 };
 const savedEnv: Record<string, string | undefined> = {};
 
-beforeAll(() => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(() => {
   for (const [k, v] of Object.entries(ENV_OVERRIDES)) {
     savedEnv[k] = process.env[k];
     process.env[k] = v;
   }
 });
 
-afterAll(() => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
   for (const k of Object.keys(ENV_OVERRIDES)) {
     const prev = savedEnv[k];
     if (prev === undefined) delete process.env[k];
@@ -60,7 +62,7 @@ afterAll(() => {
 
 const createdTaskIds: string[] = [];
 
-afterEach(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterEach(async () => {
   const { db } = await import("./db.ts");
   for (const id of createdTaskIds.splice(0)) {
     db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
@@ -155,7 +157,7 @@ async function insertRunningMonitor(taskId: string): Promise<string> {
   return id;
 }
 
-test("hold: a succeeded run with a running subagent keeps the task in running", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("hold: a succeeded run with a running subagent keeps the task in running", async () => {
   const { startTask } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
 
@@ -176,7 +178,7 @@ test("hold: a succeeded run with a running subagent keeps the task in running", 
   expect(run?.status).toBe("succeeded");
 });
 
-test("release: the last subagent leaving running fires the settle hook and moves the task to review", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("release: the last subagent leaving running fires the settle hook and moves the task to review", async () => {
   const { startTask } = await import("./orchestrator.ts");
   const { tasks, subagents } = await import("./db.ts");
   const { orphanRunningSubagents } = await import("./claude-subagents.ts");
@@ -197,14 +199,44 @@ test("release: the last subagent leaving running fires the settle hook and moves
   // no exported "mark completed and settle" helper, so `orphanRunningSubagents`
   // (which flips every running row and THEN calls the settle hook) is the
   // documented, supported way to trigger this from a test.
-  orphanRunningSubagents(taskId);
+  await orphanRunningSubagents(taskId);
 
   expect(subagents.hasRunning(taskId)).toBe(false);
   const task = tasks.get(taskId);
   expect(task?.column).toBe("review");
 });
 
-test("no hold (regression guard): a succeeded run with no subagent rows goes straight to review", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("keep-awake: a background-agent hold counts, and the last settle refreshes and clears it", async () => {
+  const { startTask, keepAwakeWorkActive, subscribeKeepAwakeActivity } = await import("./orchestrator.ts");
+  const { orphanRunningSubagents } = await import("./claude-subagents.ts");
+
+  const taskId = await createClaudeTask("keep-awake-hold");
+  await insertRunningSubagent(taskId);
+
+  const res = await startTask(taskId);
+  if (!("runId" in res)) throw new Error("expected the run to start");
+  await wait(250);
+
+  let notifications = 0;
+  const off = subscribeKeepAwakeActivity(() => {
+    notifications += 1;
+  });
+  try {
+    // The run settled and left `active`; only the background-agent hold keeps
+    // the keep-awake signal true.
+    expect(await keepAwakeWorkActive()).toBe(true);
+
+    const before = notifications;
+    await orphanRunningSubagents(taskId);
+
+    expect(notifications).toBeGreaterThan(before);
+    expect(await keepAwakeWorkActive()).toBe(false);
+  } finally {
+    off();
+  }
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("no hold (regression guard): a succeeded run with no subagent rows goes straight to review", async () => {
   const { startTask } = await import("./orchestrator.ts");
   const { tasks } = await import("./db.ts");
 
@@ -224,7 +256,7 @@ test("no hold (regression guard): a succeeded run with no subagent rows goes str
 // / release exactly like a `"subagent"` row — `hasRunning` and the release
 // predicate are kind-agnostic by design (no orchestrator/db changes needed).
 
-test("hold: a succeeded run with a running bg_session row (backgrounded shell) keeps the task in running", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("hold: a succeeded run with a running bg_session row (backgrounded shell) keeps the task in running", async () => {
   const { startTask } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
 
@@ -243,7 +275,7 @@ test("hold: a succeeded run with a running bg_session row (backgrounded shell) k
   expect(run?.status).toBe("succeeded");
 });
 
-test("release: settling a bg_session row via settleSubagentById releases the task to review", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("release: settling a bg_session row via settleSubagentById releases the task to review", async () => {
   const { startTask } = await import("./orchestrator.ts");
   const { tasks, subagents } = await import("./db.ts");
   const { settleSubagentById } = await import("./claude-subagents.ts");
@@ -262,7 +294,7 @@ test("release: settling a bg_session row via settleSubagentById releases the tas
   // Drive the same externally-detected-completion path a live `<task-
   // notification>` (or restart-safe journal scan) takes: settleSubagentById
   // settles the single row and fires the orchestrator's release hook itself.
-  const changed = settleSubagentById(bgId, "completed");
+  const changed = await settleSubagentById(bgId, "completed");
   expect(changed).toBe(true);
 
   expect(subagents.hasRunning(taskId)).toBe(false);
@@ -270,7 +302,7 @@ test("release: settling a bg_session row via settleSubagentById releases the tas
   expect(task?.column).toBe("review");
 });
 
-test("hasRunning treats subagent and bg_session rows alike: settling only the subagent leaves the bg_session hold intact", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("hasRunning treats subagent and bg_session rows alike: settling only the subagent leaves the bg_session hold intact", async () => {
   const { startTask } = await import("./orchestrator.ts");
   const { tasks, subagents } = await import("./db.ts");
   const { settleSubagentById } = await import("./claude-subagents.ts");
@@ -288,21 +320,21 @@ test("hasRunning treats subagent and bg_session rows alike: settling only the su
 
   // Settle only the "subagent" row — the bg_session row is still running, so
   // the mixed-kind hold must stay intact and the task must not release.
-  const subagentChanged = settleSubagentById(subagentId, "completed");
+  const subagentChanged = await settleSubagentById(subagentId, "completed");
   expect(subagentChanged).toBe(true);
 
   expect(subagents.hasRunning(taskId)).toBe(true);
   expect(tasks.get(taskId)?.column).toBe("running");
 
   // Now settle the bg_session row too — the last hold clears, task releases.
-  const bgChanged = settleSubagentById(bgId, "completed");
+  const bgChanged = await settleSubagentById(bgId, "completed");
   expect(bgChanged).toBe(true);
 
   expect(subagents.hasRunning(taskId)).toBe(false);
   expect(tasks.get(taskId)?.column).toBe("review");
 });
 
-test("cancelled wins over a hold: task goes to ready, not running", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cancelled wins over a hold: task goes to ready, not running", async () => {
   const { startTask, cancelRun } = await import("./orchestrator.ts");
   const { tasks } = await import("./db.ts");
 
@@ -324,7 +356,7 @@ test("cancelled wins over a hold: task goes to ready, not running", async () => 
   expect(task?.column).toBe("ready");
 });
 
-test("api-error wins over a hold: task goes to blocked, not running", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("api-error wins over a hold: task goes to blocked, not running", async () => {
   const { startTask } = await import("./orchestrator.ts");
   const { tasks } = await import("./db.ts");
 
@@ -349,7 +381,7 @@ test("api-error wins over a hold: task goes to blocked, not running", async () =
   expect(task?.column).toBe("blocked");
 });
 
-test("session-died wins over a hold: task goes to blocked, not running", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("session-died wins over a hold: task goes to blocked, not running", async () => {
   const { startTask } = await import("./orchestrator.ts");
   const { tasks } = await import("./db.ts");
 
@@ -371,7 +403,7 @@ test("session-died wins over a hold: task goes to blocked, not running", async (
   expect(task?.column).toBe("blocked");
 });
 
-test("codex is inert to the hold gate: no subagent rows means straight to review", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("codex is inert to the hold gate: no subagent rows means straight to review", async () => {
   const { createTask, startTask } = await import("./orchestrator.ts");
   const { tasks, harnesses } = await import("./db.ts");
 
@@ -404,7 +436,7 @@ test("codex is inert to the hold gate: no subagent rows means straight to review
   }
 });
 
-test("maybeReleaseHeldTask does not misfire when the user dragged the card out of running", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("maybeReleaseHeldTask does not misfire when the user dragged the card out of running", async () => {
   const { startTask } = await import("./orchestrator.ts");
   const { tasks } = await import("./db.ts");
   const { orphanRunningSubagents } = await import("./claude-subagents.ts");
@@ -422,13 +454,13 @@ test("maybeReleaseHeldTask does not misfire when the user dragged the card out o
 
   // Fires the settle hook (there's still a running subagent row) — the
   // release predicate must see column !== 'running' and bail.
-  orphanRunningSubagents(taskId);
+  await orphanRunningSubagents(taskId);
 
   const task = tasks.get(taskId);
   expect(task?.column).toBe("done");
 });
 
-test("maybeReleaseHeldTask does not misfire when a newer run is already in flight", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("maybeReleaseHeldTask does not misfire when a newer run is already in flight", async () => {
   const { startTask } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
   const { orphanRunningSubagents } = await import("./claude-subagents.ts");
@@ -442,8 +474,8 @@ test("maybeReleaseHeldTask does not misfire when a newer run is already in fligh
   expect(tasks.get(taskId)?.column).toBe("running"); // sanity: held
 
   // Simulate a follow-up turn already in flight: a second run row that
-  // hasn't resolved yet, with the task pointed at it (mirrors what
-  // sendTurnInExistingSession does for a real follow-up).
+  // hasn't resolved yet, with the task pointed at it (the shape a real
+  // follow-up's run row has).
   const runId2 = randomUUID();
   const now = Date.now();
   runs.insert({
@@ -463,7 +495,7 @@ test("maybeReleaseHeldTask does not misfire when a newer run is already in fligh
 
   // Fires the settle hook — the release predicate must see the pointed-at
   // run isn't `succeeded` yet and bail, leaving the card in `running`.
-  orphanRunningSubagents(taskId);
+  await orphanRunningSubagents(taskId);
 
   const task = tasks.get(taskId);
   expect(task?.column).toBe("running");
@@ -473,7 +505,7 @@ test("maybeReleaseHeldTask does not misfire when a newer run is already in fligh
   runs.update(runId2, { status: "succeeded", endedAt: Date.now(), exitCode: 0 });
 });
 
-test("Stop on a held task releases it: cancelRun orphans subagents and moves the card to review", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("Stop on a held task releases it: cancelRun orphans subagents and moves the card to review", async () => {
   const { startTask, cancelRun } = await import("./orchestrator.ts");
   const { tasks, subagents } = await import("./db.ts");
 
@@ -493,7 +525,7 @@ test("Stop on a held task releases it: cancelRun orphans subagents and moves the
 
   // `cancelRun`'s held-task branch calls `interruptTaskSession` only for its
   // side effect (best-effort Ctrl+C) — it never reads the return value, so
-  // whatever `/bin/echo` makes the underlying tmux probe report doesn't
+  // whatever `/bin/echo` makes the underlying session probe report doesn't
   // change the outcome here; the assertion is on cancelRun's own return.
   const cancelled = await cancelRun(runId);
   expect(cancelled).toBe(true);
@@ -510,7 +542,7 @@ test("Stop on a held task releases it: cancelRun orphans subagents and moves the
 // `hasRunning` and the release predicate are kind-agnostic by design (no
 // orchestrator/db changes needed for the hold itself).
 
-test("hold: a succeeded run with a running monitor row keeps the task in running and emits the hold breadcrumb", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("hold: a succeeded run with a running monitor row keeps the task in running and emits the hold breadcrumb", async () => {
   const { startTask, subscribe } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
 
@@ -544,7 +576,7 @@ test("hold: a succeeded run with a running monitor row keeps the task in running
   expect(runs.events(runId).some((e) => e.stream === "status" && e.data === "background agents still running (1) — holding in running")).toBe(true);
 });
 
-test("release: settleSubagentById(id, \"completed\", \"receipt\") on a monitor row releases the task to review", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("release: await settleSubagentById(id, \"completed\", \"receipt\") on a monitor row releases the task to review", async () => {
   const { startTask } = await import("./orchestrator.ts");
   const { tasks, subagents } = await import("./db.ts");
   const { settleSubagentById } = await import("./claude-subagents.ts");
@@ -564,7 +596,7 @@ test("release: settleSubagentById(id, \"completed\", \"receipt\") on a monitor r
   // terminal `<task-notification>` (or the restart-safe journal scan) takes:
   // `settleSubagentById(..., "receipt")` settles the row and fires the
   // orchestrator's release hook (`maybeReleaseHeldTask`) itself.
-  const changed = settleSubagentById(monitorId, "completed", "receipt");
+  const changed = await settleSubagentById(monitorId, "completed", "receipt");
   expect(changed).toBe(true);
 
   expect(subagents.hasRunning(taskId)).toBe(false);
@@ -572,7 +604,7 @@ test("release: settleSubagentById(id, \"completed\", \"receipt\") on a monitor r
   expect(task?.column).toBe("review");
 });
 
-test("hasRunning treats monitor and bg_session rows alike: settling one leaves the hold intact, settling both releases (count-agnostic)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("hasRunning treats monitor and bg_session rows alike: settling one leaves the hold intact, settling both releases (count-agnostic)", async () => {
   const { startTask } = await import("./orchestrator.ts");
   const { tasks, subagents } = await import("./db.ts");
   const { settleSubagentById } = await import("./claude-subagents.ts");
@@ -591,7 +623,7 @@ test("hasRunning treats monitor and bg_session rows alike: settling one leaves t
 
   // Settle only the monitor row — the bg_session row is still running, so
   // the mixed-kind hold must stay intact and the task must not release.
-  const monitorChanged = settleSubagentById(monitorId, "completed", "receipt");
+  const monitorChanged = await settleSubagentById(monitorId, "completed", "receipt");
   expect(monitorChanged).toBe(true);
 
   expect(subagents.hasRunning(taskId)).toBe(true);
@@ -599,14 +631,14 @@ test("hasRunning treats monitor and bg_session rows alike: settling one leaves t
 
   // Now settle the bg_session row too — the last hold clears, task releases,
   // regardless of how many rows or which kinds were involved.
-  const bgChanged = settleSubagentById(bgId, "completed");
+  const bgChanged = await settleSubagentById(bgId, "completed");
   expect(bgChanged).toBe(true);
 
   expect(subagents.hasRunning(taskId)).toBe(false);
   expect(tasks.get(taskId)?.column).toBe("review");
 });
 
-test("cancelled wins over a monitor hold: task goes to ready, not running", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cancelled wins over a monitor hold: task goes to ready, not running", async () => {
   const { startTask, cancelRun } = await import("./orchestrator.ts");
   const { tasks } = await import("./db.ts");
 
@@ -628,7 +660,7 @@ test("cancelled wins over a monitor hold: task goes to ready, not running", asyn
   expect(task?.column).toBe("ready");
 });
 
-test("subagents.runningCountForTask and runningCountsByTask count a monitor row — what the board badge shows", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("subagents.runningCountForTask and runningCountsByTask count a monitor row — what the board badge shows", async () => {
   const { subagents } = await import("./db.ts");
 
   const taskId = await createClaudeTask("hold-monitor-count");

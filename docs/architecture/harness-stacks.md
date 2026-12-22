@@ -29,7 +29,7 @@ the merged Harnesses page) is `docs/plans/harness-stacks-fix-round.md`.
 | `harness_session_handoffs` | `(task_id, harness_id, column_name)` → copied session id + `copied_paths_json` (the cleanup allowlist). The one exception to per-account session scoping. Every listed path belongs to the row's session. |
 | `harness_orphaned_copies` | Handoff copies no handoff row can clean up any more (migration 088): `(harness_id, column_name, path)` → the `session_id` the file was copied for, and `created_at`, a monotonic stamp (never below the wall clock, always above every earlier stamp and sweep mark) that lets a sweep forget only what it listed. **No FK**, so a row outlives its task; rows are untrusted on use (see [Leftover handoff copies](#leftover-handoff-copies)). |
 | `harness_mirror_sources` | One row per backup account (migration 089, primary key `harness_id`): the primary's id, `primary_root` (its resolved folder(s)) and `primary_config` (a fingerprint of its root settings) from the last real mirror run; migration 090 adds `backup_root` and `backup_config`, the same two for the backup's own folder (`''` = not recorded yet). **No FK**; untrusted, and only ever compared or checked for existence (see "The primary's and the backup's folders are pinned" under [Mirror provenance, backups, preview and Restore](#mirror-provenance-backups-preview-and-restore)). |
-| `tasks.harness_state` | `TaskHarnessState` JSON: `stackId`, `position`, `count`, `tried[]`, `pendingSwap` (`from`, `to`, `reason`, `runId`, `startedAt`, plus `manual` for a user-initiated same-stack switch and `switchNow` (`manual`/`scheduled`) when that switch is "Switch to next account"), `allExhausted` (`attempts`, `inFlight`, `nextAttemptAt`, `earliestResetAtMs`, `reason`, plus `cleanRetryOf` and `memberReasons`), `lastMove` (`reason` is `member-removed`, `member-disabled`, `member-unavailable`, `manual-switch` or `switch-now`) and `scheduledSwitch` (`{ requestedAt }`). Server-managed (targeted UPDATE, no `updated_at`, skipped by the generic PATCH clause). Every optional field is omitted when absent, so older state still parses. |
+| `tasks.harness_state` | `TaskHarnessState` JSON: `stackId`, `position`, `count`, `tried[]`, `pendingSwap` (`from`, `to`, `reason`, `runId`, `startedAt`, plus `manual` for a user-initiated same-stack switch and `switchNow` (`manual`/`scheduled`) when that switch is "Switch to next account"), `allExhausted` (`attempts`, `inFlight`, `nextAttemptAt`, `earliestResetAtMs`, `reason`, plus `cleanRetryOf`, `capBypass` and `memberReasons`), `autoFailover` (true only when an automatic move placed the task on its current account), `lastMove` (`reason` is `member-removed`, `member-disabled`, `member-unavailable`, `manual-switch`, `switch-now` or `primary-return`) and `scheduledSwitch` (`{ requestedAt }`). Server-managed (targeted UPDATE, no `updated_at`, skipped by the generic PATCH clause). Every optional field is omitted when absent, so older state still parses. |
 
 A task's stack is **derived** from `Task.agent` (`harnessStacks.resolveForTask`):
 the account's CURRENT membership wins, so editing an account into another stack
@@ -42,7 +42,7 @@ automatically and bundles stay portable.
 A stack with fewer than two members is **inert** (plan assumption 6): the
 editor and `validateInput` require at least one member but allow saving the
 shell before backups are added, and selection, failover, automatic retries and
-the Claude pane limit signal all require a real backup. A task on such a stack
+the Claude SDK limit signal all require a real backup. A task on such a stack
 behaves exactly like a lone account. That includes a Run or message
 (`prepareTaskHarness` returns at once for a stack of fewer than two members and
 clears a stale failover state and armed retry left from when it had a backup),
@@ -103,6 +103,51 @@ gives the per-member text ("cooling until 15:00 for gpt-5.6", "quota exhausted
 until …", "logged out", "disabled", "tried this lap", "available") that
 banners, refusals and `allExhausted.memberReasons` show.
 
+### Primary-first return
+
+The head of the stack is the preferred account. A task that an earlier limit,
+disable or unavailable member left on a backup **returns to the primary** as
+soon as the primary can genuinely serve the turn again: enabled, logged in,
+installed, the task's model offered, not cooling and not quota-blocked.
+
+- **Next user-driven turn.** `prepareTaskHarness` (a manual Run or message)
+  checks the head before its usual "the current account is usable, stay here"
+  short-circuit and moves the task back, preserving the conversation through
+  the normal mirror and provider-session transfer. It never interrupts a live
+  run or a task held by background agents, and never forces a cooling or
+  quota-blocked primary (pressing Run must not walk into another limit). The
+  move is visible as `lastMove.reason: "primary-return"` and a
+  `return-primary` swap-history row. Only a task whose failover state records
+  an **automatic** move (`autoFailover: true`, written by a limit swap, an
+  all-exhausted retry or an unavailable-member move) is reverted. A task
+  deliberately created or edited onto a backup, or switched there by hand
+  (`lastMove.reason` `manual-switch`/`switch-now`), keeps the user's choice.
+- **All-exhausted retry.** `planRetryMember` prefers the head whenever it is
+  usable, even when the backup itself has recovered. This covers both "the
+  primary was re-enabled" and "the backup's 5 h window reset while the primary
+  was already available": the retry goes back to the primary instead of
+  resuming the backup in place. A same-account retry on the primary still
+  resumes its session in place (no copy).
+- **Re-enabling an account.** `PATCH /harnesses/:id` with `enabled: true`
+  re-arms every blocked stack task that names the account
+  (`rearmRetriesAfterHarnessEnable`), including a `no-usable-member` block and
+  a task that reached the retry cap, one retry floor out. Reaching the cap
+  records a one-shot `allExhausted.capBypass`; the firing path (`fireAutoRetry`
+  / `fireHarnessAutoRetryInner`, including its busy deferral) accepts that one
+  start and clears the marker once the successor run is durably identified. An
+  unspent grant survives a replan that finds only cooling accounts (the next
+  timer is armed with the grant still set) and a boot recovery of a retry
+  interrupted before its successor run row existed; settled failures keep the
+  normal three-attempt cap. Enabling the primary therefore resumes its tasks
+  instead of leaving them parked until another member's reset or a manual Run.
+  A cooldown clear keeps its own, narrower re-arm
+  (`rearmRetriesAfterCooldownClear`): it cannot fix a disabled or logged-out
+  member, so a `no-usable-member` block is left alone.
+
+Returning to the primary is deliberately **not** a mid-turn timer: a live turn
+is never interrupted for it (the grill rejected that churn), and an idle task
+returns on its next turn instead.
+
 ## Limits: conservative by design
 
 `classifyHarnessLimitSignal` (`src/shared/harness-limits.ts`) accepts only
@@ -113,29 +158,25 @@ work, so the classifier is a table-tested allowlist, not a heuristic on "error".
 
 Writers:
 
-- **Claude pane** — on a stack task **with a backup** (two or more members),
-  `scrapeOnce` emits one `harness-limit:` status for the live usage-limit
-  notice, then resolves the turn. The notice is read relative to the input box
-  (the last pair of `─` border rows around the `❯` row): only the hint slot —
-  at most four non-blank rows directly above the box, the upward walk stopping
-  at any transcript/tool gutter row (`⎿`, `│`, `|`, `>`, `⏺`, `●`, `❯`), at
-  the spinner row (`✻ Thinking…`) and at a glyph-less row that continues a
-  transcript entry (contiguous with a `⎿`/`⏺` row, no blank line between) — or the
-  footer below it counts, and the head row may start only with indentation or
-  an optional `⚠`. So a notice quoted in the scrollback, echoed in a tool
-  result or typed into the input box never settles a healthy turn; with no
-  input box on the pane nothing matches. Accepted wordings: `Usage limit
-  reached · continuing automatically …` (and `… reached again …`), the
-  standalone `Continuing automatically <when> · Esc to cancel`, `Usage limit
-  reached · limit resets <t>`, the bare `Usage limit reached`, and `You've hit
-  your limit · resets <t>`. The grace-window `Usage limit reached · wrapping up`
-  counts only once the turn has stopped (Claude keeps working through the
-  grace), and the usage-credits wrap-up never counts (credits keep the account
-  working). The detection window is also what is stored, so a reset time that
-  wraps keeps its parsed instant. A per-turn latch prevents re-emitting while
-  the notice stays on screen. A lone account (no stack, or a 0/1-member stack) is
-  inert: the notice is not carded and Claude's own auto-continue keeps the turn
-  in flight, exactly as before stacks existed (plan §2.2).
+- **Claude SDK** (`source: "claude-sdk"`) — Claude runs through the Agent SDK on
+  a `claude-sdk` host, so there is no screen to read. The host reports the SDK's
+  `rate_limit_event` stream; a `rejected` status (with its `rateLimitType` and
+  `resetsAt`) is remembered by the driver (`limitRejected`, `limitSignal` in
+  `claude-sdk-driver.ts`) and cleared by any later non-rejected event. When the
+  turn then ends in error, the driver emits one `harness-limit:` status with
+  `reason: "quota"`, the reset instant (`resetsAt` in seconds or milliseconds,
+  or null) and the error text cut to 300 characters, and the run settles failed
+  through the normal path (the API-error status follows). The signal is
+  structured and never read from text. A stack task **with a backup** (two or
+  more members) lets the account switch act on it; a lone account (no stack, or
+  a 0/1-member stack) is inert: the turn ends as an API error like any other
+  Claude failure, exactly as before stacks existed (plan §2.2). A limit found
+  by a boot replay of a host's log is recorded first and its switch runs after
+  `markBootReady()` (`releaseBootLimitSettlements`). The `claude-pane` source,
+  which an earlier terminal driver wrote by scraping the usage-limit notice,
+  is still accepted when read back from stored rows and history
+  (`parseHarnessLimitSignal`, `harness-swap-history.ts`) and by the fake driver,
+  but nothing writes it from a real Claude run.
 - **Claude API error** — the existing synthetic `api error:` line remains; the
   orchestrator's chunk handler classifies 429/402 as a backstop, gated on that
   sentinel. Arbitrary status prose (a compaction/background summary, an account
@@ -178,7 +219,7 @@ Writers:
   skip the account. Every other phrasing is account-wide.
 - **Fake drivers** — `__agetor_fake_claude_limit__`,
   `__agetor_fake_claude_limit_clean__`, `__agetor_fake_claude_limit_pane__`
-  (the pane-sourced variant used by the passthrough session-drop test),
+  (the variant that emits the stored `claude-pane` source, used by the passthrough session-drop test),
   `__agetor_fake_codex_limit__` (and the `AGETOR_FAKE_*_LIMIT` env twins) drive
   the e2e/unit paths. The fake codex limit emits the real prose ("You've hit
   your usage limit. Upgrade to Plus … or try again at 3:00 PM.") and exits 1,
@@ -244,7 +285,8 @@ stack task it hands everything to `handleHarnessLimitSettlement`
    (status, column, queued follow-up drain). A run is never recorded failed
    with its column undecided.
 2. The current account is marked tried and cooled.
-3. Pending interaction cards are cancelled; the limited session is dropped; any
+3. Pending interaction cards are cancelled; the limited session is dropped (the
+   old run's agent host is stopped, `dropHostOfSwap`); any
    running background agents are orphaned with a status line naming them. A
    requested "switch to next account" (`scheduledSwitch`) is consumed here: the
    failover moves or blocks the task anyway, so there is no second move.
@@ -272,29 +314,28 @@ stack task it hands everything to `handleHarnessLimitSettlement`
      session, a later follow-up hits the limit before its own first tool call,
      and the whole conversation must still move. A same-account retry in this
      branch resumes the existing session in place (no copy). A Claude
-     follow-up pasted into the REPL mid-turn that never reached the transcript
-     (a live echo with no JSONL twin) is appended to the continuation prompt,
-     so it is not lost with the dropped REPL.
+     follow-up folded into the running turn that Claude never read
+     (its `queued_inputs` row is still `sending`, not in the transcript) is appended to the continuation prompt,
+     so it is not lost with the ended host.
 
      **Follow-ups never end up nowhere.** Whenever a handled ending leaves no
      *started* successor — a blocked ending (all-exhausted with a transfer
      retry or no timer, transfer failed), Stop, superseded, a frozen handoff,
-     a failed or stopped spawn, a cancelled retry countdown, or a paused REPL
+     a failed or stopped spawn, a cancelled retry countdown, or a paused session
      dropped on the passthrough branch — one helper
      (`stashFollowUpsWithoutSuccessor`) puts everything the account switch left
      behind into the task's backlog tray with a status line, in typed order
      (the tray prepends, so the groups are stashed newest first: messages held
      during the swap window, then whatever sits in the per-kind turn queues —
      Codex queues a live-turn follow-up as its own later turn — then the
-     Claude mid-turn follow-ups the transcript never received: whether one
-     reached the transcript is decided by pairing the run's echo rows with
-     their JSONL twins (`line_uuid`) per canonical text, so two identical unread
-     sends are not mistaken for one delivered pair). A started
+     Claude mid-turn follow-ups Claude never read: a message folded into the
+     limited turn whose `queued_inputs` row is still `sending` (`unreadMidTurnRows`;
+     one Claude read is `delivered`), so two identical unread sends are two rows,
+     never mistaken for one delivered pair). A started
      successor drains these itself and never stashes. An all-exhausted
      **clean** retry replays the follow-ups itself while it is armed (see the
-     clean-retry chain below). A hard crash still loses what was only in memory
-     until the settlement ended; the clean-retry chain is persisted, so it does
-     not.
+     clean-retry chain below). The unread messages are `queued_inputs` rows, not
+     held only in memory; the clean-retry chain is persisted too.
    - **the task's first turn on the account with no tool call** → resend the
      request on a fresh session (the clean-retry branch), avoiding a duplicate
      provider user message. The text is rebuilt by
@@ -303,7 +344,7 @@ stack task it hands everything to `handleHarnessLimitSettlement`
      JSONL twin of a send, recognised by its `line_uuid`, pairs with the live
      echo of the same text so one send is one message, while two separate sends
      of the same text both survive), a predecessor's hidden continuation
-     wrapper is unwrapped, and a REPL follow-up folded into the turn is
+     wrapper is unwrapped, and a follow-up folded into the turn is
      replayed after the original prompt in order. A sequential-turn harness
      (Codex) keeps only the first row, because its live-turn follow-ups are
      queued as separate turns. Its
@@ -379,6 +420,7 @@ the trigger depends on the path:
 | a swap, or a manual switch, completed by the boot reconcile | `boot-resume` | `spawnSwapContinuation` / `moveTaskToMember`'s `history` |
 | Run or message found the account removed, disabled or unavailable and moved on | `unavailable` | `moveTaskToMember`'s `history` (from `prepareTaskHarness`) |
 | a same-stack change from the picker or `agetor edit --agent`, or "Switch to next account" on an idle task | `manual` | `moveTaskToMember`'s `history` (from `reconcileTaskSession`; also written when the transcript could not be copied, with `continuation: "restarted"`) |
+| Run or message found the primary usable again and moved the task back to it | `return-primary` | `moveTaskToMember`'s `history` (from `prepareTaskHarness`) |
 | "Switch to next account" applied at turn end | `scheduled` | the same |
 | no usable member, every account out of quota, a boot resume that could not finish, or a move that failed after a limit | `blocked` | `recordBlockedHistory` (reason `quota` for a limit-blocked stack, otherwise `no-usable-member`; a move that threw or could not transfer after a provider limit carries that limit's reason and source, with the message "the account switch failed: …") |
 
@@ -394,10 +436,10 @@ A retry whose successor run is still live is not "cancelled": only the loop
 marker goes, with no claim and no stash (the live successor carries the
 follow-ups). The timer itself bails the same way if it fires on a card the user
 moved. A fire
-while a run is live or background agents still run in the task's REPL (after a
+while a run is live or background agents still run in the task's Claude session (after a
 succeeded turn, or a failed one — a `blocked` card whose run `failed` — `backgroundAgentsHoldTask`) is deferred by 10 s
 (`deferAutoRetryNow`) rather than consumed: a retry on another account would
-drop that REPL.
+stop that session's host.
 
 A retry in flight is persisted (`allExhausted.inFlight` with
 `nextAttemptAt: 0`) before its spawn, so a crash, a spawn failure or the retry
@@ -421,12 +463,14 @@ A limit with no swap target — the stack was deleted mid-run, the task was
 archived, or the stack has fewer than two members — hands the run back to the
 **normal** settle. It is recorded failed exactly like a lone account's failure
 and takes the same column, checkout note and queued-follow-up drain; it never
-arms an `allExhausted` retry. A **pane** limit (`source: "claude-pane"`) is the
-exception to "leave the session alone": it leaves Claude's REPL parked on the
-notice, so the passthrough drops that session before the normal settle. An
-API-error or Codex limit does not pause a reusable session and is left as-is.
-A message typed after the run then starts a clean turn instead of landing in a
-REPL waiting for a limit nobody will continue.
+arms an `allExhausted` retry. A Claude limit (`source: "claude-sdk"`, or the stored `claude-pane`) is the
+exception to "leave the session alone": a Claude host is bound to the account it
+started with, so the passthrough ends that host (`dropPausedLimitedSession`, then
+`dropSession`) and moves the messages Claude never read to the backlog tray
+before the normal settle. An
+API-error or Codex limit does not leave a reusable session paused and is left as-is.
+A message typed after the run then starts a clean turn on a new host instead of
+reaching a session bound to the limited account.
 
 The swap spawn window honours user control exactly like `startTaskInner`: a Stop
 recorded against the claim is adopted onto the successor, and a Stop, delete,
@@ -441,7 +485,17 @@ A Stop during an all-exhausted retry's mirror/transfer aborts the account move
 and settles like a Stop on an armed retry ("cancelled by user during the
 account retry"; the card stays blocked, the account does not change), and a
 Stop recorded during a retry is cleared when that retry ends, so it can never
-cancel a later, unrelated failover. When a launch freeze already left the swap
+cancel a later, unrelated failover. Cleared is not dropped: a Stop recorded on
+a limit settlement's, a retry's or a boot swap's window that no exit of that
+window read (one pressed as the card turns blocked and the countdown arms, a
+retry deferred for live background agents, a successor that failed to launch,
+a re-plan that re-armed) is taken while the claim is still held, marked on the
+claim so the release drops a waiting scheduled switch as stopped, and replayed
+through `cancelRun` once the claim is released, as if pressed then: the
+countdown ends, held background agents stop. The replay is skipped when a
+start claimed the task or minted a new run after the release
+(`takeLeftoverWindowStop` / `replayLeftoverWindowStop` in `orchestrator.ts`;
+reviews R-S1–R-S3, R-S28). When a launch freeze already left the swap
 for the next owner, a Stop clears `pendingSwap` and records the run
 `cancelled`, so the next owner does not finish it.
 The post-transfer step also re-reads the task, so an archive/stack delete during
@@ -498,22 +552,44 @@ transfer target the directory the CLI really reads.
   primary defines replaces the backup's whole array** — a union kept a server's
   old and new `args` side by side and left a server in both
   `enabledMcpjsonServers` and `disabledMcpjsonServers` — objects deep-merge,
-  and `env`, `mcpServers`, `enabledPlugins` and `extraKnownMarketplaces`
-  entries are replaced, owned and propagated **per name**
-  (`SETTINGS_NAMED_CONTAINERS`; a row an earlier run recorded for the whole
-  `extraKnownMarketplaces` key is dropped, a preexisted one staying as an
-  un-owned restore pointer; every other nested object still deep-merges, see
+  and `env`, `mcpServers`, `enabledPlugins`, `extraKnownMarketplaces` and
+  `skillOverrides` (a skill switched on or off) entries are replaced, owned and
+  propagated **per name** (`SETTINGS_NAMED_CONTAINERS`; a row an earlier run
+  recorded for the whole `extraKnownMarketplaces` key is dropped, a preexisted
+  one staying as an un-owned restore pointer; one for the whole
+  `skillOverrides` key is split into a row for each name the primary has while
+  nobody edited the value (`splitWholeKeyRow`), so a switch that was copied can
+  still be taken back; that row does not say who set a name the primary does not
+  have, so such a name stays as the backup's own; every other nested object still deep-merges, see
   Known limitations); `hooks` and `permissions` are replaced outright by the primary's in
   full mode, so an edited hook does not run twice on the backup and a revoked
-  permission does not survive there; a primary without the key leaves the
-  backup's alone) and only the `mcpServers` / `enabledPlugins` keys of
+  permission does not survive there (a copy that ends a change of the extensions
+  manager does not replace a value the backup's user edited, `keepOwn` below: that
+  value, with whatever of the stack's it held, stays the backup's own and is named); a primary without the key leaves the
+  backup's own alone, and gives it back where the mirror had replaced it, see
+  Deletion propagation) and only the `mcpServers` / `enabledPlugins` keys of
   `.claude.json` plus the `mcpServers` of each `projects.<path>` entry
   (`claude mcp add` defaults to project scope), each server replaced whole by
-  name, with backup-only servers kept; no other per-project field crosses.
+  name, with backup-only servers kept, and each entry's two on/off lists
+  (`disabledMcpServers`, `enabledMcpServers`; `PROJECT_TOGGLE_LISTS`), merged
+  name by name: a server the primary has in one list leaves the backup's other
+  list (that entry is saved first), and a name only the backup switched stays.
+  No other per-project field crosses.
   Copy the user-level instruction
   files (`CLAUDE.md`, `output-styles/`), `skills/`, `commands/`, `agents/`,
   the installed plugin payload (`plugins/cache/`), the marketplaces and
-  `plugins/data/`. The two plugin registries
+  `plugins/data/` (what plugins store themselves: a whole copy brings it, a
+  copy limited by `only` never does). A plugin that `settings.json` switches on,
+  and a marketplace it declares, reach a backup only with the record and the
+  files they point at: a limited copy brings those along (`pluginNeeds`), and
+  when the record is not on the backup after the copy, or the folder it names does
+  not exist there (`registryArrived`, `folderArrived`; a `plugins/cache` that is a
+  link), the switch is left out,
+  or stays the backup's own, and is reported (`withholdPlugins`). Where the backup's
+  registry cannot be read only the folder tells, and the plugin is named as not known
+  to have arrived. A `plugins` folder the two accounts
+  share is not copied at all. A marketplace whose address holds a credential never
+  crosses: its plugins stay off until the backup adds it itself. The two plugin registries
   (`plugins/installed_plugins.json`, `plugins/known_marketplaces.json`) are
   merged with every absolute path under the primary's config root rewritten to
   the destination root, so a backup loads its own payload copy rather than
@@ -529,19 +605,28 @@ transfer target the directory the CLI really reads.
   the primary defines — `[mcp_servers.*]`, `[profiles.*]` — replaces the
   backup's whole table with the same header; backup-only sections are kept).
   Blocks are split by a string-aware scanner: a `[x]` line inside a multi-line
-  string or a multi-line array is part of that value, not a header. A backup
-  **subtable** of a table the primary replaces that would conflict with the
-  primary's keys (a primary that moved `env` inline would otherwise leave
-  `[x.env]` behind and the file could never parse again), or that belongs to an
-  `mcp_servers.<name>` entry, is dropped after its original is saved. The
-  result is validated twice: `Bun.TOML.parse` must accept it, and a
+  string or a multi-line array is part of that value, not a header. In TOML **one
+  name is a key or a table, never both**, and Codex refuses a file that has it twice
+  (`TomlNames`). So a key or table of the backup's that cannot stand beside one of the
+  primary's (`tools = {…}` or `tools.a = …` beside `[tools]`, `[x.env]` beside an
+  inline `env` in `[x]`, `[a."b"]` beside `[a.b]`), or that is a subtable of an
+  `mcp_servers.<name>` entry the primary has, is taken out whole and saved, and
+  comes back once nothing of the primary's is in its place. One with sign-in
+  settings of the backup's own in it is never given up: then the primary's key or table is
+  left out, with a warning. A value that does not fit the file when it would go
+  back (the user has written that table another way since) stays saved, and is
+  reported. A table ends at its last line that is no comment, so the comments of the backup's
+  above or after a table stay when the table goes or is replaced; the primary's between its
+  tables do not cross. The
+  result is validated twice: Codex must be able to read it (`tomlFault`:
+  `Bun.TOML.parse`, which lets some double names pass, and the names), and a
   **lost-key backstop** (`findLostKeys`) checks that every key the primary
   contributes and every backup key the merge was not meant to replace is still
   there; otherwise the backup is left untouched with a warning. When deletion
   propagation removes top-level keys, the top block is rebuilt from the
   backup's assignments minus the removed ones: a kept key keeps its comments,
-  a removed key's own comment lines (directly above it, no blank line between)
-  go with it. The file's header comment (the comment block above the first
+  a removed or replaced key's own comment lines (directly above it, no blank line
+  between) go with it, and Restore does not bring them back. The file's header comment (the comment block above the first
   key, set off by a blank line, `fileHeaderOf`; or the whole top block when it
   holds only comments) belongs to the file, not to that key: whenever the
   backup's first key does not stay first as it is (the primary's top-level
@@ -638,8 +723,8 @@ transfer target the directory the CLI really reads.
   runs a command — Claude Code 2.1.319's own list: `apiKeyHelper`,
   `awsAuthRefresh`, `awsCredentialExport`, `fileSuggestion`, `gcpAuthRefresh`,
   `otelHeadersHelper`, `policyHelpers`, `processWrapper`, `proxyAuthHelper`,
-  `statusLine`, `subagentStatusLine` (Codex: `notify`); plugins and MCP
-  servers are still mirrored. The backup's own value of every skipped key
+  `statusLine`, `subagentStatusLine` (Codex: `notify`); plugins, MCP
+  servers and the on/off switches of skills and servers are still mirrored. The backup's own value of every skipped key
   survives; the primary still wins the keys that are not skipped (`model`, …).
   Safe mode also refuses every `settings.json` `env` variable that runs a
   command when it is set (`isCommandRunningEnvKey`): `NODE_OPTIONS`, `BASH_ENV`,
@@ -702,7 +787,67 @@ Restore's JSON writes use too). A merged `config.toml` is skipped when its
 text equals the backup's.
 `mirrorForSwap` is single-flight per destination account and all mirror work
 for one destination is serialized, so a stack save and N tasks swapping onto
-the same backup never interleave. Before any other I/O, mirror, both transfer
+the same backup never interleave. The [Claude extensions
+manager](claude-extensions.md#accounts-in-a-stack) makes its own edits of an
+account's configuration in the same queue (`withAccountConfigLock`), so an edit
+and a mirror, preview or Restore of that account never overlap. The queue is the
+account's own and then that of each folder it keeps its files in (the config folder and,
+for Claude, the `.claude.json` one, by their real paths, as `resolvePathLexically`
+finds them), so two accounts pointed at one folder wait for each other too. The folders
+are taken last and all at once, so no two pieces of work can wait for each other; an account
+that cannot be looked up has its own queue only. The lock is not
+re-entrant, for the account or for another one on the same folder: `mirrorStack`, `mirrorForSwap`, `previewMirror`, `restoreMirror`,
+`claimServerSwitch` and `deleteMirrorStateForHarness` take it themselves and are
+called after it is released. Two answers of a mirror run serve the
+manager: `MirrorResult.leftOut` lists what the run did not bring to a backup
+(an allowlist entry or merged file, a path inside an entry, one key of a
+merged file as `<file>:<key>` (`settings.json:env.FOO`, `leftOutKey`) when a
+backup edited a key the primary dropped, or null for a whole account that was
+refused; `fates` says of such an item that the backup has nothing there (or, of a whole
+merged file, that it could not be merged) or keeps its own, and of a dropped key that the backup got its own back, could
+not, or had added something that is saved and not in the file any more (`saved`); neither what the mirror never copies nor a
+backup that shares the primary's config folder counts), so a change can say
+whether every account has it; and `mirrorReplacements` works out, dry and
+outside the accounts' queues, what the next run would replace on the
+backups that only they have, in the merged `settings.json` and
+`.claude.json` and in the two plugin registries
+(`plugins/installed_plugins.json`, `plugins/known_marketplaces.json`, where a
+backup's own install or marketplace is one entry), with a change to the
+primary applied first (`edit`; a registry is given to it with its paths
+rewritten to the backup's folder), and only in the files the run will copy
+(`only`). Given the primary as an earlier run read it (`before`, that run's
+`seen`), a run after the change judges what the change itself took away as
+the first run did, and reports in `kept` the backups' entries of keys the
+primary no longer has, which the merge leaves as they are (the backup's own, or,
+in safe mode, what an earlier copy wrote: `stacks`). An entry is asked about only when a part of the backup's own would be lost
+(`coveredParts`). `MirrorResult.replaced` lists the entries of which a run
+replaced something of the backup's own, or set a part to the very value the backup had
+set itself (names and hashes, no values; `parts` names the parts), and `giveBack` hands that list to the
+gate and the copy after an undo, which then puts those parts of the backup's own back although
+the primary has a value. `mirrorStack`'s
+`only` copies just the allowlist entries, merged files or folders inside an
+entry (`skills/notes`) it names, a plugin registry with its payload: a change
+made through the extensions manager copies only what it touched, while a
+stack's Save and a swap copy everything ([claude-extensions.md](claude-extensions.md#accounts-in-a-stack)).
+That copy, and its dry runs, also pass `keepOwn` (design B, owner decisions O11 and
+O17): an entry of a merged JSON file of which a backup has a part of its own that the
+primary's would replace (`coveredParts` lost), or one that is equal to what the copy would
+write and has something of its own in it, is left as it is, unrecorded and unsaved, and an own `.claude.json` on/off
+switch the primary sets the other way stays while the primary's opposite one is not
+written there (nor an empty list it would have been in). Each is named in `leftOut`
+(`<file>:<key>`), and its fate says how the answer reads it: an entry of the backup's own
+has no fate and is listed as kept; a kept own switch has fate `own` and is named by the
+backup's own switch, with the primary's opposite one in `insteadOf`, and listed as kept; a value Agetor
+1.3.0 recorded whole, of which the primary changed a part since (edited by anyone or not),
+has fate `unsure` and is listed under "cannot tell" until the stack's Save records its parts.
+The copy's answer counts such an entry against an account only when the change is about it
+(its key, or for `own` the switch in `insteadOf`); one of another key says nothing
+of this change. A backup that joined the stack while the change was made is judged on what the
+earlier run read of the primary for another backup (`changedGateKeys`), so what it has of its own is
+not taken for something the change touched. `around` is called in each account's queue right before
+and after its run, so the manager compares the files the copy found with the ones it left. Nothing of it is ever saved as the backup's original by such a copy,
+so nothing of the stack's can later come back as its own; only a Save or a swap
+replaces it. Before any other I/O, mirror, both transfer
 adapters and cleanup resolve each account root (and, for Claude, each
 `.claude.json` directory) lexically and refuse it when it lands in a
 protected home folder its stored path did not name — a root swapped for a
@@ -789,11 +934,24 @@ serialized (`serializeForDestination`).
 one `harness_mirror_provenance` row: `scope` (`file`, `key`, `link`), `path`
 (relative to the account's config root; `.claude.json` is relative to its own
 directory), `key` (`''` for a file or link; the key path for a merged file —
-`env.FOO`, `mcpServers.x`, `projects.<path>.mcpServers.x` in JSON, a table
+`env.FOO`, `mcpServers.x`, `projects.<path>.mcpServers.x` in JSON, and
+`projects.<path>.disabledMcpServers.x` for the member `x` of an on/off list; a table
 header or top-level key in `config.toml`), the hash of what the mirror wrote
-(sha256 of the file, of the canonical JSON value or TOML text; the target for a
-link), the source's mtime and size (a cheap "nothing changed" check), whether
-the target `preexisted`, and the saved original's `backup_ref`. A merged file the mirror **created**
+(sha256 of the file, of the canonical JSON value, a plugin registry's without the
+times Claude refreshes, or TOML text; the target for a link), the source's mtime and size (a cheap "nothing changed" check), whether
+the target `preexisted`, and the saved original's `backup_ref`. For an entry
+merged part by part (`inParts`: every object of `settings.json` that is deep-merged, and the entries of the
+two plugin registries) the hash of the whole does not say which part the backup
+added, so the hashes of the parts the mirror wrote are kept too (`WroteParts`),
+under the name `(the parts the mirror wrote)` in the `keys/` file of the saved
+originals. These hashes count only while the hash of their whole is the row's. An
+earlier version of Agetor neither reads nor drops them, and it renews the row's hash
+over whatever the value holds, the backup's additions included, so a row it wrote or
+renewed has none that count (`ownGuessed`, below). Between a merged file and its
+records a copy can be cut short: what it is about to write is noted first, under
+`(what the mirror is writing)` in the same `keys/` file, and the next run or Restore makes
+the records from that for each entry that holds it (`settleRecords`). Keys of a settings
+file that are spelled like one of these names are never copied, and are reported. A merged file the mirror **created**
 (absent before the write) also gets a marker row: `scope` `file`, `key`
 `(created by the mirror)` (`CREATED_FILE_KEY`), `value_hash` the sha256 of the
 text the mirror last wrote. It is written before the write that creates the
@@ -825,7 +983,15 @@ needed) writes no intent row: a crash past its copy is healed by the next run,
 which finds the file equal to the source and adopts it, but a primary deletion
 or a Restore that comes before that run reads the file as edited and keeps it
 (known narrow window; closing it needs a second hash per row). An added link gets its row, whose value is the known target,
-before `symlinkSync`. Re-adding a file or link the backup had deleted keeps the row's
+before `symlinkSync`. One row is written without the mirror writing the value:
+when a server is switched in a session that runs on a backup, Claude stores the
+switch there itself, and Agetor makes the same one on the primary. The two are
+then equal and the mirror would take the backup's for the account's own, so
+`claimServerSwitch` records it as the mirror's (an added item; an original saved
+for it is dropped), and switching back on the primary reaches the backup. It is told
+which way the server was switched and claims only that entry: one in the opposite list is
+the account's own, made since. It does nothing for a primary, an account outside a stack or an entry that is not
+there, and never edits the file. Re-adding a file or link the backup had deleted keeps the row's
 `preexisted`/`backup_ref`, so Restore still puts the original back.
 
 **Deletion propagation.** Only when the primary's config root is a real
@@ -838,8 +1004,81 @@ missing or unsafe file, a tree that hit its copy cap, a refused symlink):
   deleted from the merged document);
 - the same, but the backup edited it → **kept**, listed in `plan.kept` with a
   warning, and ownership is dropped, so it is never mirrored or removed again;
-- a `preexisted` item → ownership is dropped and the backup's file or value
-  stays (a primary deletion must not destroy it, nor resurrect an older value).
+- a `preexisted` **key of a merged file** (JSON or TOML, a plugin registry's
+  entry included), still as the mirror wrote it → the backup's own saved original
+  goes back and is the backup's own again (`ownIn`, see **Whose a part is**): the mirror's value
+  must not outlive the primary's under the backup's name. Edited since, it
+  stays. A plugin's record or switch, or a marketplace's record, whose files are
+  gone is not put back (`returnable`), and an original that cannot be read leaves
+  the key out; both are reported. Files of a plugin's payload follow the same
+  rule (`giveFileBack`). A plugin's file stays, and is the account's from then on, while a
+  record of the backup's own names its folder, and it stays for a record that is only
+  saved (`removePluginFiles`); what the mirror put beside files the account already had
+  there still goes. A marketplace that a plugin of the backup's own comes from stays,
+  with its files, and is named. While a plugin registry cannot be read or written, no
+  plugin file goes;
+- any other `preexisted` **file or link** → ownership is dropped and it stays as
+  it is: a deletion by the primary must not destroy it, and only Restore puts
+  its original back.
+
+**Whose a part is.** One rule, for every kind of entry, and the question before a
+copy, the preview, the copy and Restore all ask the same function (`ownIn`): a part that
+is not what the mirror wrote there is the backup's own; in place of one that is, the
+saved one is. What is the backup's own is the merge's starting point and what stays when
+the primary drops the part, and it is saved as the original at every copy that finds
+another than the one saved, also one that changes nothing in the file. What the
+mirror wrote is never saved as an original. A saved original leaves the store
+only when the very value is back in the file as the backup's own, or when a later value of the
+user's stands in its place, which the answer says ("the changed value is its own now, in
+place of what was saved"). `endOf` is the one place that decides it, for every way a
+record can end; that a part of that name is in the file is not enough. If the user deletes the
+stack's value by hand, the saved one is for Restore only.
+
+- A part (`partsOf`) is a member of an object, down to a value that is no object. A list is one part
+  (the primary's replaces it), and so is an install record. So are the members that mean
+  nothing apart (`Core`): a marketplace's `source`, `installLocation` and refresh times
+  (its `autoUpdate` is another part), a status line's `type` and `command`,
+  `sandbox.ripgrep`, one model of `modelPricing.overrides`. An entry that is replaced whole
+  (a server, `permissions`, an `env` variable, a Codex key or table) is one part.
+- What Claude would refuse is never written (`stands`): it drops a whole settings file over a status
+  line without its `command`. When the primary drops one that the backup had added
+  to, all of it goes; the addition is saved (fate `saved`), and comes back with the
+  primary's next one (`isTakenOut`). Restore says that it is still saved. An entry of the
+  primary that has not the member it needs is not copied, and is reported.
+- A value the backup had set itself stays its own when the primary sets the same one: the
+  copy that first finds it so saves it like a replaced one and names it in `replaced`, and an
+  undo, or the primary dropping it, leaves it.
+- A text (or a list) the backup had where the primary has an object stays saved until the user
+  adds something to that object; the other way round, the members of its own object
+  stay saved whatever kind of value is there now.
+- A copy **cut short** after it saved the originals leaves a note of what it was about to
+  write (`ABOUT_KEY`). The next copy or Restore (`settleRecords`) tells part by part whether the
+  file has the new value, the one before it or one of the user's (`wroteEither`), and gives
+  every original the copy had saved its record. The note counts as a record where the
+  file is gone, on either side. It is written also when only the records change and the
+  file does not. An entry that had been taken out (above) and is not in the file was not
+  written: what is saved of it goes on waiting. Restore leaves the same note before it takes
+  such a part out of the file, and takes nothing out when it cannot save it. An original of which
+  only a part goes back is saved whole until the file is written. After a run that was cut short a
+  part that is not in the file does not count as written, for nobody can say who took it out.
+- A record **an earlier version** wrote does not say what that version wrote part by part
+  (`ownGuessed`). A part that is the primary's, or the saved one, is the mirror's, and so
+  is one that must be: an address, a command, the only install of a plugin, while the value is
+  still the one that version left. A part the primary does not have and that differs
+  from the saved original, or is gone, is as the backup's user made it: it stays so and is
+  saved. Where the primary has nothing left of the entry, or another value was saved, the answer
+  says so ("was copied by an earlier version, which did not record what in it is
+  this account's own"); where either of two values may be the backup's own, the one in
+  the file stays and the saved one stays saved. This is judged once per file: the
+  first copy by this version that brings it records the parts. It is a guess, with two known
+  limits: a part the primary dropped before that first copy is taken for the backup's own, and
+  of an original's part that is gone, in an entry the primary has without that part, nothing
+  stays saved.
+- `harness-mirror-model.test.ts` checks the exact result of each step of random histories;
+  `harness-mirror-promise.test.ts` checks only the promise: every value a user set and did not change
+  is in the file, saved, or named in an answer, and nothing of another account's is saved or
+  called the account's own. It also switches the mode, makes writes fail or stop, and changes the kind
+  of a value.
 
 **The primary's and the backup's folders are pinned.** An account with no
 config folder of its own resolves through the core's process environment
@@ -884,7 +1123,7 @@ and fingerprint for the backup itself (`backup_root`, `backup_config`;
   missing, lands in a protected folder or cannot be resolved matches only by
   its spelling. The provenance rows and saved originals of the items in a
   folder that differs describe the old folder, so none of them may drive an
-  edit, a removal or a forced backup in the new one; the run plans without
+  edit, a removal or a backup in the new one; the run plans without
   them (`.claude.json` keys belong to the `.claude.json` folder, everything
   else to the config root). The other folder's records stay: pinning an
   account to the config root it already used moves only its `.claude.json`
@@ -940,7 +1179,8 @@ when the primary's config root is a directory, the file's own folder exists
 non-symlink directory), it is still missing 250 ms later (an editor saving by
 rename leaves a file absent for a moment; a file that reappears, or vanishes
 between the `lstat` and the open, is left for the next run), and the mirror
-still owns at least one key in that file (`primaryDeletionPropagates`). A dangling dotfile
+knows a key in that file for its own, an un-owned one included, or was cut short
+before it could record one (`primaryDeletionPropagates`). A dangling dotfile
 link, an unreadable file or a missing account is left alone, and a backup that
 has no such file never gets one created.
 
@@ -961,15 +1201,15 @@ backup already had, the original goes to
 `<dataDir>/mirror-backups/<harnessId>/`: `files/<rel>` (bytes, up to 64 MB),
 `modes/<rel>` (permission bits only, never setuid/setgid/sticky), `links/<rel>`
 (a symlink's target) and `keys/<encoded file>.json` (original key values, TOML
-as block text). The store is in the data directory, never in an account root
+as block text, and the hashes of the parts the mirror wrote). The store is in the data directory, never in an account root
 (an agent writes those); directories are 0700, files 0600, every write is
 atomic, a symlinked or non-directory path component is refused, and a ref is
 recomputed from the account id and the relative path, never taken from a row's
 text. They can hold secrets (a replaced env value), which is why they are
-removed with the account. The saved original is **never stale**: an unforced
-backup keeps the first original, and a forced one (used when no row references
+removed with the account. The saved original is **never stale**: of a file or
+link the first one is kept, and a forced backup (used when no row references
 the entry, or when the account's own edit must become the original) replaces an
-orphan; the intent row is written before the overwrite, so a crash leaves the
+orphan; of a merged key it is always what the copy found to be the account's own; the intent row is written before the overwrite, so a crash leaves the
 link to the saved original; a backup that cannot be written aborts the write,
 so an original is never overwritten unsaved; and dropping a row deletes its
 saved original, **except** a `preexisted` row with a saved original: that stays
@@ -977,7 +1217,9 @@ as an *un-owned restore pointer* (below). The store does not trust its own
 directory tree either: every access resolves its ref through
 `resolveBackupPath`, which `lstat`s each component from `mirror-backups/` down
 and treats a symlink or non-directory parent as missing (a write refuses it);
-reads open no-follow handles asynchronously; and `removeMirrorBackups`, after
+reads open no-follow handles asynchronously, and only a missing file is an empty store: while
+the `keys/` file of a merged file cannot be read or parsed, that file is neither copied nor
+restored, the store stays as it is, and the file is reported; and `removeMirrorBackups`, after
 `lstat`-checking `mirror-backups/` and the account's folder, deletes with Bun's
 recursive `fs.rm`, which is fd-relative (Zig `deleteTree`: each folder opened
 from its parent's descriptor with `O_NOFOLLOW`, each entry unlinked relative to
@@ -995,13 +1237,16 @@ thread. A mirror in flight when its account is deleted stops writing
 (`accountAlive`) so it recreates neither rows nor backups.
 
 **Un-owned restore pointers.** When the mirror stops owning a `preexisted` item
-that has a saved original — the primary deleted it, or safe mode no longer
-mirrors that key — the item stays on the backup as the mirror last wrote it and
+that has a saved original — the primary deleted that file or link, or safe mode
+no longer mirrors that key — the item stays on the backup as the mirror last wrote it and
 its row is kept, re-stamped with `UNOWNED_STAMP` (-1) in both source columns
-(`isUnownedRow`; no schema change, a real stamp is never negative). Deletion
-propagation and later merges skip such a row, a later mirror write that adopts
-the item again replaces the stamp with the original intact, and Restore still
-puts the original back. Every other dropped row goes with its saved original; an
+(`isUnownedRow`; no schema change, a real stamp is never negative). A key of a merged file
+keeps its row also without a saved original (`preexisted` false), and what the mirror wrote in it stays
+known part by part: what the user adds is the account's own, the rest is still the
+mirror's, so a merge may adopt it again or give the original back, and Restore takes
+it out. Once the account was seen with nothing of that value left, the row
+is for Restore only (`SEEN_WITHOUT`), or goes when nothing is saved, and an equal value set
+later is the account's own. Every other dropped row goes with its saved original; an
 invalid-shape row is purged outright.
 
 **Restore** (`restoreMirror`, `POST /harnesses/:id/mirror-restore`) works row by
@@ -1012,7 +1257,21 @@ row after the same checks:
   reported, and its original not restored);
 - an item the mirror added is removed while unedited, kept when edited, and
   simply forgotten when already gone;
-- a merged TOML file whose restored text would not parse is left alone;
+- an entry merged part by part becomes what is the account's own in it, plus what is only
+  saved (`ownIn`, as a copy): a part changed since stays, in place of the one saved. For a record an
+  earlier version wrote, the primary is looked at too (`primaryDocOf`: the recorded
+  primary, else the first member of the stack); without one, what may be an
+  addition is kept, with a warning;
+- the plugin registries go first, and a plugin's file stays while a record that is left
+  names its folder; with a registry that cannot be read, no plugin file goes;
+- added rows are handled before originals go back, so a server that moved from
+  one on/off list to the other is not in both for a moment; a server the account
+  has since switched the other way is kept, its original not restored, and the
+  warning says so;
+- in a merged TOML file what the mirror added goes first, then each original goes back by itself;
+  one that does not fit the file as it is now is left alone, stays saved, and is named;
+- a merged file that is gone gets nothing back: the warning names the keys, and what was saved
+  stays for another Restore;
 - a merged file the mirror created, known only from its created-file marker
   and never guessed from the keys (an account's own `{}` or comment-only
   `config.toml` has only added keys too), that still holds exactly the text the
@@ -1063,8 +1322,9 @@ after it), drops the rows again and removes the backup directory, best effort.
 **Safe-mode un-own.** Switching a stack from full to safe ends the mirror's
 ownership of every key safe mode no longer mirrors (hooks, permissions, command
 settings, command-running env, Codex `notify`/`hooks`/`permissions`) without
-deleting anything on the backup; a `preexisted` key keeps an un-owned restore
-pointer.
+deleting anything on the backup: each keeps an un-owned record (above). So after full, safe
+and full again a value of the stack's is still the stack's, and a copy replaces or removes it without
+asking. In safe mode the primary's changes to it do not reach the backup.
 
 **Test seams.** `holdMirrorForTests(harnessId, point)` pauses the next mirror
 run into that account at `after-copy` (between the copy and merge phases;
@@ -1151,8 +1411,10 @@ read. The **spawn pin** (`claudeConfigDirOverrideFor` /
 `CLAUDE_CONFIG_DIR` (so on macOS it uses the unsuffixed keychain item) and
 reads `<HOME>/.claude` and `<HOME>/.claude.json`; an unpinned spawn is handed
 this process's `CLAUDE_CONFIG_DIR`/`CODEX_HOME` or has it unset
-(`pinClaudeConfigDir`, `pinCodexHome`), so the long-lived tmux server's env can
-never redirect it. Every reader uses `claudeConfigDirFor`/`claudeJsonDirFor`/
+(`pinClaudeConfigDir`, `pinCodexHome`; the Claude SDK launch applies the same
+rule through `resolveClaudeConfigDir` in `claude-sdk-options.ts`, and a host starts
+its agent with exactly that environment), so nothing in the core's or another
+process's environment can redirect it. Every reader uses `claudeConfigDirFor`/`claudeJsonDirFor`/
 `codexHomeFor`. Codex: the env map's
 `CODEX_HOME` → `<home>/.codex` → the process `CODEX_HOME` → `<env-map
 HOME>/.codex` → `~/.codex`. Claude: the env map's `CLAUDE_CONFIG_DIR` → `home`
@@ -1324,6 +1586,72 @@ the table. `snapshotHarnessState`
 `harness_mirror_sources` whole-row, so one test file's rows never reach the
 next ([testing-seams.md](testing-seams.md)).
 
+## Database access and atomic state writes
+
+The stack store, the failover engine and the session-transfer store read and
+write through the async database facade (`db-async.ts`), so every function in
+`harness-stacks.ts`, `harness-failover.ts` and `harness-session-transfer.ts`
+that touches the database returns a promise. The pure halves stay synchronous
+and shared: `pickNextMember`, `handoffSessionWins` and `sessionFromRuns` (the
+session-id rule, which the orchestrator's still-synchronous spawn paths call
+too, so the rule has one implementation).
+
+- **Named ops** own what must be one transaction: stack create / update /
+  delete (`stacks.*`, the delete clears every naming task's state in the same
+  transaction), the cooldown row writes (`limit.set` sweeps, reads and upserts
+  together; a fallback never shortens a later provider reset) and
+  `harnessState.cas`.
+- **Every `harness_state` write is a read-modify-write made atomic per task**
+  (`updateTaskState` / `patchTaskState` / `clearFailoverState`):
+  1. a per-task async mutex (`withTaskLock`) runs the whole read, the mutation
+     and the write, so two flows of this process (a settle and a timer, a
+     retry and a manual Run) never interleave;
+  2. the write is a compare-and-set (`harnessState.cas`): it lands only while
+     the stored state still serializes to what the mutation read, so a writer
+     outside the mutex (a stack delete clearing the state) is never overwritten
+     with a stale result; the step then re-reads and decides again (at most
+     five attempts). A mutation may therefore run more than once: its side
+     effects (arming a timer) must be idempotent.
+
+  There is no single op for the decision because it needs main-thread-only
+  state (the retry timers, the cached CLI version and model catalog, the live
+  hooks). A mutation must not call a locked function of the module (the lock is
+  not re-entrant). A mutation may return `KEEP_TASK_STATE` to leave the stored
+  state untouched (no write). Every check-then-write on the state (drop a
+  scheduled switch, defer a fired retry, spend an attempt, clear a manual
+  intent) is one mutation on the state read inside the step, never a read
+  followed by a patch.
+- **Retry timers.** `armAutoRetry`/`cancelAutoRetry` bump a per-task epoch. A
+  fired timer reads the persisted schedule across a database hop and stands
+  down when the epoch moved meanwhile (a re-arm or a cancel owns the retry).
+- **Orphan sweeps.** The sweep's "is this session being transferred or live on
+  a handoff row" check pairs an in-memory look (`transferInFlight`) with a
+  database read; a transfer that starts and ends inside the read bumps
+  `flightEpoch`, so the pair is asked again until nothing started meanwhile.
+  `removeCopiedPathsDetailed`'s `shouldStop` may be async.
+- **Chunk-handler work.** The per-run chunk handler is synchronous. The two
+  things in it that need the database (recording a limit signal, deciding
+  whether an API error belongs to a stack's swap) are queued on the run
+  (`queueChunkWork`) and the done handler waits for them (`settleChunkWork`)
+  before it reads `apiError`, `limitHit` or `limitRecorded`. The cooldown row
+  is therefore visible a database hop after the chunk, not within it.
+- **A limit said before the run is registered counts.** Something is awaited between
+  a launch and `registerActiveRun` (a start reads the task again), and only a Claude
+  host launched or attached for the run waits for it (`beginSdkAgent`). Any other
+  agent that fails at once says so meanwhile, so the chunk handler holds a limit, an
+  API error or a session death it has no handle for (`outcomesBeforeRegistration`)
+  and the registration applies it. Dropped, as it was before, the turn settled as a
+  success or as a plain failure, and the task stayed on the limited account. What is held
+  for a run that will never register (its row says it ended, or it has no row and its
+  task is gone or archived) is dropped (`dropOverOutcomes`), never by a count. A run an
+  earlier, tmux-based version left has its whole log read before it registers, so it
+  joins `bootLimitHold` too: its switch waits for `releaseBootLimitSettlements`
+  (`orchestrator-early-outcome.test.ts`).
+- **"Switch to next account" claims first.** An idle task's switch takes the
+  account-switch claim (and the switch-now marker) before planning the target,
+  so a message arriving while the plan reads the database is held behind the
+  move instead of starting a turn that makes the switch refuse as busy.
+
 ## Crash safety and boot
 
 - **`reconcileOrphans` does not orphan a swap's old run.** A `running` run that
@@ -1486,7 +1814,7 @@ next ([testing-seams.md](testing-seams.md)).
   outside-stack switch keeps the old kill/reset behavior. A running agent row
   on any other card (a stopped turn's background shell or monitor, a card the
   user moved to `ready`, `review` or `done`) holds nothing: the switch goes
-  through, and the REPL hosting that row is dropped with it.
+  through, and the Claude host holding that row is stopped with it.
 - A same-stack manual switch is AWAITED by the PATCH route (which lifts Bun's
   255 s idle cap with `server.timeout(req, 0)`, because a large transcript copy
   can outlast it; the CLI gives `agetor edit --agent` the 15-minute mirror
@@ -1494,11 +1822,11 @@ next ([testing-seams.md](testing-seams.md)).
   and holds the task's start claim for the whole transcript copy
   (`accountSwitchTaskIds` plus `startingTaskIds`). A Run during the copy is refused ("switching accounts —
   try again in a moment") and a message is declined for the same reason: the old
-  REPL is about to be dropped and a fresh session would be displaced by the
+  Claude host is about to be stopped and a fresh session would be displaced by the
   handoff. A same-stack switch of a task whose background agents are still
   running (after a succeeded or a failed turn) is refused at every entry (the route answers 409; `claimTaskForAccountSwitch`
   and `reconcileTaskSession` revert a direct caller's switch with a status
-  line), so the REPL hosting them is never dropped. The intent is persisted as `harnessState.pendingSwap.manual` **before**
+  line), so the host running them is never stopped. The intent is persisted as `harnessState.pendingSwap.manual` **before**
   the task row changes accounts, so a crash between the row update and the
   transcript copy is completed by the boot reconcile (the transcript is still on
   the source account) or visibly reported — never silently lost. The move
@@ -1598,7 +1926,13 @@ starts fresh, queued follow-ups go to the tray (the reset would delete them),
 and the history row is written with `continuation: "restarted"`.
 
 **Live turn** (only a genuinely live run: an active or `running` run; a swap,
-a retry or a pending swap is a `busy` refusal instead). The request is persisted as `harnessState.scheduledSwitch =
+a retry or a pending swap is a `busy` refusal instead). A turn whose agent host is
+still being started, does not answer (a Claude session whose connection is down), or
+is still followed by boot in the background because its host could not be attached
+yet is not one the request can wait for: it is refused `busy` ("the agent host is
+still starting or not answering"), nothing is scheduled (`taskHostStartingOrUnknown`;
+the lifecycle matrix in [agent-host.md](agent-host.md), cells E and F of the Account
+switch row). The request is persisted as `harnessState.scheduledSwitch =
 { requestedAt }` with a status line, so it survives a reload, the CLI and a
 restart, and the answer is `scheduled`. Asking again is a no-op. At the end of the
 turn (`settleScheduledSwitchAtTurnEnd`, called before the queued follow-ups
@@ -1683,6 +2017,10 @@ prints the core's "the switch is already under way" and exits non-zero;
 against a core that predates `cancelled` it decides from the task as read
 before the request), the `⇄` marker in `agetor ls` and the TUI header, the `switch:`
 line in `agetor show`, and the card badge ("switch scheduled").
+
+## Logged-out Claude accounts
+
+A Claude Code account that `claude auth status` reports logged out (`{"loggedIn": false}`, exit 1) is skipped like an exhausted one: `memberUnusableReason` returns `not logged in` when either `loginEvidence` (the file/keychain check) or `peekClaudeLoggedIn` (the cached probe) says so, and `null` ("cannot tell") stays usable (fail-open). The probe is async and the planners are sync, so `warmStackLogins(task)` warms the cache (every account in the stack, in parallel, capped at 5 s). `prepareTaskHarness`, the limit swap and the all-exhausted retry await it before they plan, and each re-reads the task afterwards. A plain Stop during the retry's warm-up (recorded on its window as `swapCancelRequested`) ends the retry there, like a Stop caught by its `beforeCommit`: the countdown and its exhausted state end and the card stays blocked, instead of a wait plan re-arming it. `prepareTaskHarness` leaves a task that went live or got held during the probe alone, and its move carries a `beforeCommit` that declines (`aborted`, reported as no move, so the start drops no session) when the task goes live or gets held during the mirror or transfer. A manual start that the cache says is logged out everywhere re-probes every account once before it is refused. A start that moves off a logged-out CURRENT account says so (`skipped <account>: not logged in`, ahead of any skipped backups): the walk starts after the current account, so `plan.skipped` alone never names it. The two manual-switch paths (`switchTaskAccountNow`, `applyScheduledSwitch`) only start it without awaiting: each checks the task's state and takes its claim in one synchronous run that an await would split, so a start could slip in between (the `/harnesses` poll keeps the cache warm in the app, and a cold cache fails open). A skipped account gets the run status line `skipped <account label>: not logged in`; when every account is logged out the start is refused with the login hint (`run \`claude auth login\`, or open a terminal for this account from Settings → Harnesses`). The probe, its cache and its `.claude.json` rule are in [harnesses.md](harnesses.md#claude-code-login-pre-flight).
 
 ## Swap history
 
@@ -1813,6 +2151,7 @@ account move and every blocked outcome. The trigger per path is the table under
   identifiers, `escapeFreeText` for provider messages and titles) — a
   switch/continue line cannot repaint the log. A hidden continuation prints
   nothing (not even a blank line).
+- **App bar.** One **Harnesses** button (worst-state dot, enabled count, the tightest quota meter, a failover badge, "until HH:MM" when nothing can run) opens a panel grouped by stack: each live stack shows its members' state dots, headroom meter, earliest reset, the tasks failing over (click opens the task), Refresh, Manage stack… and Swap history (Settings → Harnesses on that stack's history). The rules live once in `src/mainview/lib/harness-bar.ts`; see [app-bar.md](app-bar.md).
 - **Webview.** *Settings → Harnesses* is the one page for accounts and stacks (the
   "Stacks" sidebar entry is gone; an old `stacks` deep link opens Harnesses).
   Each stack is a card of its accounts, primary first, with Edit, History and
@@ -1868,7 +2207,7 @@ account move and every blocked outcome. The trigger per path is the table under
   While the retry run itself is
   live the banner reads "Running on <account> after a quota reset (attempt n/3)."
   with no Run now (`src/mainview/lib/harness-stack-banner.ts`). The launch pickers
-  (`NewTaskForm`) say "This account can't start right now — the run starts on the
+  (`TaskLaunchPickers`, directly under the Harness picker) say "This account can't start right now — the run starts on the
   next usable account in its stack" instead of a red "not installed" box when
   `stackBackupCanServe`.
 - **Launch surfaces**: a launch is never refused client-side on an account
@@ -1881,7 +2220,9 @@ account move and every blocked outcome. The trigger per path is the table under
   surface shows an `n/m` position or "fails over" copy for it (webview, CLI,
   TUI, notifications); the card badge shows only a live state word. The rule
   lives once in `stackPositionText` (`src/shared/harness-stack.ts`), which the
-  CLI and the webview's `stackPositionFor` both use.
+  CLI and the webview's `stackPositionFor` both use. The app bar is stricter:
+  it treats a stack as live only with two or more **enabled** members
+  (`buildHarnessBarModel`, [app-bar.md](app-bar.md)).
 - **Notifications**: `harness-swap` is a quiet kind and its text omits the
   `(n/m)` position for a stack of fewer than two accounts (webview toast,
   headless core and CLI `--notify`, all by the one-account rule above);
@@ -1958,11 +2299,29 @@ account move and every blocked outcome. The trigger per path is the table under
 - **A backup's own edit to something the mirror owns loses to the primary**
   (the primary wins), reversibly: it is saved first and Restore brings it
   back, but it is not preserved in place.
-- **A nested member the primary removes from a deep-merged `settings.json`
-  object stays on the backups.** Only top-level keys and the members of the
-  per-name containers (`env`, `mcpServers`, `enabledPlugins`,
-  `extraKnownMarketplaces`) are owned and propagated; any other nested object
-  deep-merges, so a member the primary drops is never removed from a backup.
+- **What the primary dropped before the first copy by this version can stay on a
+  backup.** An earlier version did not record which parts of a merged value it wrote, so a member of
+  a `settings.json` object, an install record beside another one, a marketplace's
+  `autoUpdate` or a skill switch that the primary dropped between the last copy by that
+  version and the first one by this version that brings the file (a change in the extensions manager copies only
+  the files it touched) cannot be told from the backup's addition. It is kept
+  and saved as the backup's own (with a warning when nothing of the entry is left on the primary), and has to be removed there by hand. Not so, while
+  nobody changed the entry since, for a marketplace's address, a status line's command or a plugin's only install, nor for a value that is one
+  part or a part that equals the saved one.
+- **Where the first account and the saved original both have such a part with another value**, the one in
+  place counts as the primary's and the saved one as the backup's own, unless the backup changed
+  anything in that entry since: then the one in place is the backup's own.
+- **What an earlier version copied and the primary changed since is taken for the
+  backup's own**, once per file, at the first copy by this version that brings it: a part with no
+  saved original whose value is no longer the primary's, and a marketplace's address once
+  Claude refreshed that marketplace on the backup (that version's hash is of the refresh
+  time too). It may be the backup's own, so the copy asks before it replaces it and saves it;
+  when the primary drops it later, or at a Restore, that old value is back
+  on the backup and has to be removed there by hand.
+- **Going back to an earlier version and forward again** can leave a plugin's
+  install record or a marketplace record of the stack on a backup after the primary
+  removed it: the earlier version takes a record whose refresh time moved for an
+  edited one, and saves it as the backup's original. Nothing says so.
 
 ## Risks
 

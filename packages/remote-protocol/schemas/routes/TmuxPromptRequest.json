@@ -1,0 +1,68 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "kind": {
+      "type": "string",
+      "const": "tmux_prompt"
+    },
+    "id": {
+      "type": "string"
+    },
+    "taskId": {
+      "type": "string"
+    },
+    "runId": {
+      "type": "string"
+    },
+    "pipelineParentId": {
+      "type": "string"
+    },
+    "paneText": {
+      "type": "string"
+    },
+    "choices": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/TmuxPromptChoice"
+      }
+    },
+    "fingerprint": {
+      "type": "string"
+    },
+    "createdAt": {
+      "type": "number"
+    }
+  },
+  "required": [
+    "kind",
+    "id",
+    "taskId",
+    "runId",
+    "paneText",
+    "choices",
+    "fingerprint",
+    "createdAt"
+  ],
+  "additionalProperties": false,
+  "definitions": {
+    "TmuxPromptChoice": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "label"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "$id": "https://agetor.dev/schemas/remote/routes/TmuxPromptRequest.json",
+  "title": "TmuxPromptRequest"
+}

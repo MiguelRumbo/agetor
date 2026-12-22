@@ -1,36 +1,55 @@
-import { existsSync, realpathSync } from "node:fs";
-import { isAbsolute } from "node:path";
-import { TMUX_MISSING_REASON, type AgentKind, type ClaudeAccount, type Harness, type HarnessStatus } from "../shared/types.ts";
+import { createHash } from "node:crypto";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import type { AgentKind, ClaudeAccount, Harness, HarnessStatus } from "../shared/types.ts";
 import { opencodeMajor } from "../shared/opencode.ts";
 import { cliVersionSatisfies } from "../shared/cli-version.ts";
 import { resolveBin, harnessEnv } from "./agents.ts";
 import { accountUsageSummary } from "./account-usage.ts";
-import { harnesses } from "./db.ts";
+import { harnesses } from "./db-async.ts";
 import { readClaudeAccount } from "./harness-discovery.ts";
 import { claudeRootFor } from "./harness-config-root.ts";
-import { resolveTmuxBin } from "./tmux-resolution.ts";
-import { coreSpawn } from "./core-spawn.ts";
+import { loginEvidence } from "./harness-stacks.ts";
+import { ANTIGRAVITY_SIGN_IN_HINT, antigravitySignInClass } from "../shared/antigravity-gate.ts";
+import { childEnv, coreSpawn } from "./core-spawn.ts";
 
 const VERSION_PROBE_TIMEOUT_MS = 2000;
+// The standalone Rovo launcher takes ~3 s just to print its version on
+// macOS. Keep the longer deadline local to that passive probe.
+const ROVO_VERSION_PROBE_TIMEOUT_MS = 8_000;
 
 /**
- * Per-kind install command. Surfaced on an unavailable harness's status
- * (`installHint`), and the fallback of `upgradeHintFor` below (for the npm /
- * curl installers the install command also upgrades an installed CLI).
+ * Per-kind install command for a platform. Surfaced on an unavailable
+ * harness's status (`installHint`), and the fallback of `upgradeHintFor` below
+ * (for the npm / curl installers the install command also upgrades an
+ * installed CLI). On Linux, the kinds macOS installs from Homebrew use their
+ * own installers instead (few Linux machines have Homebrew); Antigravity has
+ * no other published installer, so it keeps its Homebrew command.
  */
-export const INSTALL_HINTS: Record<AgentKind, string> = {
-  "claude-code": "npm i -g @anthropic-ai/claude-code",
-  "codex": "npm i -g @openai/codex",
-  "cursor": "curl https://cursor.com/install -fsS | bash",
-  "gemini": "npm i -g @google/gemini-cli",
-  "fx": "curl -fsSL https://fx.sh/setup.sh | bash",
-  "antigravity": "brew install --cask antigravity-cli",
-  "opencode": "brew install opencode",
-  // GitHub's CLI is the Homebrew CASK `copilot-cli`; the same-named
-  // *formula* (aws/tap) is AWS Copilot, a different program that also
-  // installs a binary called `copilot`.
-  "copilot": "brew install --cask copilot-cli",
-};
+export function installHintsFor(platform: NodeJS.Platform): Record<AgentKind, string> {
+  const hints: Record<AgentKind, string> = {
+    "claude-code": "npm i -g @anthropic-ai/claude-code",
+    "codex": "npm i -g @openai/codex",
+    "cursor": "curl https://cursor.com/install -fsS | bash",
+    "gemini": "npm i -g @google/gemini-cli",
+    "fx": "curl -fsSL https://fx.sh/setup.sh | bash",
+    "antigravity": "brew install --cask antigravity-cli",
+    "opencode": "brew install opencode",
+    // GitHub's CLI is the Homebrew CASK `copilot-cli`; the same-named
+    // *formula* (aws/tap) is AWS Copilot, a different program that also
+    // installs a binary called `copilot`.
+    "copilot": "brew install --cask copilot-cli",
+    "rovo": "https://community.atlassian.com/forums/discussion/3315222/introducing-rovo-cli-beta",
+  };
+  if (platform === "linux") {
+    hints.opencode = "curl -fsSL https://opencode.ai/install | bash";
+    hints.copilot = "npm i -g @github/copilot";
+  }
+  return hints;
+}
+
+/** The install commands for this host (`installHintsFor`). */
+export const INSTALL_HINTS: Record<AgentKind, string> = installHintsFor(process.platform);
 
 /**
  * Homebrew formula/cask name per kind, for `upgradeHintFor`. Only kinds that
@@ -101,36 +120,85 @@ export function upgradeHintFor(kind: AgentKind, binPath: string | null): string 
   if (kind === "antigravity") return "agy update";
   if (kind === "opencode") return "opencode upgrade";
   if (kind === "copilot") return "copilot update";
+  if (kind === "rovo") return "rovo upgrade";
   // `fx upgrade` ships in every fx agetor's notice targets (0.0.14 has it).
   if (kind === "fx") return "fx upgrade";
   return INSTALL_HINTS[kind];
 }
 
-async function probeVersion(bin: string, env: Record<string, string>): Promise<string | null> {
+/**
+ * What a probe tells its caller about whether the CLI could be started: `true` once a process of it started, `false` when
+ * `coreSpawn` threw or the launcher exited 126/127. The caller keeps the answer under its own key (`startKey`): whether a
+ * CLI can start depends on the env of the harness that runs it, so two harnesses on one binary are two answers (S82).
+ */
+type StartNote = (startable: boolean) => void;
+
+/**
+ * Start a probe, or `null` when it cannot be started: `coreSpawn` throws before there is a process for a CLI that
+ * resolves but will not run (its interpreter is gone, it was removed since it resolved, the test guard refused it). A
+ * probe that cannot start found nothing out; it must not fail the status of every harness. The CLI itself is noted as one
+ * that can't be started (S77) until a start of it succeeds.
+ */
+function startProbe(argv: string[], env: Record<string, string | undefined>, note?: StartNote): Bun.Subprocess<"ignore", "pipe", "pipe"> | null {
+  try {
+    const proc = coreSpawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe", env }) as Bun.Subprocess<"ignore", "pipe", "pipe">;
+    note?.(true);
+    return proc;
+  } catch {
+    note?.(false);
+    return null;
+  }
+}
+
+/** Harness, CLI path and probe env whose last start failed: the key of the version cache's entry, without the stat. */
+const cannotStart = new Set<string>();
+const startKey = (harness: Harness, bin: string, env: Record<string, string>): string => `${harness.id}:${bin}:${probeEnvKey(env)}`;
+const startNoteFor = (key: string): StartNote => (startable) => {
+  if (startable) cannotStart.delete(key);
+  else cannotStart.add(key);
+};
+/** The exit codes of a launcher whose program or interpreter cannot be run (`/usr/bin/env node` with no node). */
+const NOT_RUNNABLE_EXITS: ReadonlySet<number> = new Set([126, 127]);
+
+async function probeVersion(bin: string, env: Record<string, string>, note?: StartNote, timeoutMs = VERSION_PROBE_TIMEOUT_MS): Promise<string | null> {
   // coreSpawn (here and in the other probes): the harness binary, or anything
   // earlier on PATH, is agent-plantable, so it must not inherit Agetor's macOS
   // identity (P2/P3).
-  const proc = coreSpawn([bin, "--version"], {
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-    // Merge the harness env on top of the process env so e.g. an alias with
-    // a custom HOME still finds its node binary on PATH. We don't override
-    // PATH here — bin resolution already happened via resolveBinPath().
-    env: { ...process.env, ...env },
-  }) as Bun.Subprocess<"ignore", "pipe", "pipe">;
+  // Merge the harness env on top of the process env so e.g. an alias with a custom HOME still finds its node binary on
+  // PATH. We don't override PATH here — bin resolution already happened via resolveBinPath().
+  const proc = startProbe([bin, "--version"], { ...process.env, ...env }, note);
+  if (!proc) return null;
 
-  const timer = setTimeout(() => {
-    try { proc.kill(); } catch { /* already gone */ }
-  }, VERSION_PROBE_TIMEOUT_MS);
-
-  try {
+  // The deadline bounds the whole probe, reads included: a grandchild that
+  // keeps the pipe open would otherwise hang the read (and every caller
+  // sharing this probe's in-flight promise) after the child is killed.
+  return withProbeDeadline(proc, async () => {
     const code = await proc.exited;
+    if (NOT_RUNNABLE_EXITS.has(code)) note?.(false);
     if (code !== 0) return null;
     const out = await new Response(proc.stdout).text();
     return out.trim().split("\n")[0]?.trim() || null;
-  } catch {
-    return null;
+  }, timeoutMs);
+}
+
+/** Run `work` against `proc`, resolving `null` if it throws or the
+ *  `VERSION_PROBE_TIMEOUT_MS` deadline passes first; the child is killed at
+ *  the deadline. */
+async function withProbeDeadline<T>(
+  proc: { kill: () => void },
+  work: () => Promise<T | null>,
+  timeoutMs = VERSION_PROBE_TIMEOUT_MS,
+): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      try { proc.kill(); } catch { /* already gone */ }
+      resolve(null);
+    }, timeoutMs);
+  });
+  const run = work().catch(() => null);
+  try {
+    return await Promise.race([run, deadline]);
   } finally {
     clearTimeout(timer);
   }
@@ -152,30 +220,18 @@ async function probeVersion(bin: string, env: Record<string, string>): Promise<s
  * which this probe reads. Doesn't gate on exit code — some CLIs exit
  * non-zero for --help.
  */
-async function probeHelp(bin: string, env: Record<string, string>): Promise<string | null> {
-  const proc = coreSpawn([bin, "--help"], {
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-    env: { ...process.env, ...env },
-  }) as Bun.Subprocess<"ignore", "pipe", "pipe">;
+async function probeHelp(bin: string, env: Record<string, string>, note?: StartNote): Promise<string | null> {
+  const proc = startProbe([bin, "--help"], { ...process.env, ...env }, note);
+  if (!proc) return null;
 
-  const timer = setTimeout(() => {
-    try { proc.kill(); } catch { /* already gone */ }
-  }, VERSION_PROBE_TIMEOUT_MS);
-
-  try {
+  return withProbeDeadline(proc, async () => {
     await proc.exited;
     const [out, err] = await Promise.all([
       new Response(proc.stdout).text(),
       new Response(proc.stderr).text(),
     ]);
     return `${out}\n${err}`;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+  });
 }
 
 /**
@@ -194,29 +250,20 @@ async function probeJson(
   args: string[],
   env: Record<string, string>,
   omitEnv: readonly string[] = [],
+  note?: StartNote,
 ): Promise<string | null> {
   const merged: Record<string, string | undefined> = { ...process.env, ...env };
   for (const key of omitEnv) delete merged[key];
-  const proc = coreSpawn([bin, ...args], {
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-    env: merged,
-  }) as Bun.Subprocess<"ignore", "pipe", "pipe">;
+  const proc = startProbe([bin, ...args], merged, note);
+  if (!proc) return null;
 
-  const timer = setTimeout(() => {
-    try { proc.kill(); } catch { /* already gone */ }
-  }, VERSION_PROBE_TIMEOUT_MS);
-
-  try {
+  // The deadline covers the read too: a descendant holding stdout open would
+  // otherwise keep the read, and every status check waiting on it, pending.
+  return withProbeDeadline(proc, async () => {
     const code = await proc.exited;
     if (code !== 0) return null;
     return await new Response(proc.stdout).text();
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+  });
 }
 
 /**
@@ -338,9 +385,9 @@ async function probeJson(
  * the auth fields: a payload whose `auth` can't be parsed still reports it.
  * `status --json` still writes nothing under an empty `HOME`.
  */
-async function probeStatus(bin: string, env: Record<string, string>): Promise<StatusProbeResult> {
+async function probeStatus(bin: string, env: Record<string, string>, note?: StartNote): Promise<StatusProbeResult> {
   const failed: StatusProbeResult = { loggedIn: null, authHelp: null, permissionMode: null };
-  const out = await probeJson(bin, ["status", "--json"], env, ["FX_PERMISSION_MODE"]);
+  const out = await probeJson(bin, ["status", "--json"], env, ["FX_PERMISSION_MODE"], note);
   if (!out) return failed;
 
   let parsed: unknown;
@@ -402,6 +449,26 @@ type StatusProbeResult = {
 };
 
 const STATUS_CACHE_TTL_MS = 60_000;
+/** Disabled harnesses only need coarse background re-checks (5 min) unless
+ *  their binary changes on disk (`binStatKey`) or a caller asks for freshAuth. */
+const DISABLED_PROBE_TTL_MS = 5 * 60_000;
+function probeTtlFor(harness: Harness): number {
+  return harness.enabled ? STATUS_CACHE_TTL_MS : DISABLED_PROBE_TTL_MS;
+}
+function binStatKey(binPath: string): string {
+  try {
+    const st = statSync(binPath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return "err";
+  }
+}
+function probeEnvKey(env: Record<string, string>): string {
+  const entries = Object.entries(env);
+  if (entries.length === 0) return "";
+  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return JSON.stringify(entries);
+}
 const statusCache = new Map<string, { value: StatusProbeResult; expiresAt: number }>();
 
 /**
@@ -418,6 +485,7 @@ const statusCache = new Map<string, { value: StatusProbeResult; expiresAt: numbe
  * result is still written back to the cache so the *next* poll tick benefits
  * from it instead of immediately re-probing.
  */
+const statusProbeGen = new Map<string, number>();
 async function getCachedStatus(
   harness: Harness,
   path: string,
@@ -429,9 +497,192 @@ async function getCachedStatus(
     const cached = statusCache.get(key);
     if (cached && cached.expiresAt > Date.now()) return cached.value;
   }
-  const value = await probeStatus(path, env);
-  statusCache.set(key, { value, expiresAt: Date.now() + STATUS_CACHE_TTL_MS });
+  // Only the newest probe for a key may write it: an older one that lands
+  // last would put back the state a fresh check just replaced.
+  const gen = (statusProbeGen.get(key) ?? 0) + 1;
+  statusProbeGen.set(key, gen);
+  const value = await probeStatus(path, env, startNoteFor(startKey(harness, path, env)));
+  if (statusProbeGen.get(key) === gen) statusCache.set(key, { value, expiresAt: Date.now() + probeTtlFor(harness) });
   return value;
+}
+
+/* ────────────────────────────────────────────────────────────────────────── *
+ * Claude Code login probe
+ * ────────────────────────────────────────────────────────────────────────── */
+
+/** Budget for one `claude auth status` child (it needs no network; ~0.2 s). */
+const CLAUDE_AUTH_PROBE_TIMEOUT_MS = 5_000;
+
+/** The hint a logged-out Claude account carries (`HarnessStatus.authHelp`). */
+export const CLAUDE_LOGIN_HINT =
+  "run `claude auth login`, or open a terminal for this account from Settings → Harnesses";
+
+type ClaudeAuthResult = { loggedIn: boolean | null; authHelp: string | null };
+const CLAUDE_AUTH_UNKNOWN: ClaudeAuthResult = { loggedIn: null, authHelp: null };
+const claudeAuthCache = new Map<string, { value: ClaudeAuthResult; expiresAt: number; enabled: boolean }>();
+/** Per-key probe generation: only the latest probe started for a key may write
+ *  its answer back, so a slow older probe can never overwrite a newer one. */
+const claudeAuthProbeGen = new Map<string, number>();
+
+/** Env names that decide which credential `claude auth status` reads: an API
+ *  key or OAuth token (`ANTHROPIC_*`, `CLAUDE_*`), a Bedrock or Vertex backend
+ *  and its credentials (`AWS_*`, `GOOGLE_*`, `CLOUD_ML_*`), and `HOME` (the
+ *  macOS keychain the subscription login lives in). Anything else in an
+ *  account's env map leaves the cached answer alone. */
+const CLAUDE_AUTH_ENV_RE = /^(?:ANTHROPIC_|CLAUDE_|AWS_|GOOGLE_|CLOUD_ML_)|^HOME$/;
+
+/** A one-way digest of the auth-relevant env (names and values), so a changed
+ *  key or token re-probes while the secret itself never sits in a map key. */
+function claudeAuthEnvDigest(env: Record<string, string>): string {
+  const relevant = Object.keys(env)
+    .filter((k) => CLAUDE_AUTH_ENV_RE.test(k))
+    .sort()
+    .map((k) => `${k}=${env[k]}`)
+    .join("\n");
+  return relevant === "" ? "-" : createHash("sha256").update(relevant).digest("hex").slice(0, 16);
+}
+
+/** Cache key: the resolved binary, the account's config root and its
+ *  auth-relevant env, so editing an account's home, key or token never
+ *  inherits the old account's answer. */
+function claudeAuthKey(harness: Harness, path: string, env: Record<string, string>): string {
+  const root = claudeRootFor(harness);
+  return `${harness.id}:${path}:${root.configDir}:${root.claudeJsonDir}:${claudeAuthEnvDigest(env)}`;
+}
+
+/**
+ * Ask claude whether this account is logged in, WITHOUT reading the account:
+ * `claude auth status` (JSON by default) prints `{"loggedIn": bool, …}` and
+ * exits 0 or 1 in ~0.2 s with no network and, on an existing config, no
+ * writes (spike 2026-11-17, claude 2.1.326, network denied through
+ * `sandbox-exec`). The same JSON carries `email`, `orgId`, `orgName` and the
+ * subscription, so ONLY `loggedIn` is read and nothing from the child's output
+ * is ever logged, returned or thrown.
+ *
+ * Skipped (falls back to {@link loginEvidence}) when the account's
+ * `.claude.json` does not exist: on a never-launched config dir the command
+ * bootstraps `.claude.json`, a lock directory and `backups/`, and agetor must
+ * never write another program's config on a status poll.
+ *
+ * Fail-open: a timeout, a spawn error, non-JSON output or a missing/non-boolean
+ * `loggedIn` is `null` (unknown), never `false`; only an explicit `false`
+ * refuses a start.
+ */
+async function probeClaudeAuth(
+  harness: Harness,
+  path: string,
+  env: Record<string, string>,
+): Promise<ClaudeAuthResult> {
+  const root = claudeRootFor(harness);
+  if (!existsSync(join(root.claudeJsonDir, ".claude.json"))) {
+    return loginEvidence(harness) === false
+      ? { loggedIn: false, authHelp: CLAUDE_LOGIN_HINT }
+      : CLAUDE_AUTH_UNKNOWN;
+  }
+  let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
+  try {
+    proc = coreSpawn([path, "auth", "status"], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: childEnv(env),
+    }) as Bun.Subprocess<"ignore", "pipe", "pipe">;
+  } catch {
+    return CLAUDE_AUTH_UNKNOWN;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // Raced, not just killed: a grandchild can keep the pipe open past the kill.
+  const timedOut = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      try { proc.kill(); } catch { /* already gone */ }
+      resolve(null);
+    }, CLAUDE_AUTH_PROBE_TIMEOUT_MS);
+  });
+  try {
+    // A logged-out account exits 1 and still prints the JSON, so the exit code
+    // is deliberately not consulted.
+    const out = await Promise.race([
+      Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]).then(([o]) => o),
+      timedOut,
+    ]);
+    if (out === null) return CLAUDE_AUTH_UNKNOWN;
+    const parsed: unknown = JSON.parse(out);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return CLAUDE_AUTH_UNKNOWN;
+    const loggedIn = (parsed as Record<string, unknown>).loggedIn;
+    if (loggedIn === true) return { loggedIn: true, authHelp: null };
+    if (loggedIn === false) return { loggedIn: false, authHelp: CLAUDE_LOGIN_HINT };
+    return CLAUDE_AUTH_UNKNOWN;
+  } catch {
+    return CLAUDE_AUTH_UNKNOWN;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function getCachedClaudeAuth(
+  harness: Harness,
+  path: string,
+  env: Record<string, string>,
+  opts: { freshAuth?: boolean } | undefined,
+): Promise<ClaudeAuthResult> {
+  const key = claudeAuthKey(harness, path, env);
+  const enabled = harness.enabled !== false;
+  if (!opts?.freshAuth) {
+    const cached = claudeAuthCache.get(key);
+    if (cached && cached.expiresAt > Date.now() && cached.enabled === enabled) return cached.value;
+  }
+  const gen = (claudeAuthProbeGen.get(key) ?? 0) + 1;
+  claudeAuthProbeGen.set(key, gen);
+  const value = await probeClaudeAuth(harness, path, env);
+  if (claudeAuthProbeGen.get(key) === gen) {
+    claudeAuthCache.set(key, { value, expiresAt: Date.now() + probeTtlFor(harness), enabled });
+  }
+  return value;
+}
+
+/**
+ * The cached `loggedIn` of a Claude Code account for a SYNCHRONOUS caller (the
+ * harness-stack planners), or `null` when nothing fresh is cached. Never
+ * probes; {@link refreshClaudeAuth} warms the cache first.
+ */
+export function peekClaudeLoggedIn(harness: Harness): boolean | null {
+  if (harness.kind !== "claude-code") return null;
+  const path = resolveBinPath(resolveBin(harness));
+  if (!path) return null;
+  const cached = claudeAuthCache.get(claudeAuthKey(harness, path, probeEnvFor(harness)));
+  const enabled = harness.enabled !== false;
+  return cached && cached.expiresAt > Date.now() && cached.enabled === enabled
+    ? cached.value.loggedIn
+    : null;
+}
+
+/**
+ * Warm the login cache for every Claude Code account in `harnesses`, in
+ * parallel, giving up on stragglers after `budgetMs` (their probes keep their
+ * own 5 s cap and still land in the cache). `fresh` re-probes even accounts
+ * with a fresh cached answer. Never throws.
+ */
+export async function refreshClaudeAuth(
+  harnesses: Harness[],
+  budgetMs = CLAUDE_AUTH_PROBE_TIMEOUT_MS,
+  opts?: { fresh?: boolean },
+): Promise<void> {
+  const claude = harnesses.filter((h) => h.kind === "claude-code");
+  if (claude.length === 0) return;
+  const work = Promise.all(
+    claude.map(async (h) => {
+      const path = resolveBinPath(resolveBin(h));
+      if (!path) return;
+      await getCachedClaudeAuth(h, path, probeEnvFor(h), opts?.fresh ? { freshAuth: true } : undefined);
+    }),
+  ).then(() => undefined, () => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const budget = new Promise<void>((resolve) => { timer = setTimeout(resolve, budgetMs); });
+  try {
+    await Promise.race([work, budget]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**
@@ -442,7 +693,111 @@ async function getCachedStatus(
  * per minute is shared by all of them. `checkHarness` primes it from its own
  * `--version` probe, so the poll never costs a second spawn.
  */
-const versionCache = new Map<string, { value: string; expiresAt: number }>();
+const versionCache = new Map<string, { value: string; expiresAt: number; statKey: string; envKey: string }>();
+const versionInFlight = new Map<string, Promise<string | null>>();
+const helpCache = new Map<string, { value: string; expiresAt: number; statKey: string }>();
+const helpInFlight = new Map<string, Promise<string | null>>();
+
+/**
+ * Memoized `--version` lookup shared by `checkHarness` and `cachedCliVersion`.
+ * Keyed by `${harness.id}:${binPath}` and validated against the binary's
+ * `(mtimeMs, size)` and probe env so an on-disk CLI upgrade or env change
+ * invalidates immediately while repeated polls spawn zero child processes.
+ */
+async function getCachedVersion(
+  harness: Harness,
+  binPath: string,
+  env: Record<string, string>,
+  opts?: { fallbackToStale?: boolean | "same-binary"; fresh?: boolean },
+): Promise<string | null> {
+  const key = `${harness.id}:${binPath}`;
+  const statKey = binStatKey(binPath);
+  const envKey = probeEnvKey(env);
+  const cached = versionCache.get(key);
+  const matches = cached?.statKey === statKey && cached.envKey === envKey;
+  // OpenCode uses its last known version to choose compatible flags even after
+  // an upgrade. "same-binary" (and any Rovo banner, which proves identity) counts
+  // only for the same file under the same environment: a version another binary
+  // reported, or this one where a version manager's shim picks the program by
+  // the environment, never stands in for this one.
+  const sameOnly = opts?.fallbackToStale === "same-binary" || harness.kind === "rovo";
+  const stale = opts?.fallbackToStale && (matches || !sameOnly) ? cached?.value ?? null : null;
+  // `fresh` skips the read (a run-minting gate must judge the CLI installed
+  // now, and a version-manager shim can switch versions without its own
+  // mtime/size changing) but still refreshes the entry for the polls.
+  if (!opts?.fresh && matches && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
+  const flightKey = `${key}:${statKey}:${envKey}`;
+  // Ordinary polls share an in-flight probe; a fresh one never joins it (it
+  // may have started before the upgrade the caller must see) and never
+  // replaces it as the shared one.
+  const existing = opts?.fresh ? undefined : versionInFlight.get(flightKey);
+  if (existing) {
+    const res = await existing;
+    return res ?? stale;
+  }
+  const p = (async () => {
+    const value = await probeVersion(
+      binPath, env, startNoteFor(startKey(harness, binPath, env)),
+      harness.kind === "rovo" ? ROVO_VERSION_PROBE_TIMEOUT_MS : VERSION_PROBE_TIMEOUT_MS,
+    );
+    if (value !== null) {
+      versionCache.set(key, {
+        value,
+        expiresAt: Date.now() + probeTtlFor(harness),
+        statKey,
+        envKey,
+      });
+    }
+    return value;
+  })();
+  if (!opts?.fresh) {
+    const shared = p.finally(() => {
+      if (versionInFlight.get(flightKey) === shared) versionInFlight.delete(flightKey);
+    });
+    versionInFlight.set(flightKey, shared);
+    // Callers that join `shared` see a rejection themselves; this copy alone
+    // must not surface as unhandled when nobody joins.
+    shared.catch(() => {});
+  }
+  return (await p) ?? stale;
+}
+
+/**
+ * Memoized `--help` probe for fx's wrong-binary identity check, keyed by the
+ * probe env too (like the version cache). Invalidated immediately when the
+ * binary's `(mtimeMs, size)` changes on disk.
+ */
+async function getCachedHelp(
+  harness: Harness,
+  binPath: string,
+  env: Record<string, string>,
+): Promise<string | null> {
+  const key = `${harness.id}:${binPath}:${probeEnvKey(env)}`;
+  const statKey = binStatKey(binPath);
+  const hit = helpCache.get(key);
+  if (hit && hit.expiresAt > Date.now() && hit.statKey === statKey) {
+    return hit.value;
+  }
+  const flightKey = `${key}:${statKey}`;
+  const existing = helpInFlight.get(flightKey);
+  if (existing) return existing;
+  const p = (async () => {
+    const value = await probeHelp(binPath, env, startNoteFor(startKey(harness, binPath, env)));
+    // Never cache failed/timed-out help probes so checkHarness retries on the
+    // next call. `probeHelp` joins stdout and stderr with a newline, so an
+    // empty answer is whitespace, not "": test the trimmed text.
+    if (value !== null && value.trim().length > 0) {
+      helpCache.set(key, { value, expiresAt: Date.now() + probeTtlFor(harness), statKey });
+    }
+    return value;
+  })().finally(() => {
+    helpInFlight.delete(flightKey);
+  });
+  helpInFlight.set(flightKey, p);
+  return p;
+}
 
 /**
  * The env a status/version probe runs with: the harness's spawn env, plus —
@@ -453,6 +808,7 @@ const versionCache = new Map<string, { value: string; expiresAt: number }>();
 function probeEnvFor(harness: Harness): Record<string, string> {
   const env = harnessEnv(harness);
   if (harness.kind === "opencode") env.OPENCODE_DISABLE_AUTOUPDATE ??= "1";
+  if (harness.kind === "rovo") env.ROVO_UPGRADE_MODE = "off";
   return env;
 }
 
@@ -481,15 +837,21 @@ export function peekCachedCliVersion(harness: Harness): string | null {
 export async function cachedCliVersion(harness: Harness): Promise<string | null> {
   const path = resolveBinPath(resolveBin(harness));
   if (!path) return null;
-  const key = `${harness.id}:${path}`;
-  const hit = versionCache.get(key);
-  if (hit && hit.expiresAt > Date.now()) return hit.value;
-  const value = await probeVersion(path, probeEnvFor(harness));
-  if (value !== null) {
-    versionCache.set(key, { value, expiresAt: Date.now() + STATUS_CACHE_TTL_MS });
-    return value;
-  }
-  return hit?.value ?? null;
+  return getCachedVersion(harness, path, probeEnvFor(harness), { fallbackToStale: true });
+}
+
+/**
+ * The version of the account's CLI asked of the binary now, for a check that must fail closed: the launch hold of a Claude
+ * session (`claude-ext/launch-hold.ts`, docs/architecture/claude-extensions.md). It never answers from the cache, because a
+ * version-manager shim runs another program without changing its own size or time on disk; it still refreshes the entry for
+ * the polls. Only a failed probe falls back, and only to a version the same file reported (same mtime and size) under the same
+ * environment: an old version of a replaced binary, or of what a shim ran for another environment, would claim support the
+ * binary about to run may not have.
+ */
+export async function cachedCliVersionOfThisBinary(harness: Harness): Promise<string | null> {
+  const path = resolveBinPath(resolveBin(harness));
+  if (!path) return null;
+  return getCachedVersion(harness, path, probeEnvFor(harness), { fallbackToStale: "same-binary", fresh: true });
 }
 
 type CommandOutput = { code: number; stdout: string; stderr: string };
@@ -511,23 +873,16 @@ async function probeOutput(bin: string, args: string[], env: Record<string, stri
   } catch {
     return null;
   }
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try { proc.kill(); } catch { /* already gone */ }
-  }, VERSION_PROBE_TIMEOUT_MS);
-  try {
+  // The deadline covers the reads too: a descendant holding a pipe open would
+  // otherwise keep them, and every status check waiting on them, pending.
+  return withProbeDeadline(proc, async () => {
     const [code, stdout, stderr] = await Promise.all([
       proc.exited,
       new Response(proc.stdout as ReadableStream).text(),
       new Response(proc.stderr as ReadableStream).text(),
     ]);
-    return timedOut ? null : { code, stdout, stderr };
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+    return { code, stdout, stderr };
+  });
 }
 
 // eslint-disable-next-line no-control-regex
@@ -615,14 +970,18 @@ async function getCachedOpencodeAuth(
   path: string,
   env: Record<string, string>,
   version: Promise<string | null>,
+  opts?: { freshAuth?: boolean },
 ): Promise<AuthProbeResult> {
   const key = `${harness.id}:${path}:${JSON.stringify(Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))}`;
   const cached = authCache.get(key);
-  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  if (!opts?.freshAuth && cached && cached.expiresAt > Date.now()) return cached.value;
+  const gen = (authProbeGen.get(key) ?? 0) + 1; // newest probe wins, as in getCachedStatus
+  authProbeGen.set(key, gen);
   const value = await probeOpencodeAuth(path, env, version);
-  authCache.set(key, { value, expiresAt: Date.now() + STATUS_CACHE_TTL_MS });
+  if (authProbeGen.get(key) === gen) authCache.set(key, { value, expiresAt: Date.now() + probeTtlFor(harness) });
   return value;
 }
+const authProbeGen = new Map<string, number>();
 
 const OPENCODE_NO_CREDENTIALS_NOTICE = "No OpenCode credentials found — run `opencode auth login`";
 const OPENCODE_V1_DB_CONFLICT_NOTICE =
@@ -664,7 +1023,7 @@ const COPILOT_WRONG_BINARY_REASON =
  * **Pass `{ PATH: process.env.PATH }` explicitly.** Without it, `Bun.which`
  * uses the PATH snapshot Bun captured at process startup, which on a packaged
  * macOS .app is launchd's minimal `/usr/bin:/bin:/usr/sbin:/sbin` — none of
- * `claude` / `codex` / `tmux` live there. `rehydratePath()` (called at boot)
+ * `claude` / `codex` live there. `rehydratePath()` (called at boot)
  * mutates `process.env.PATH` to include the user's login-shell PATH, but
  * `Bun.which`'s internal cache won't see the mutation. The options object
  * forces a fresh lookup against whatever we currently have on `process.env`.
@@ -676,14 +1035,6 @@ function resolveBinPath(bin: string): string | null {
 }
 
 /**
- * claude-code drives its interactive REPL through a per-task tmux session
- * (see `src/bun/claude-tmux.ts`). Without tmux the claude path can't run at
- * all, so we treat its absence the same way we treat a missing claude binary:
- * `available: false` plus an install hint. Codex is unaffected.
- */
-const TMUX_INSTALL_HINT = "brew install tmux (macOS) or apt install tmux (Debian/Ubuntu)";
-
-/**
  * Account identity + local usage rollup for a claude-code harness — attached
  * to every status shape (including the unavailable ones: "claude missing but
  * the account dir is logged in" is still useful in Settings). Other kinds
@@ -691,7 +1042,9 @@ const TMUX_INSTALL_HINT = "brew install tmux (macOS) or apt install tmux (Debian
  * utilization is a separate concern — this is purely the local, historical,
  * no-network token rollup.
  */
-function claudeAccountFields(harness: Harness): { account: ClaudeAccount | null; usage: HarnessStatus["usage"] } {
+async function claudeAccountFields(
+  harness: Harness,
+): Promise<{ account: ClaudeAccount | null; usage: HarnessStatus["usage"] }> {
   if (harness.kind !== "claude-code") return { account: null, usage: null };
   // Read where the spawned claude reads (`claudeConfigDirFor`), not the spawn
   // pin: an account whose env map sets only `HOME` pins nothing yet keeps its
@@ -701,7 +1054,7 @@ function claudeAccountFields(harness: Harness): { account: ClaudeAccount | null;
   const root = claudeRootFor(harness);
   return {
     account: readClaudeAccount(root.configDir, { homeDir: root.spawnHome }),
-    usage: accountUsageSummary(root.configDir),
+    usage: await accountUsageSummary(root.configDir),
   };
 }
 
@@ -719,11 +1072,20 @@ function claudeAccountFields(harness: Harness): { account: ClaudeAccount | null;
  * to `STATUS_CACHE_TTL_MS` — self-healing on the next post-expiry poll, and
  * never hit by `startTask` itself since that call always passes
  * `freshAuth: true`.
+ *
+ * `opts.freshVersion` (implied by `freshAuth` except for Rovo) bypasses the memoized
+ * `--version` for this call. The per-model CLI floor (`minCliVersionError`)
+ * passes it at every run-minting seam, so a Start or follow-up right after a
+ * CLI upgrade is judged against the version installed now, as it was before
+ * the version cache existed.
  */
-export async function checkHarness(harness: Harness, opts?: { freshAuth?: boolean }): Promise<HarnessStatus> {
+export async function checkHarness(
+  harness: Harness,
+  opts?: { freshAuth?: boolean; freshVersion?: boolean },
+): Promise<HarnessStatus> {
   const bin = resolveBin(harness);
   const path = resolveBinPath(bin);
-  const accountFields = claudeAccountFields(harness);
+  const accountFields = await claudeAccountFields(harness);
   if (!path) {
     return {
       harnessId: harness.id,
@@ -742,24 +1104,6 @@ export async function checkHarness(harness: Harness, opts?: { freshAuth?: boolea
   }
 
   if (harness.kind === "claude-code") {
-    const tmuxPath = resolveBinPath(resolveTmuxBin());
-    if (!tmuxPath) {
-      return {
-        harnessId: harness.id,
-        kind: harness.kind,
-        bin,
-        available: false,
-        path,
-        version: null,
-        reason: TMUX_MISSING_REASON,
-        installHint: TMUX_INSTALL_HINT,
-        loggedIn: null,
-        authHelp: null,
-        fxProfilePermissionMode: null,
-        ...accountFields,
-      };
-    }
-
     // Note: claude's native-install integrity check (`$HOME/.local/bin/claude`
     // exists) used to require pre-linking into the harness HOME because we
     // re-homed the spawn. Now that we re-home via CLAUDE_CONFIG_DIR instead
@@ -768,11 +1112,34 @@ export async function checkHarness(harness: Harness, opts?: { freshAuth?: boolea
   }
 
   const env = probeEnvFor(harness);
+  // A CLI that resolves and will not run is not available (S77): it says so instead of reading as ready.
+  const unstartable = (version: string | null): HarnessStatus | null =>
+    !cannotStart.has(startKey(harness, path, env)) && existsSync(path)
+      ? null
+      : {
+          harnessId: harness.id,
+          kind: harness.kind,
+          bin,
+          available: false,
+          path,
+          version,
+          reason: `\`${bin}\` can't be started`,
+          installHint: INSTALL_HINTS[harness.kind],
+          loggedIn: null,
+          authHelp: null,
+          fxProfilePermissionMode: null,
+          ...accountFields,
+        };
   // Started now, awaited below: the OpenCode credential probe overlaps it.
-  const versionProbe = probeVersion(path, env);
-  const authProbe = harness.kind === "opencode" ? getCachedOpencodeAuth(harness, path, env, versionProbe) : null;
+  const versionProbe = getCachedVersion(harness, path, env, {
+    // Rovo only checks identity, not auth or a model version floor. Parallel
+    // starts can share the slow probe and reuse a matching banner on timeout.
+    fresh: opts?.freshVersion === true || (opts?.freshAuth === true && harness.kind !== "rovo") ||
+      cannotStart.has(startKey(harness, path, env)),
+    fallbackToStale: harness.kind === "rovo" && !opts?.freshVersion,
+  });
+  const authProbe = harness.kind === "opencode" ? getCachedOpencodeAuth(harness, path, env, versionProbe, opts) : null;
   const version = await versionProbe;
-  if (version !== null) versionCache.set(`${harness.id}:${path}`, { value: version, expiresAt: Date.now() + STATUS_CACHE_TTL_MS });
 
   // fx-only pre-flight auth state. `available: true` regardless — the binary
   // IS installed and IS Vercel's fx; being logged out is a separate state
@@ -792,6 +1159,24 @@ export async function checkHarness(harness: Harness, opts?: { freshAuth?: boolea
     if (opencodeMajor(version) === 1) notices.push(OPENCODE_V2_AVAILABLE_NOTICE);
   }
 
+  // Claude Code login state (`claude auth status`; see `probeClaudeAuth`).
+  // `available` stays true: a logged-out claude is installed and runnable, the
+  // start pre-flight and the stack planners gate on `loggedIn` separately.
+  if (harness.kind === "claude-code" && version !== null) {
+    ({ loggedIn, authHelp } = await getCachedClaudeAuth(harness, path, env, opts));
+  }
+
+  // Antigravity: no sign-in probe. `agy` has no offline status command, and
+  // this check runs on every `/harnesses` poll, while its account calls
+  // (`agy usage`) are made only on demand
+  // (docs/architecture/harness-antigravity.md). `loggedIn` stays null, so
+  // nothing is blocked; the hint says how to sign `agy` in once.
+  // Only a Google-account harness signs `agy` in by hand; an API-key or
+  // Enterprise one authenticates through its env, so the hint would mislead.
+  if (harness.kind === "antigravity" && version !== null && antigravitySignInClass(harness) === "google-account") {
+    authHelp = ANTIGRAVITY_SIGN_IN_HINT;
+  }
+
   if (harness.kind === "fx" && version !== null) {
     // Run concurrently, not sequentially: probeStatus doesn't actually depend
     // on probeHelp's outcome to execute (only on whether we end up trusting
@@ -799,9 +1184,11 @@ export async function checkHarness(harness: Harness, opts?: { freshAuth?: boolea
     // costing an extra ~2s worst-case per fx check (3 sequential 2s-budget
     // probes vs. version's 2s + max(help, status)'s 2s = 4s total).
     const [helpOutput, status] = await Promise.all([
-      probeHelp(path, env),
+      getCachedHelp(harness, path, env),
       getCachedStatus(harness, path, env, opts),
     ]);
+    const gone = unstartable(version);
+    if (gone) return gone;
     const looksLikeFx = helpOutput?.toLowerCase().includes(FX_HELP_MARKER) ?? false;
     if (!looksLikeFx) {
       // `status` was still fetched (and cached) above, but this binary isn't
@@ -852,6 +1239,25 @@ export async function checkHarness(harness: Harness, opts?: { freshAuth?: boolea
     };
   }
 
+  const gone = unstartable(version);
+  if (gone) return gone;
+
+  if (harness.kind === "rovo") {
+    // A background poll must never start ACP or initiate a browser login.
+    // Require the standalone CLI's version banner before auto-enabling it.
+    if (!version?.startsWith("Rovo CLI:")) {
+      return {
+        harnessId: harness.id, kind: harness.kind, bin, path, version,
+        available: false,
+        reason: "Could not identify Atlassian Rovo CLI from `rovo --version`",
+        installHint: INSTALL_HINTS.rovo,
+        loggedIn: null, authHelp: null, fxProfilePermissionMode: null,
+        ...accountFields,
+      };
+    }
+    authHelp = "Run `rovo login` in a terminal if you need to sign in.";
+  }
+
   return {
     harnessId: harness.id,
     kind: harness.kind,
@@ -874,9 +1280,32 @@ export async function checkHarness(harness: Harness, opts?: { freshAuth?: boolea
  * `/agents` (legacy) and `/harnesses` (preferred) endpoints. Concurrent;
  * each probe times out independently after VERSION_PROBE_TIMEOUT_MS.
  */
-export function checkAllHarnesses(): Promise<HarnessStatus[]> {
-  return Promise.all(harnesses.list().map((h) => checkHarness(h)));
+export async function checkAllHarnesses(opts?: { freshAuth?: boolean }): Promise<HarnessStatus[]> {
+  if (!opts?.freshAuth) return Promise.all((await harnesses.list()).map((h) => checkHarness(h)));
+  // A fresh sweep skips every cache, so fresh requests (any caller of
+  // `GET /harnesses?fresh=1`, the CLI token included) are admitted one sweep
+  // at a time: at most one runs, and at most one more waits behind it. A
+  // request that arrives while a sweep runs gets the next one, which starts
+  // after it arrived (the running one may have probed before a sign-in);
+  // every request arriving meanwhile shares that same next sweep.
+  if (!freshSweepNext) {
+    const after = freshSweepRunning ?? Promise.resolve();
+    const next: Promise<HarnessStatus[]> = after
+      .catch(() => {})
+      .then(async () => {
+        freshSweepNext = null;
+        freshSweepRunning = next;
+        return Promise.all((await harnesses.list()).map((h) => checkHarness(h, { freshAuth: true })));
+      })
+      .finally(() => {
+        if (freshSweepRunning === next) freshSweepRunning = null;
+      });
+    freshSweepNext = next;
+  }
+  return freshSweepNext;
 }
+let freshSweepRunning: Promise<HarnessStatus[]> | null = null;
+let freshSweepNext: Promise<HarnessStatus[]> | null = null;
 
 // Exposed for tests: clears the fx auth-status memoization (see
 // `getCachedStatus`/`statusCache` above) so a test isn't left racing a TTL
@@ -884,7 +1313,13 @@ export function checkAllHarnesses(): Promise<HarnessStatus[]> {
 export const __testing = {
   clearStatusCache: () => {
     statusCache.clear();
+    claudeAuthCache.clear();
+    claudeAuthProbeGen.clear();
     versionCache.clear();
+    versionInFlight.clear();
+    helpCache.clear();
+    helpInFlight.clear();
     authCache.clear();
+    cannotStart.clear();
   },
 };

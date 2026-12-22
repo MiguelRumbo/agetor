@@ -20,24 +20,28 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { buildTaskDeepLink } from "./deep-link.ts";
+import { IS_WINDOWS } from "./platform.ts";
+import { WINDOWS_NOTIFIER_SCRIPT } from "./windows-notifier-script.ts";
 import { launchedBy } from "./daemon-mode.ts";
 import {
   notificationUrgency,
+  remoteDeviceNotificationId,
   soundOverUrgencies,
   taskNotificationId,
   type DeliveredUrgency,
   type NotificationKind,
+  type RemovableNotificationKind,
   type NotificationUrgency,
 } from "../shared/os-notification.ts";
 
 /**
- * The helper's executable path inside the packaged .app, mirroring
- * tmux-resolution.ts's bundled-path shape: binaries are copied under
+ * The helper's executable path inside the packaged .app: binaries are copied under
  * `Contents/Resources/app/bin` at build time (electrobun.config.ts build.copy
  * maps `vendor/notifier` there, giving `bin/AgetorNotifier.app`).
  */
 function bundledNotifierExe(): string {
   const bin = path.join(path.dirname(process.execPath), "..", "Resources", "app", "bin");
+  if (IS_WINDOWS) return path.join(bin, "notifier.ps1");
   return path.join(bin, "AgetorNotifier.app", "Contents", "MacOS", "notifier");
 }
 
@@ -47,6 +51,9 @@ function bundledNotifierExe(): string {
  * inside the repo (src/bun/ -> repo root -> vendor/notifier/...).
  */
 function devNotifierExe(): string {
+  if (IS_WINDOWS) {
+    return path.join(import.meta.dir, "..", "..", "vendor", "notifier", "notifier.ps1");
+  }
   return path.join(
     import.meta.dir, "..", "..",
     "vendor", "notifier", "AgetorNotifier.app", "Contents", "MacOS", "notifier",
@@ -56,7 +63,7 @@ function devNotifierExe(): string {
 /**
  * Single source of truth for the notifier helper path. Precedence:
  *   1. AGETOR_NOTIFIER_BIN env override (tests + power users) — returned
- *      as-is, matching AGETOR_TMUX_BIN's contract.
+ *      as-is.
  *   2. The helper bundled inside the packaged app.
  *   3. The locally-built helper under vendor/ (dev runs from source).
  *   4. The installed Agetor.app's helper (`resolveInstalledAppNotifier`), only
@@ -72,12 +79,23 @@ function devNotifierExe(): string {
  * denied notification permission) as "post a plain Utils.showNotification
  * instead" (see task-notifier.ts).
  */
+/**
+ * Windows' notifier is a PowerShell script bundled inside the Bun main bundle
+ * as text (no `.ps1` file on disk: a packaged `.ps1` under `Resources/app/bin`
+ * is a common antivirus false positive target, and Windows can block creating
+ * it). `resolveNotifier` returns this sentinel; `notifierArgv` turns it into a
+ * `powershell.exe -EncodedCommand` invocation with the script and its args
+ * embedded, so there is no file and no cmd.exe quoting surface.
+ */
+export const WINDOWS_INLINE_NOTIFIER = "agetor-inline-notifier";
+
 export function resolveNotifier(
   opts: { env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; installedApp?: () => string | null } = {},
 ): string | null {
   const env = opts.env ?? process.env;
   const override = env.AGETOR_NOTIFIER_BIN;
   if (override) return override;
+  if (IS_WINDOWS) return WINDOWS_INLINE_NOTIFIER;
 
   const exists = opts.exists ?? existsSync;
   for (const candidate of [bundledNotifierExe(), devNotifierExe()]) {
@@ -148,6 +166,47 @@ export interface NotifierOptions {
  * helper requires `--message` (empty allowed). Identity/icon come from the
  * helper's own signed bundle ("Agetor"), so there is no `--sender`.
  */
+/**
+ * The full argv for a helper call. The macOS helper is a bare Mach-O; the
+ * Windows helper is a PowerShell script (no compiler/build toolchain needed),
+ * so it runs under `powershell.exe -File`. Other platforms return the binary
+ * plus args unchanged.
+ */
+export function notifierArgv(bin: string, args: readonly string[]): string[] {
+  if (IS_WINDOWS) {
+    if (bin === WINDOWS_INLINE_NOTIFIER) return windowsInlineNotifierArgv(args);
+    if (/\.ps1$/i.test(bin)) {
+      return [windowsPowershellExe(), "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bin, ...args];
+    }
+  }
+  return [bin, ...args];
+}
+
+function windowsPowershellExe(): string {
+  return path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+}
+
+/**
+ * The argv that runs the inline Windows helper under `powershell.exe -EncodedCommand`. Every arg is data, never
+ * expression text, and some are written by an agent (the title and the body). So none is put into the command as a
+ * string literal at all: PowerShell treats U+2018, U+2019, U+201A and U+201B as quote characters too, and doubling only
+ * `'` let a typographic quote close the literal and run what followed. Each arg goes as base64 (letters, digits, `+/=`:
+ * nothing that can end a literal, open a subexpression or break a line) and is decoded inside the script. Exported for
+ * its test, which runs on every platform.
+ */
+export function windowsInlineNotifierArgv(args: readonly string[]): string[] {
+  const argsB64 = args.map((a) => `'${Buffer.from(a, "utf8").toString("base64")}'`).join(",");
+  const scriptB64 = Buffer.from(WINDOWS_NOTIFIER_SCRIPT, "utf8").toString("base64");
+  const command =
+    `$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${scriptB64}'));`
+    + `$a=@(@(${argsB64}) | ForEach-Object { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_)) });`
+    + `& ([ScriptBlock]::Create($s)) @a`;
+  return [
+    windowsPowershellExe(), "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass",
+    "-EncodedCommand", Buffer.from(command, "utf16le").toString("base64"),
+  ];
+}
+
 export function buildNotifierArgs(o: NotifierOptions): string[] {
   const args: string[] = ["--title", o.title, "--message", o.body ?? ""];
 
@@ -190,6 +249,28 @@ export function buildTaskNotifierPostArgs(n: {
 }
 
 /**
+ * Every delivered urgency: a device alert plays its sound over whatever entry the device still has on screen. Each one is
+ * a security event (a phone paired or revoked, an approval sent from it), so a revoke that replaces an unread "paired"
+ * banner must not arrive silently (N2).
+ */
+const DEVICE_SOUND_OVER: readonly DeliveredUrgency[] = ["needs-you", "quiet", "unknown"];
+
+/**
+ * The post argv for a device notification (paired, revoked, a session ended): one fixed id per device, so a newer one
+ * replaces the device's entry. No deep link (nothing to open) and no kind; urgency `needs-you` and every urgency in
+ * `--sound-over`, so the replacement still plays its sound. The helper takes any `--id`.
+ */
+export function buildDeviceNotifierPostArgs(n: { title: string; body?: string; deviceId: string }): string[] {
+  return buildNotifierArgs({
+    title: n.title,
+    body: n.body,
+    id: remoteDeviceNotificationId(n.deviceId),
+    urgency: "needs-you",
+    soundOver: DEVICE_SOUND_OVER,
+  });
+}
+
+/**
  * Argv for the helper's remove mode: drops the entry with `id` plus any
  * old-style entry carrying `url`; with `ifKinds`, only entries whose stored
  * kind is listed. Never asks for notification permission.
@@ -197,7 +278,7 @@ export function buildTaskNotifierPostArgs(n: {
 export function buildNotifierRemoveArgs(o: {
   id: string;
   url: string;
-  ifKinds?: readonly NotificationKind[];
+  ifKinds?: readonly RemovableNotificationKind[];
 }): string[] {
   const args = ["--remove", "--id", o.id, "--url", o.url];
   for (const k of o.ifKinds ?? []) args.push("--if-kind", k);

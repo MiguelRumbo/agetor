@@ -1,4 +1,5 @@
-import type { AnyRequest, AskQuestion, AskQuestionsRequest, FxPermissionRequest } from "../bun/interactions.ts";
+import type { AnyRequest, AskQuestion, AskQuestionsRequest, FxPermissionRequest, TmuxPromptRequest } from "../bun/interactions.ts";
+import { joinAnswerNote, REPLY_TEXT_MAX } from "../shared/answer-note.ts";
 import { flagValue } from "./args.ts";
 
 /** Sentinel option value for the "type a free-text answer" choice — distinctive
@@ -12,6 +13,9 @@ export const CUSTOM_OPTION = "__agetor_custom__";
  * custom free-text. Strips the {@link CUSTOM_OPTION} sentinel from `picks` and
  * trims the custom text. Returns `null` when the result would be empty — the
  * contract requires at least one of `selected` / `custom` per question.
+ * A single choice with both is an option plus a note: they travel together in
+ * one answer and the core joins them (`joinAnswerNote`, src/shared/answer-note.ts),
+ * so nothing here writes the joined text.
  */
 export function buildAskAnswer(
   picks: string[],
@@ -23,11 +27,49 @@ export function buildAskAnswer(
   return text ? { selected, custom: text } : { selected };
 }
 
+/** Whether a question takes typed text, for the note box and the Other row. A
+ *  form question (OpenCode, Antigravity) says so itself; Claude and Cursor
+ *  questions always do. A question that takes none shows no box. */
+export function askQuestionTakesText(req: AskQuestionsRequest, q: AskQuestion): boolean {
+  return isFormAsk(req) ? q.allowCustom === true : true;
+}
+
+/** Why the core would refuse this typed text for its length, or null. The core
+ *  checks only once every question is answered, too late to fix an earlier one.
+ *  Claude's card has no limit (long text goes out as a message); on a form card a
+ *  single choice's option counts too, because the core joins it with the note. */
+export function askTextTooLong(req: AskQuestionsRequest, q: AskQuestion, pickedLabel: string | undefined, text: string): string | null {
+  if (req.source !== "cursor" && !isFormAsk(req)) return null;
+  const note = text.trim();
+  const joined = isFormAsk(req) && !q.multiSelect && pickedLabel !== undefined;
+  const length = joined ? joinAnswerNote(pickedLabel, note).length : note.length;
+  if (length <= REPLY_TEXT_MAX) return null;
+  return `Too long: ${length} characters${joined ? " with the option" : ""}, the limit is ${REPLY_TEXT_MAX}. Shorten it and press Enter again.`;
+}
+
+/** The option positions a dashboard note (`n`) belongs to, or null when the
+ *  highlighted row is not an option (Other, Skip). Single choice: the
+ *  highlighted option. Multiple choice: the ticked rows in tick order, plus the
+ *  highlighted one when it is not ticked yet. */
+export function noteTargetIndexes(
+  multi: boolean,
+  optionCount: number,
+  cursor: number,
+  toggled: ReadonlySet<number>,
+): number[] | null {
+  if (cursor < 0 || cursor >= optionCount) return null;
+  if (!multi) return [cursor];
+  const ticked = [...toggled].filter((i) => i < optionCount);
+  return ticked.includes(cursor) ? ticked : [...ticked, cursor];
+}
+
 /* ────────────────────────────────────────────────────────────────────────── *
  * OpenCode cards (docs/architecture/harness-opencode.md): a permission card
  * whose Reject may carry a reason, and a question card with per-question typed
- * text and a Skip that may carry a reason. Shared by `agetor answer` and the
- * dashboard's AnswerOverlay.
+ * text and a Skip that may carry a reason. An Antigravity question
+ * (docs/architecture/harness-antigravity.md) is the same form card, and its
+ * Skip takes no reason. Shared by `agetor answer` and the dashboard's
+ * AnswerOverlay.
  * ────────────────────────────────────────────────────────────────────────── */
 
 /** Printed when an OpenCode permission is rejected with no reason: the action
@@ -50,9 +92,10 @@ export function isOpencodePermission(req: AnyRequest): req is FxPermissionReques
   return req.kind === "fx_permission" && req.harness === "opencode";
 }
 
-/** An OpenCode question card. */
-export function isOpencodeAsk(req: AnyRequest): req is AskQuestionsRequest & { source: "opencode" } {
-  return req.kind === "ask_questions" && req.source === "opencode";
+/** A question form card (OpenCode or Antigravity): answered by option id,
+ *  typed text only where a question takes it, and a Skip. */
+export function isFormAsk(req: AnyRequest): req is AskQuestionsRequest & { source: "opencode" | "antigravity" } {
+  return req.kind === "ask_questions" && (req.source === "opencode" || req.source === "antigravity");
 }
 
 /** The `agetor answer` flags. */
@@ -60,7 +103,7 @@ export interface AnswerArgs {
   ref?: string;
   /** `--reason <text>` (empty after trimming = none given). */
   reason?: string;
-  /** `--skip`: skip an OpenCode question without the picker. */
+  /** `--skip`: skip a question form (OpenCode or Antigravity) without the picker. */
   skip: boolean;
 }
 
@@ -82,10 +125,11 @@ export function parseAnswerArgs(args: string[]): AnswerArgs {
  *  earlier card is never answered and a later one refused. `--reason` must be
  *  something every pending card can use (an OpenCode permission, where it goes
  *  with Reject, or an OpenCode question with `--skip`); `--skip` skips OpenCode
- *  questions only. A `--reason` with several permission cards pending is
- *  refused too. Returns the error text, or null. */
+ *  and Antigravity questions only, and an Antigravity question takes no reason.
+ *  A `--reason` with several permission cards pending is refused too. Returns
+ *  the error text, or null. */
 export function answerFlagsError(pending: readonly AnyRequest[], o: AnswerArgs): string | null {
-  if (o.skip && !pending.every(isOpencodeAsk)) return "--skip only skips an OpenCode question";
+  if (o.skip && !pending.every(isFormAsk)) return "--skip only skips an OpenCode or Antigravity question";
   if (o.reason === undefined) return null;
   // A reason rides one Reject. With several permission cards pending, Reject on
   // one then Allow on the next would fail after the first was already answered,
@@ -96,9 +140,12 @@ export function answerFlagsError(pending: readonly AnyRequest[], o: AnswerArgs):
   for (const req of pending) {
     if (isOpencodePermission(req)) {
       if (o.skip) return "--reason with --skip applies to an OpenCode question, not a permission request";
-    } else if (isOpencodeAsk(req)) {
+    } else if (isFormAsk(req)) {
+      // Asked first: telling the user to add --skip to a card that takes no
+      // reason either way would send them round twice.
+      const name = req.source === "antigravity" ? "Antigravity" : "OpenCode";
+      if (req.allowReason !== true) return `this ${name} question takes no reason`;
       if (!o.skip) return "--reason on an OpenCode question needs --skip (an answered question takes no reason)";
-      if (req.allowReason !== true) return "this OpenCode question takes no reason";
     } else {
       return "--reason applies only to an OpenCode permission request (with Reject) or a skipped OpenCode question";
     }
@@ -121,13 +168,13 @@ export function planOpencodePermissionReply(
   return { ok: true, body: text !== "" ? { optionId, message: text } : { optionId } };
 }
 
-/** The `Other — type an answer` and `Skip` picker rows of an OpenCode
- *  question. A model-chosen option id or label can equal any string, so the
- *  option rows are NUMBERS (their index in `q.options`) and these two stay
- *  strings: no option row can collide with either sentinel. */
+/** The `Other — type an answer` and `Skip` picker rows of a form question
+ *  (OpenCode or Antigravity). A model-chosen option id or label can equal any
+ *  string, so the option rows are NUMBERS (their index in `q.options`) and
+ *  these two stay strings: no option row can collide with either sentinel. */
 export const OPENCODE_SKIP_CHOICE = "__opencode_skip__";
 
-/** What one OpenCode question's picker value means: an option index, or a sentinel. */
+/** What one form question's picker value means: an option index, or a sentinel. */
 export type OpencodeAskChoice = number | typeof CUSTOM_OPTION | typeof OPENCODE_SKIP_CHOICE;
 
 /** The entry both builders assemble: labels (older readers), option ids, typed text. */
@@ -143,9 +190,6 @@ function assembleOpencodeEntry(
   if (text !== undefined && q.allowCustom !== true) {
     return { ok: false, error: "This question does not take a typed answer — pick an option." };
   }
-  if (!q.multiSelect && picked.length > 0 && text !== undefined) {
-    return { ok: false, error: "Pick an option or type an answer, not both." };
-  }
   const ids = picked.every((o) => o.id !== undefined) ? picked.map((o) => o.id!) : undefined;
   return {
     ok: true,
@@ -157,11 +201,11 @@ function assembleOpencodeEntry(
   };
 }
 
-/** One OpenCode question's answer from the picks (option ids, plus
+/** One form question's answer from the picks (option ids, plus
  *  {@link CUSTOM_OPTION} for the typed-text row) and the typed text. Ids go
- *  out as `selectedOptionIds` (the labels too, for older readers). A
- *  single-select takes an option or typed text, never both; typed text needs
- *  the question's `allowCustom`. A pick equal to {@link CUSTOM_OPTION} is the
+ *  out as `selectedOptionIds` (the labels too, for older readers). Typed text
+ *  needs the question's `allowCustom`; next to a single-select pick it is a
+ *  note the core joins to the option. A pick equal to {@link CUSTOM_OPTION} is the
  *  typed-text row, so a caller whose picks may hold a model-chosen id uses
  *  {@link buildOpencodeAnswerByIndex} instead. */
 export function buildOpencodeAnswer(q: AskQuestion, picks: string[], custom: string | null): OpencodeAskResult {
@@ -192,4 +236,31 @@ export function buildOpencodeAnswerByIndex(
   });
   if (picked.length === 0 && text === undefined) return { ok: false, error: "Pick an option or type an answer." };
   return assembleOpencodeEntry(q, picked, text);
+}
+
+/* ────────────────────────────────────────────────────────────────────────── *
+ * `tmux_prompt` cards (the kept card kind): a Claude agent host's permission, plan, MCP link or folder-trust request. One
+ * row per choice, plus Reject. Shared by `agetor answer` and the dashboard's AnswerOverlay.
+ * ────────────────────────────────────────────────────────────────────────── */
+
+export const CLAUDE_CARD_REJECT_VALUE = "__reject__";
+
+/** The pick list for a Claude card: its choices, then Reject. */
+export function claudeCardRows(req: TmuxPromptRequest): Array<{ value: string; label: string }> {
+  return [...req.choices.map((ch) => ({ value: ch.key, label: ch.label })), { value: CLAUDE_CARD_REJECT_VALUE, label: "Reject / Esc" }];
+}
+
+/** The answer-route body for a picked row. */
+export function claudeCardAnswerBody(value: string): { reject: true } | { key: string } {
+  if (value === CLAUDE_CARD_REJECT_VALUE) return { reject: true };
+  return { key: value };
+}
+
+/** The sentence for an answer the route refused. `body` is the refusal's JSON body: its `code` tells the 409s apart. */
+export function claudeCardAnswerFailure(status: number, message: string | undefined, body?: unknown): string {
+  const code = typeof body === "object" && body !== null ? (body as { code?: unknown }).code : undefined;
+  if (status === 409 && code === "answer-in-flight") return "this prompt is already being answered elsewhere — nothing was sent";
+  if (status === 409) return "the prompt changed — run `agetor answer` again";
+  if (status === 410) return "the session is gone — start the task again";
+  return message || "failed to answer";
 }

@@ -1,9 +1,14 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterAll, afterEach } from "bun:test";
 import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import type { ContinuationHooks } from "./claude-tmux.ts";
+import type { ContinuationHooks } from "./agent-types.ts";
 import type { ContinuationTrigger } from "../shared/types.ts";
 import { rmTestDataDir } from "./test-data-dir.ts";
 
@@ -42,7 +47,6 @@ chmodSync(fxBin, 0o755);
 const ENV_OVERRIDES: Record<string, string> = {
   AGETOR_CLAUDE_DRIVER: "fake",
   AGETOR_CLAUDE_BIN: "/bin/echo",
-  AGETOR_TMUX_BIN: "/bin/echo",
   AGETOR_CLAUDE_ARGS: "",
   AGETOR_CODEX_DRIVER: "fake",
   AGETOR_CODEX_BIN: "/bin/echo",
@@ -61,19 +65,19 @@ const savedEnv: Record<string, string | undefined> = {};
 
 let realFactory: ((taskId: string, trigger?: ContinuationTrigger) => ContinuationHooks | null) | null = null;
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   for (const [k, v] of Object.entries(ENV_OVERRIDES)) {
     savedEnv[k] = process.env[k];
     process.env[k] = v;
   }
   await import("./orchestrator.ts");
-  const { setContinuationRunFactory } = await import("./claude-tmux.ts");
+  const { setContinuationRunFactory } = await import("./claude-session-tailer.ts");
   realFactory = setContinuationRunFactory(null);
   setContinuationRunFactory(realFactory);
   if (!realFactory) throw new Error("orchestrator.ts did not register a continuation-run factory");
 });
 
-afterEach(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterEach(async () => {
   const { stopFxAutoResumeTimers } = await import("./orchestrator.ts");
   stopFxAutoResumeTimers();
   const { db } = await import("./db.ts");
@@ -82,7 +86,7 @@ afterEach(async () => {
   }
 });
 
-afterAll(() => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
   for (const k of Object.keys(ENV_OVERRIDES)) {
     const prev = savedEnv[k];
     if (prev === undefined) delete process.env[k];
@@ -145,15 +149,21 @@ async function seedPriorClaudeRun(taskId: string): Promise<string> {
     codexSessionId: null, cursorSessionId: null, geminiSessionId: null, fxSessionId: null,
   });
   tasks.update(taskId, { column: "review", runId });
+  // The continuation factory adopts only for a task whose run registered in
+  // this process (as the spawn this seeded row stands for would have).
+  const { __noteRegisteredRunTaskForTest } = await import("./orchestrator.ts");
+  __noteRegisteredRunTaskForTest(taskId, { agent: "claude-code", mode: null });
   return runId;
 }
 
-async function installSession(taskId: string) {
-  const { __forTest } = await import("./claude-tmux.ts");
-  const dir = mkdtempSync(path.join(tmpdir(), "agetor-idle-only-sess-"));
-  const jsonlPath = path.join(dir, `${randomUUID()}.jsonl`);
-  writeFileSync(jsonlPath, "");
-  return __forTest.installSession(taskId, jsonlPath);
+/** Call the factory and wait until the continuation run it opened is written. */
+async function openFactory(taskId: string): Promise<ContinuationHooks | null> {
+  const hooks = realFactory!(taskId);
+  if (hooks) {
+    const { __continuationOpenedForTest } = await import("./orchestrator.ts");
+    await __continuationOpenedForTest(taskId);
+  }
+  return hooks;
 }
 
 /** Register `hooks`' continuation run as live. Its `kill` resolves `done`, so
@@ -161,7 +171,7 @@ async function installSession(taskId: string) {
 function adoptLive(hooks: ContinuationHooks): void {
   let finish!: (code: number) => void;
   const done = new Promise<number>((resolve) => { finish = resolve; });
-  hooks.onAdopted({ kill: () => finish(0), writeInput: () => true, done });
+  hooks.onAdopted({ kill: () => finish(0), done });
 }
 
 function userBubbles(
@@ -174,19 +184,17 @@ function userBubbles(
 
 // ── claude ───────────────────────────────────────────────────────────────────
 
-test("claude: onlyIfIdle while a continuation run is live is refused busy with no side effects; the plain send still folds", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claude: onlyIfIdle while a continuation run is live is refused busy with no side effects; the plain send is delivered", async () => {
   const taskId = await createTaskOf("claude-code", "idle-only-claude-busy");
   const priorRunId = await seedPriorClaudeRun(taskId);
   const { runs, tasks } = await import("./db.ts");
   const { sendInput } = await import("./orchestrator.ts");
 
   // A live continuation (the real factory), registered in `active`.
-  const hooks = realFactory!(taskId)!;
+  const hooks = (await openFactory(taskId))!;
   const contRunId = tasks.get(taskId)!.runId!;
   adoptLive(hooks);
-  const state = await installSession(taskId);
-  const { __forTest } = await import("./claude-tmux.ts");
-  try {
+  {
     const rowsBefore = runs.listForTask(taskId).length;
     const eventsBefore = runs.eventsForTask(taskId).length;
 
@@ -202,42 +210,15 @@ test("claude: onlyIfIdle while a continuation run is live is refused busy with n
     expect(userBubbles(runs, taskId, "idle-only reminder")).toEqual([]);
     expect(tasks.get(taskId)!.backlog).toEqual([]);
     expect(tasks.get(taskId)!.runId).toBe(contRunId);
-    expect(state.turnQueue.length).toBe(0);
 
-    // Control: the SAME send without the option folds into the live run.
-    const folded = await sendInput(priorRunId, "plain follow-up");
-    expect(folded.delivered).toBe(true);
-    if (folded.delivered) expect(folded.runId).toBe(contRunId);
+    // Control: the SAME send without the option is delivered (a run of its own on the fake: nothing is typed into a terminal).
+    const plain = await sendInput(priorRunId, "plain follow-up");
+    expect(plain.delivered).toBe(true);
     expect(userBubbles(runs, taskId, "plain follow-up").length).toBe(1);
-  } finally {
-    __forTest.uninstallSession(taskId);
   }
 });
 
-test("claude: onlyIfIdle is refused when the SESSION still has turn state (a queued slot) even with no active run", async () => {
-  const taskId = await createTaskOf("claude-code", "idle-only-claude-session-turn");
-  const priorRunId = await seedPriorClaudeRun(taskId);
-  const { runs } = await import("./db.ts");
-  const { sendInput } = await import("./orchestrator.ts");
-  const { __forTest } = await import("./claude-tmux.ts");
-  const state = await installSession(taskId);
-  // A turn slot the tailer still owns, with no matching `active` run.
-  const pending = __forTest.pushTurnSlot(state, () => {});
-  pending.catch(() => {});
-  try {
-    const rowsBefore = runs.listForTask(taskId).length;
-    const refused = await sendInput(priorRunId, "reminder into a busy session", { onlyIfIdle: true });
-    expect(refused.delivered).toBe(false);
-    if (!refused.delivered) expect(refused.busy).toBe(true);
-    expect(runs.listForTask(taskId).length).toBe(rowsBefore);
-    expect(userBubbles(runs, taskId, "reminder into a busy session")).toEqual([]);
-    expect(state.turnQueue.length).toBe(1); // untouched: no second slot pushed
-  } finally {
-    __forTest.uninstallSession(taskId);
-  }
-});
-
-test("claude: onlyIfIdle on the no-session (mint) branch is refused while a fake-driver run is live — no second run", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("claude: onlyIfIdle on the no-session (mint) branch is refused while a fake-driver run is live — no second run", async () => {
   const prevResolve = process.env.AGETOR_FAKE_CLAUDE_RESOLVE_DELAY_MS;
   process.env.AGETOR_FAKE_CLAUDE_RESOLVE_DELAY_MS = "600";
   try {
@@ -247,8 +228,8 @@ test("claude: onlyIfIdle on the no-session (mint) branch is refused while a fake
     const started = await startTask(taskId);
     if ("error" in started) throw new Error(started.error);
     const firstRunId = started.runId;
-    // No claude-tmux SessionState exists for a fake-driver task, so the send
-    // takes sendClaudeTurn's dead/no-session mint branch.
+    // No live session exists for a fake-driver task, so the send takes
+    // sendClaudeTurn's dead/no-session mint branch.
     const refused = await sendInput(firstRunId, "reminder", { onlyIfIdle: true });
     expect(refused.delivered).toBe(false);
     if (!refused.delivered) expect(refused.busy).toBe(true);
@@ -261,31 +242,6 @@ test("claude: onlyIfIdle on the no-session (mint) branch is refused while a fake
   }
 });
 
-test("claude: onlyIfIdle on an idle task with a live session is delivered as a new turn", async () => {
-  const taskId = await createTaskOf("claude-code", "idle-only-claude-idle");
-  const priorRunId = await seedPriorClaudeRun(taskId);
-  const { runs, tasks } = await import("./db.ts");
-  const { sendInput, cancelRun } = await import("./orchestrator.ts");
-  const { __forTest } = await import("./claude-tmux.ts");
-  const prevGap = __forTest.setBracketedEnterGapMs(0);
-  const prevSettle = __forTest.setSlashCommandSettleMs(0);
-  await installSession(taskId);
-  try {
-    const sent = await sendInput(priorRunId, "idle reminder", { onlyIfIdle: true });
-    expect(sent.delivered).toBe(true);
-    if (!sent.delivered) return;
-    expect(sent.runId).not.toBe(priorRunId);
-    expect(tasks.get(taskId)!.runId).toBe(sent.runId);
-    expect(runs.listForTask(taskId).length).toBe(2);
-    expect(userBubbles(runs, taskId, "idle reminder").length).toBe(1);
-    await cancelRun(sent.runId);
-  } finally {
-    __forTest.uninstallSession(taskId);
-    __forTest.setBracketedEnterGapMs(prevGap);
-    __forTest.setSlashCommandSettleMs(prevSettle);
-  }
-});
-
 // ── one-shot kinds (codex, cursor, gemini, antigravity) ──────────────────────
 //
 // Their fake turns resolve in ~20 ms, too short to hold a run open
@@ -295,7 +251,7 @@ test("claude: onlyIfIdle on an idle task with a live session is delivered as a n
 // `task.runId && active.has(task.runId)` case feeds, and it is exactly what a
 // busy one-shot task looks like to the idle-only gate.
 
-test.each(["codex", "cursor", "gemini", "antigravity"] as const)(
+if (!AGETOR_WINDOWS_SKIP) test.each(["codex", "cursor", "gemini", "antigravity"] as const)(
   "%s: onlyIfIdle on a live task is refused busy with no side effects (no run row, user event, queue entry or un-archive); once idle the same send delivers",
   async (kind) => {
     const taskId = await createTaskOf(kind as "codex", `idle-only-${kind}`);
@@ -367,7 +323,7 @@ test.each(["codex", "cursor", "gemini", "antigravity"] as const)(
 
 // ── fx ───────────────────────────────────────────────────────────────────────
 
-test("fx: onlyIfIdle while a steerable turn is live is refused busy — it neither steers nor queues; the plain send still steers", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx: onlyIfIdle while a steerable turn is live is refused busy — it neither steers nor queues; the plain send still steers", async () => {
   const prevHold = process.env.AGETOR_FAKE_FX_STEER_HOLD_MS;
   process.env.AGETOR_FAKE_FX_STEER_HOLD_MS = "500";
   try {
@@ -415,18 +371,18 @@ test("fx: onlyIfIdle while a steerable turn is live is refused busy — it neith
   }
 });
 
-test("isAnyRunOfTaskLive counts a run displaced as task.runId, which isTaskRunLive does not", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("isAnyRunOfTaskLive counts a run displaced as task.runId, which isTaskRunLive does not", async () => {
   const taskId = await createTaskOf("claude-code", "any-run-live");
   await seedPriorClaudeRun(taskId);
   const { isAnyRunOfTaskLive, isTaskRunLive, cancelRun } = await import("./orchestrator.ts");
   const { tasks } = await import("./db.ts");
 
-  expect(isAnyRunOfTaskLive(taskId)).toBe(false);
+  expect(await isAnyRunOfTaskLive(taskId)).toBe(false);
 
-  const first = realFactory!(taskId)!;
+  const first = (await openFactory(taskId))!;
   const firstRunId = tasks.get(taskId)!.runId!;
   adoptLive(first);
-  const second = realFactory!(taskId)!;
+  const second = (await openFactory(taskId))!;
   const secondRunId = tasks.get(taskId)!.runId!;
   adoptLive(second);
   expect(secondRunId).not.toBe(firstRunId);
@@ -434,10 +390,10 @@ test("isAnyRunOfTaskLive counts a run displaced as task.runId, which isTaskRunLi
   // Stop the CURRENT run: the displaced first run is still registered.
   await cancelRun(secondRunId);
   await wait(50);
-  expect(isTaskRunLive(taskId)).toBe(false);
-  expect(isAnyRunOfTaskLive(taskId)).toBe(true);
+  expect(await isTaskRunLive(taskId)).toBe(false);
+  expect(await isAnyRunOfTaskLive(taskId)).toBe(true);
 
   await cancelRun(firstRunId);
   await wait(50);
-  expect(isAnyRunOfTaskLive(taskId)).toBe(false);
+  expect(await isAnyRunOfTaskLive(taskId)).toBe(false);
 });

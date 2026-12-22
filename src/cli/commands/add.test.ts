@@ -1,14 +1,20 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, mock, afterAll, describe } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { AgetorClient, CreateTaskInput } from "../api-client.ts";
+import { ApiError, type AgetorClient, type CreateTaskInput } from "../api-client.ts";
 import type { Flags } from "../context.ts";
 import type {
   AgentProfile,
   GitHubComment,
   GitHubIssueThreadResult,
   GitHubListItem,
+  Harness,
   Pipeline,
   Task,
 } from "../../shared/types.ts";
@@ -42,7 +48,7 @@ let currentClient: AgetorClient | null = null;
 const outputs: string[] = [];
 const jsonOutputs: unknown[] = [];
 
-mock.module("../context.ts", () => ({
+void mock.module("../context.ts", () => ({
   ...realContextSnapshot,
   getClient: async () => {
     if (!currentClient) throw new Error("no fake client set for this test");
@@ -50,7 +56,7 @@ mock.module("../context.ts", () => ({
   },
 }));
 
-mock.module("../output.ts", () => ({
+void mock.module("../output.ts", () => ({
   ...realOutputSnapshot,
   // Force the non-interactive branch regardless of the runner's real tty
   // state, matching every other agetor-launched (headless) invocation.
@@ -89,7 +95,7 @@ function takeClack(kind: ClackPromptKind, message: string, options: unknown, ini
   return next.value;
 }
 
-mock.module("@clack/prompts", () => ({
+void mock.module("@clack/prompts", () => ({
   ...realClackSnapshot,
   intro: () => {},
   outro: () => {},
@@ -104,10 +110,10 @@ mock.module("@clack/prompts", () => ({
   confirm: async (opts: { message: string }) => takeClack("confirm", opts.message, undefined),
 }));
 
-afterAll(() => {
-  mock.module("../context.ts", () => realContextSnapshot);
-  mock.module("../output.ts", () => realOutputSnapshot);
-  mock.module("@clack/prompts", () => realClackSnapshot);
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
+  void mock.module("../context.ts", () => realContextSnapshot);
+  void mock.module("../output.ts", () => realOutputSnapshot);
+  void mock.module("@clack/prompts", () => realClackSnapshot);
 });
 
 const {
@@ -316,12 +322,12 @@ function reset(): void {
 
 // ── parseAdd ─────────────────────────────────────────────────────────────
 
-test("parseAdd: --issue <url> sets issue", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd: --issue <url> sets issue", () => {
   const o = parseAdd(["--issue", "https://github.com/o/r/issues/7"]);
   expect(o.issue).toBe("https://github.com/o/r/issues/7");
 });
 
-test("parseAdd: --issue combined with --title, --workdir, --start, repeated --ref", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd: --issue combined with --title, --workdir, --start, repeated --ref", () => {
   const o = parseAdd([
     "--issue",
     "https://github.com/o/r/issues/7",
@@ -342,14 +348,14 @@ test("parseAdd: --issue combined with --title, --workdir, --start, repeated --re
   expect(o.refs).toEqual(["a", "b"]);
 });
 
-test("parseAdd: no --issue leaves issue undefined", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd: no --issue leaves issue undefined", () => {
   const o = parseAdd(["--title", "T", "--prompt", "P"]);
   expect(o.issue).toBeUndefined();
 });
 
 // ── cmdAdd end-to-end (stubbed client) ──────────────────────────────────
 
-test("cmdAdd: --issue --workdir --json derives title/prompt/issueUrl/issueSnapshot from the thread", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue --workdir --json derives title/prompt/issueUrl/issueSnapshot from the thread", async () => {
   reset();
   const thread = makeThread();
   const { client, getIssueThreadCalls, createTaskCalls, startTaskCalls } = makeClient(thread);
@@ -372,7 +378,7 @@ test("cmdAdd: --issue --workdir --json derives title/prompt/issueUrl/issueSnapsh
   expect((jsonOutputs[0] as { started: boolean }).started).toBe(false);
 });
 
-test("cmdAdd: --issue uses --repo as the match target when --workdir is omitted", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue uses --repo as the match target when --workdir is omitted", async () => {
   // Review nit: the issue thread was always resolved against cwd without
   // --workdir, so `agetor add --issue <url> --repo ~/src/widgets` run from a
   // different checkout failed with "belongs to a different repository".
@@ -392,7 +398,7 @@ test("cmdAdd: --issue uses --repo as the match target when --workdir is omitted"
   expect(createTaskCalls[0]!.workdir).toBe(repo);
 });
 
-test("cmdAdd: --issue with several --repo entries tries each until one matches", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue with several --repo entries tries each until one matches", async () => {
   reset();
   const thread = makeThread();
   const other = makeThread({ item: makeItem({ htmlUrl: "https://github.com/someone-else/other/issues/7" }) });
@@ -419,7 +425,7 @@ test("cmdAdd: --issue with several --repo entries tries each until one matches",
   expect(createTaskCalls[0]!.repositories?.map((r) => r.path)).toEqual(["/tmp/a-repo", "/tmp/b-repo"]);
 });
 
-test("cmdAdd: --issue tries the --repo set after an explicit --workdir that doesn't match", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue tries the --repo set after an explicit --workdir that doesn't match", async () => {
   // Review R11-S2: an explicit --workdir replaced the --repo candidates
   // entirely, so `--issue <url> --workdir <scratch> --repo <issue repo>`
   // failed even though the issue lives in one of the selected repositories.
@@ -469,7 +475,7 @@ test("cmdAdd: --issue tries the --repo set after an explicit --workdir that does
   ]);
 });
 
-test("cmdAdd: --issue --workdir --start --json also starts the created task", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue --workdir --start --json also starts the created task", async () => {
   reset();
   const thread = makeThread();
   const { client, createTaskCalls, startTaskCalls, setNextTaskId } = makeClient(thread);
@@ -492,7 +498,7 @@ test("cmdAdd: --issue --workdir --start --json also starts the created task", as
 
 // L-CLI9: a `--start` whose start call fails (a pipeline step profile gone,
 // a logged-out harness, …) must not be swallowed into a bare `started: false`.
-test("cmdAdd --start: a failed start prints '! start failed: <reason>' in plain mode and still reports the created task", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd --start: a failed start prints '! start failed: <reason>' in plain mode and still reports the created task", async () => {
   reset();
   const thread = makeThread();
   const { client } = makeClient(thread);
@@ -510,7 +516,7 @@ test("cmdAdd --start: a failed start prints '! start failed: <reason>' in plain 
   expect(rendered).toContain("start it: agetor start");
 });
 
-test("cmdAdd --start --json: a failed start folds 'start failed: <reason>' into warnings with started: false", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd --start --json: a failed start folds 'start failed: <reason>' into warnings with started: false", async () => {
   reset();
   const thread = makeThread();
   const { client } = makeClient(thread);
@@ -526,7 +532,7 @@ test("cmdAdd --start --json: a failed start folds 'start failed: <reason>' into 
   expect(printed.warnings).toContain("start failed: fx isn't logged in — run fx login");
 });
 
-test("cmdAdd: --issue plus explicit --title/--prompt keeps them, but still attaches issueUrl/issueSnapshot", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue plus explicit --title/--prompt keeps them, but still attaches issueUrl/issueSnapshot", async () => {
   reset();
   const thread = makeThread();
   const { client, createTaskCalls } = makeClient(thread);
@@ -555,7 +561,7 @@ test("cmdAdd: --issue plus explicit --title/--prompt keeps them, but still attac
   expect(input.issueSnapshot).toBe(renderIssueThreadMarkdown(thread));
 });
 
-test("cmdAdd: --issue with an unparseable URL throws mentioning --issue, never calling getIssueThread", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue with an unparseable URL throws mentioning --issue, never calling getIssueThread", async () => {
   reset();
   const thread = makeThread();
   const { client, getIssueThreadCalls } = makeClient(thread);
@@ -567,7 +573,7 @@ test("cmdAdd: --issue with an unparseable URL throws mentioning --issue, never c
   expect(getIssueThreadCalls).toEqual([]);
 });
 
-test("cmdAdd: --issue whose thread points at a different repo throws, never calling createTask", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue whose thread points at a different repo throws, never calling createTask", async () => {
   reset();
   const thread = makeThread({
     item: makeItem({ htmlUrl: "https://github.com/someone-else/other-repo/issues/7" }),
@@ -584,7 +590,7 @@ test("cmdAdd: --issue whose thread points at a different repo throws, never call
   expect(createTaskCalls).toEqual([]);
 });
 
-test("cmdAdd: --issue with no --workdir/--repo names the current directory in the mismatch error", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue with no --workdir/--repo names the current directory in the mismatch error", async () => {
   // Round-12 N1: the sole candidate is cwd, but the error named --repo.
   reset();
   const thread = makeThread({
@@ -599,7 +605,7 @@ test("cmdAdd: --issue with no --workdir/--repo names the current directory in th
   expect(getIssueThreadCalls).toEqual([{ path: path.resolve(process.cwd()), number: 7 }]);
 });
 
-test("cmdAdd: no --issue, no --title, non-TTY throws an error that mentions --issue as an option", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: no --issue, no --title, non-TTY throws an error that mentions --issue as an option", async () => {
   reset();
   const thread = makeThread();
   const { client } = makeClient(thread);
@@ -608,7 +614,7 @@ test("cmdAdd: no --issue, no --title, non-TTY throws an error that mentions --is
   await expect(cmdAdd([], flags())).rejects.toThrow(/--issue/);
 });
 
-test("cmdAdd: a relative --workdir is resolved before getIssueThread and createTask both see it", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: a relative --workdir is resolved before getIssueThread and createTask both see it", async () => {
   reset();
   const thread = makeThread();
   const { client, getIssueThreadCalls, createTaskCalls } = makeClient(thread);
@@ -623,7 +629,7 @@ test("cmdAdd: a relative --workdir is resolved before getIssueThread and createT
   expect(createTaskCalls[0]!.workdir).toBe(resolved);
 });
 
-test("cmdAdd: --issue is accepted case-insensitively against the thread's htmlUrl (sameIssueUrl, not exact normalizeIssueUrl equality)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue is accepted case-insensitively against the thread's htmlUrl (sameIssueUrl, not exact normalizeIssueUrl equality)", async () => {
   reset();
   const thread = makeThread({
     item: makeItem({ htmlUrl: "https://github.com/owner/repo/issues/7" }),
@@ -640,10 +646,12 @@ test("cmdAdd: --issue is accepted case-insensitively against the thread's htmlUr
   expect(createTaskCalls[0]!.issueUrl).toBe(thread.item.htmlUrl);
 });
 
-test("cmdAdd: --issue whose thread has commentsError prints a terminal warning (non-JSON) and still creates a prompt mentioning 'not fetched'", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue whose thread has commentsError with loaded comments prints a partial warning and a partial prompt", async () => {
   reset();
   const commentsError =
     "GitLab requires a token to read this (401) — add a token for gitlab.com in Settings → Git host tokens";
+  // The fixture keeps its loaded comments: a later-page failure is partial, not
+  // "not fetched" (which is reserved for a thread with no loaded comments).
   const thread = makeThread({ commentsError });
   const { client, createTaskCalls } = makeClient(thread);
   currentClient = client;
@@ -651,14 +659,15 @@ test("cmdAdd: --issue whose thread has commentsError prints a terminal warning (
 
   await cmdAdd(["--issue", thread.item.htmlUrl, "--workdir", dir], flags({ json: false }));
 
-  expect(outputs.some((line) => line.includes("comments not fetched") && line.includes(commentsError))).toBe(true);
+  expect(outputs.some((line) => line.includes("comments partial") && line.includes(commentsError))).toBe(true);
   expect(createTaskCalls.length).toBe(1);
-  expect(createTaskCalls[0]!.prompt).toContain("not fetched");
+  expect(createTaskCalls[0]!.prompt).toContain("partial");
+  expect(createTaskCalls[0]!.prompt).not.toContain("not fetched");
   // Non-JSON mode never prints a `warnings` array.
   expect(jsonOutputs).toEqual([]);
 });
 
-test("cmdAdd: --issue whose thread has commentsError folds it into --json's warnings array, not the plain-text path", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue whose thread has commentsError folds it into --json's warnings array, not the plain-text path", async () => {
   reset();
   const commentsError = "the configured token was rejected";
   const thread = makeThread({ commentsError });
@@ -669,14 +678,29 @@ test("cmdAdd: --issue whose thread has commentsError folds it into --json's warn
   await cmdAdd(["--issue", thread.item.htmlUrl, "--workdir", dir], flags({ json: true }));
 
   expect(createTaskCalls.length).toBe(1);
-  expect(createTaskCalls[0]!.prompt).toContain("not fetched");
+  expect(createTaskCalls[0]!.prompt).toContain("partial");
+  expect(createTaskCalls[0]!.prompt).not.toContain("not fetched");
   expect(jsonOutputs.length).toBe(1);
   expect((jsonOutputs[0] as { warnings?: string[] }).warnings).toEqual([commentsError]);
   // The warning text is never separately printed to stdout in JSON mode.
   expect(outputs).toEqual([]);
 });
 
-test("cmdAdd: --issue infers taskType from the thread's labels when --type is omitted", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue with no loaded comments keeps the not-fetched warning", async () => {
+  reset();
+  const commentsError = "GitLab requires a token to read this (401)";
+  const thread = makeThread({ comments: [], commentsError });
+  const { client, createTaskCalls } = makeClient(thread);
+  currentClient = client;
+  const dir = "/tmp/acme-widgets";
+
+  await cmdAdd(["--issue", thread.item.htmlUrl, "--workdir", dir], flags({ json: false }));
+
+  expect(outputs.some((line) => line.includes("comments not fetched") && line.includes(commentsError))).toBe(true);
+  expect(createTaskCalls[0]!.prompt).toContain("not fetched");
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue infers taskType from the thread's labels when --type is omitted", async () => {
   reset();
   const thread = makeThread({
     item: makeItem({ labels: [{ name: "kind/defect", color: null }] }),
@@ -691,7 +715,7 @@ test("cmdAdd: --issue infers taskType from the thread's labels when --type is om
   expect(createTaskCalls[0]!.taskType).toBe("bug");
 });
 
-test("cmdAdd: --issue with an explicit --type keeps it, ignoring the thread's labels", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue with an explicit --type keeps it, ignoring the thread's labels", async () => {
   reset();
   const thread = makeThread({
     item: makeItem({ labels: [{ name: "bug", color: null }] }),
@@ -706,7 +730,7 @@ test("cmdAdd: --issue with an explicit --type keeps it, ignoring the thread's la
   expect(createTaskCalls[0]!.taskType).toBe("spike");
 });
 
-test("cmdAdd: --issue with an explicit --type \"\" still infers taskType from the thread's labels", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue with an explicit --type \"\" still infers taskType from the thread's labels", async () => {
   reset();
   const thread = makeThread({
     item: makeItem({ labels: [{ name: "bug", color: null }] }),
@@ -721,7 +745,7 @@ test("cmdAdd: --issue with an explicit --type \"\" still infers taskType from th
   expect(createTaskCalls[0]!.taskType).toBe("bug");
 });
 
-test("cmdAdd: --issue whose thread has unrelated (or no) labels falls back to the default task type", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue whose thread has unrelated (or no) labels falls back to the default task type", async () => {
   reset();
   const thread = makeThread({
     item: makeItem({ labels: [{ name: "good first issue", color: null }] }),
@@ -736,7 +760,7 @@ test("cmdAdd: --issue whose thread has unrelated (or no) labels falls back to th
   expect(createTaskCalls[0]!.taskType).toBe("task");
 });
 
-test("cmdAdd: --issue whose thread has no commentsError omits `warnings` from the --json result entirely", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --issue whose thread has no commentsError omits `warnings` from the --json result entirely", async () => {
   reset();
   const thread = makeThread();
   const { client } = makeClient(thread);
@@ -758,20 +782,20 @@ test("cmdAdd: --issue whose thread has no commentsError omits `warnings` from th
 // (its issue-derived title/prompt used to make `o.title && prompt` look
 // "complete" even in a real terminal session).
 
-test("chooseAddPath: --issue alone (not explicit) in a TTY without --json goes to the wizard", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("chooseAddPath: --issue alone (not explicit) in a TTY without --json goes to the wizard", () => {
   expect(chooseAddPath({ explicit: false, isTTY: true, json: false })).toBe("wizard");
 });
 
-test("chooseAddPath: explicit --title + --prompt goes non-interactive even in a TTY without --json", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("chooseAddPath: explicit --title + --prompt goes non-interactive even in a TTY without --json", () => {
   expect(chooseAddPath({ explicit: true, isTTY: true, json: false })).toBe("non-interactive");
 });
 
-test("chooseAddPath: non-TTY always goes non-interactive, explicit or not", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("chooseAddPath: non-TTY always goes non-interactive, explicit or not", () => {
   expect(chooseAddPath({ explicit: false, isTTY: false, json: false })).toBe("non-interactive");
   expect(chooseAddPath({ explicit: true, isTTY: false, json: false })).toBe("non-interactive");
 });
 
-test("chooseAddPath: --json always goes non-interactive, even in a TTY", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("chooseAddPath: --json always goes non-interactive, even in a TTY", () => {
   expect(chooseAddPath({ explicit: false, isTTY: true, json: true })).toBe("non-interactive");
 });
 
@@ -783,47 +807,47 @@ test("chooseAddPath: --json always goes non-interactive, even in a TTY", () => {
 // falls back to DEFAULT_MODEL instead of being re-offered as the
 // pre-selected default via mergeModelOptions' unlisted-row rule.
 
-test("resolveInitialModel: keeps a stored id that is still a curated row", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resolveInitialModel: keeps a stored id that is still a curated row", () => {
   expect(resolveInitialModel("gemini", "gemini-4-argon", [])).toBe("gemini-4-argon");
   expect(resolveInitialModel("gemini", "gemini-3.8-flash", [])).toBe("gemini-3.8-flash");
 });
 
-test("resolveInitialModel: a pruned gemini Flash id falls back to the default", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resolveInitialModel: a pruned gemini Flash id falls back to the default", () => {
   // gemini-3.7-flash / gemini-3.5-flash were pruned from the Gemini picker
   // (migration 066 rewrites the pref on disk too), so a stale one falls through.
   expect(resolveInitialModel("gemini", "gemini-3.7-flash", [])).toBe(DEFAULT_MODEL.gemini);
   expect(resolveInitialModel("gemini", "gemini-3.5-flash", [])).toBe(DEFAULT_MODEL.gemini);
 });
 
-test("resolveInitialModel: falls back to DEFAULT_MODEL when the stored id was retired from the catalog", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resolveInitialModel: falls back to DEFAULT_MODEL when the stored id was retired from the catalog", () => {
   expect(resolveInitialModel("gemini", "gemini-3-pro-preview", [])).toBe(DEFAULT_MODEL.gemini);
   expect(DEFAULT_MODEL.gemini).toBe("gemini-3.1-pro-preview");
 });
 
-test("resolveInitialModel: falls back to DEFAULT_MODEL when no pref is stored", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resolveInitialModel: falls back to DEFAULT_MODEL when no pref is stored", () => {
   expect(resolveInitialModel("gemini", undefined, [])).toBe(DEFAULT_MODEL.gemini);
   expect(resolveInitialModel("gemini", "", [])).toBe(DEFAULT_MODEL.gemini);
   expect(resolveInitialModel("codex", undefined, [])).toBe(DEFAULT_MODEL.codex);
   expect(resolveInitialModel("codex", "", [])).toBe(DEFAULT_MODEL.codex);
 });
 
-test("resolveInitialModel: keeps a discovered-only id (fx account catalogs carry ids the curated list doesn't)", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resolveInitialModel: keeps a discovered-only id (fx account catalogs carry ids the curated list doesn't)", () => {
   const discovered: DiscoveredModel[] = [{ id: "google/gemini-3.7-flash", label: "Gemini 3.7 Flash" }];
   expect(resolveInitialModel("fx", "google/gemini-3.7-flash", discovered)).toBe("google/gemini-3.7-flash");
 });
 
-test("resolveInitialModel: a suffixed cursor variant id is not a curated row, so it falls back to the default like the webview pickers do", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resolveInitialModel: a suffixed cursor variant id is not a curated row, so it falls back to the default like the webview pickers do", () => {
   expect(resolveInitialModel("cursor", "gemini-3.8-flash-high", [])).toBe(DEFAULT_MODEL.cursor);
 });
 
-test("resolveInitialModel: but the base cursor id is kept", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resolveInitialModel: but the base cursor id is kept", () => {
   expect(resolveInitialModel("cursor", "gemini-3.8-flash", [])).toBe("gemini-3.8-flash");
   // A covered variant of Argon is not a picker row; the bare id is.
   expect(resolveInitialModel("cursor", "gemini-4-argon-high", [])).toBe(DEFAULT_MODEL.cursor);
   expect(resolveInitialModel("cursor", "gemini-4-argon", [])).toBe("gemini-4-argon");
 });
 
-test("resolveInitialModel: codex/copilot — a built-in id their trusted catalog lacks is not a seed (it would be refused at start); no catalog or a logged-out one keeps it", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resolveInitialModel: codex/copilot — a built-in id their trusted catalog lacks is not a seed (it would be refused at start); no catalog or a logged-out one keeps it", () => {
   const codex: DiscoveredModel[] = [{ id: "gpt-6.1-sol" }, { id: "gpt-6.2-sol", cliDefault: true }];
   expect(resolveInitialModel("codex", "gpt-5.6-sol", codex)).toBe(DEFAULT_MODEL.codex);
   expect(DEFAULT_MODEL.codex).toBe("gpt-6.1-sol");
@@ -842,7 +866,7 @@ test("resolveInitialModel: codex/copilot — a built-in id their trusted catalog
   expect(resolveInitialModel("copilot", "auto", copilot)).toBe("auto");
 });
 
-test("resolveInitialModel: a logged-out harness's discovered catalog is not consulted (mirrors mergeModelOptions rule 7) — discovered-only pref falls back, curated pref survives", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resolveInitialModel: a logged-out harness's discovered catalog is not consulted (mirrors mergeModelOptions rule 7) — discovered-only pref falls back, curated pref survives", () => {
   const discovered: DiscoveredModel[] = [{ id: "google/gemini-3.7-flash", label: "Gemini 3.7 Flash" }];
   expect(resolveInitialModel("fx", "google/gemini-3.7-flash", discovered, false)).toBe(DEFAULT_MODEL.fx);
   expect(resolveInitialModel("fx", "google/gemini-3.7-flash", discovered, true)).toBe("google/gemini-3.7-flash");
@@ -862,19 +886,19 @@ test("resolveInitialModel: a logged-out harness's discovered catalog is not cons
 // the wave-2 reorder). `defaultNonInteractiveMode` seeds the gap; an
 // explicit `--mode` is always preserved untouched.
 
-test("defaultNonInteractiveMode: fx → yolo (AGENT_OPTIONS.fx.modes[0])", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("defaultNonInteractiveMode: fx → yolo (AGENT_OPTIONS.fx.modes[0])", () => {
   expect(defaultNonInteractiveMode("fx")).toBe("yolo");
   expect(AGENT_OPTIONS.fx.modes[0]?.id).toBe("yolo");
 });
 
-test("defaultNonInteractiveMode: codex/cursor/gemini/claude-code → auto (unchanged default)", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("defaultNonInteractiveMode: codex/cursor/gemini/claude-code → auto (unchanged default)", () => {
   expect(defaultNonInteractiveMode("codex")).toBe("auto");
   expect(defaultNonInteractiveMode("cursor")).toBe("auto");
   expect(defaultNonInteractiveMode("gemini")).toBe("auto");
   expect(defaultNonInteractiveMode("claude-code")).toBe("auto");
 });
 
-test("defaultNonInteractiveMode: an omitted or unrecognized --agent falls back to claude-code's modes, like the wizard's own harness-not-found fallback", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("defaultNonInteractiveMode: an omitted or unrecognized --agent falls back to claude-code's modes, like the wizard's own harness-not-found fallback", () => {
   expect(defaultNonInteractiveMode(undefined)).toBe(AGENT_OPTIONS["claude-code"].modes[0]?.id);
   expect(defaultNonInteractiveMode("")).toBe(AGENT_OPTIONS["claude-code"].modes[0]?.id);
   // A custom additional-account harness id (not a built-in AgentKind) isn't
@@ -883,7 +907,7 @@ test("defaultNonInteractiveMode: an omitted or unrecognized --agent falls back t
   expect(defaultNonInteractiveMode("fx-2")).toBe(AGENT_OPTIONS["claude-code"].modes[0]?.id);
 });
 
-test("cmdAdd: a scripted fx add with no --mode stores mode 'yolo' (Full access), not left unset", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: a scripted fx add with no --mode stores mode 'yolo' (Full access), not left unset", async () => {
   reset();
   const { client, createTaskCalls } = makePlainClient();
   currentClient = client;
@@ -903,7 +927,7 @@ test("cmdAdd: a scripted fx add with no --mode stores mode 'yolo' (Full access),
 // the null case to DEFAULT_EFFORT.fx ("auto"), not the CLI. This mirrors the
 // scripted-mode test above: baseInput leaves the field to the server default
 // rather than pre-resolving it client-side.
-test("cmdAdd: a scripted fx add with no --effort leaves effort undefined on the createTask payload (the daemon's createTask resolves the default, not the CLI)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: a scripted fx add with no --effort leaves effort undefined on the createTask payload (the daemon's createTask resolves the default, not the CLI)", async () => {
   reset();
   const { client, createTaskCalls } = makePlainClient();
   currentClient = client;
@@ -915,7 +939,7 @@ test("cmdAdd: a scripted fx add with no --effort leaves effort undefined on the 
   expect(createTaskCalls[0]!.effort).toBeUndefined();
 });
 
-test("cmdAdd: a scripted fx add with an explicit --effort forwards it verbatim on the createTask payload", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: a scripted fx add with an explicit --effort forwards it verbatim on the createTask payload", async () => {
   reset();
   const { client, createTaskCalls } = makePlainClient();
   currentClient = client;
@@ -933,13 +957,13 @@ test("cmdAdd: a scripted fx add with an explicit --effort forwards it verbatim o
 // block above — cmdAdd always runs with the mocked `isTTY: false`), so this
 // pins the data the picker would render for fx's default model instead of
 // driving the wizard itself.
-test("the interactive picker's effort data for zai/glm-5.3-flash (fx's DEFAULT_MODEL) is exactly Max / High / Low / Model default, in that order", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("the interactive picker's effort data for zai/glm-5.3-flash (fx's DEFAULT_MODEL) is exactly Max / High / Low / Model default, in that order", () => {
   const efforts = supportedEfforts("fx", "zai/glm-5.3-flash");
   expect(efforts.map((o) => o.id)).toEqual(["max", "high", "low", "auto"]);
   expect(efforts.map((o) => o.label)).toEqual(["Max thinking", "High", "Low", "Model default"]);
 });
 
-test("cmdAdd: a scripted codex add with no --mode stores mode 'auto', matching the picker default", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: a scripted codex add with no --mode stores mode 'auto', matching the picker default", async () => {
   reset();
   const { client, createTaskCalls } = makePlainClient();
   currentClient = client;
@@ -951,7 +975,7 @@ test("cmdAdd: a scripted codex add with no --mode stores mode 'auto', matching t
   expect(createTaskCalls[0]!.mode).toBe("auto");
 });
 
-test("cmdAdd: an explicit --mode is preserved verbatim, never overridden by the default seed", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: an explicit --mode is preserved verbatim, never overridden by the default seed", async () => {
   reset();
   const { client, createTaskCalls } = makePlainClient();
   currentClient = client;
@@ -962,7 +986,7 @@ test("cmdAdd: an explicit --mode is preserved verbatim, never overridden by the 
   expect(createTaskCalls[0]!.mode).toBe("ask");
 });
 
-test("cmdAdd: an add with no --agent at all defaults its mode via claude-code's modes[0] ('auto'), same as the wizard's fallback", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: an add with no --agent at all defaults its mode via claude-code's modes[0] ('auto'), same as the wizard's fallback", async () => {
   reset();
   const { client, createTaskCalls } = makePlainClient();
   currentClient = client;
@@ -977,19 +1001,19 @@ test("cmdAdd: an add with no --agent at all defaults its mode via claude-code's 
 // ── --speed / --fast / --no-fast (docs/plans/fx-0.0.14-and-cursor-updates.md
 // §3.1 "CLI alias") ───────────────────────────────────────────────────────
 
-describe("--speed", () => {
-  test("parseAdd: --speed takes each tier", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("--speed", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd: --speed takes each tier", () => {
     expect(parseAdd(["--speed", "off"]).speed).toBe("off");
     expect(parseAdd(["--speed", "fast"]).speed).toBe("fast");
     expect(parseAdd(["--speed", "ultrafast"]).speed).toBe("ultrafast");
   });
 
-  test("parseAdd: --fast is --speed fast and --no-fast is --speed off", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd: --fast is --speed fast and --no-fast is --speed off", () => {
     expect(parseAdd(["--fast"]).speed).toBe("fast");
     expect(parseAdd(["--no-fast"]).speed).toBe("off");
   });
 
-  test("parseAdd: the later of several speed flags wins", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd: the later of several speed flags wins", () => {
     expect(parseAdd(["--speed", "ultrafast", "--fast"]).speed).toBe("fast");
     expect(parseAdd(["--fast", "--speed", "ultrafast"]).speed).toBe("ultrafast");
     expect(parseAdd(["--fast", "--no-fast"]).speed).toBe("off");
@@ -997,20 +1021,20 @@ describe("--speed", () => {
     expect(parseAdd(["--speed", "fast", "--no-fast"]).speed).toBe("off");
   });
 
-  test("parseAdd: no speed flag leaves speed undefined", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd: no speed flag leaves speed undefined", () => {
     expect(parseAdd(["--title", "T", "--prompt", "P"]).speed).toBeUndefined();
   });
 
-  test("parseAdd: an unknown --speed tier is a usage error naming the tiers", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd: an unknown --speed tier is a usage error naming the tiers", () => {
     expect(() => parseAdd(["--speed", "turbo"])).toThrow("'--speed' must be one of off, fast, ultrafast (got 'turbo')");
   });
 
-  test("parseAdd: --speed with no value (or a flag as its value) is refused", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd: --speed with no value (or a flag as its value) is refused", () => {
     expect(() => parseAdd(["--speed"])).toThrow("'--speed' needs a value");
     expect(() => parseAdd(["--speed", "--fast"])).toThrow("'--speed' needs a value");
   });
 
-  test("cmdAdd: an invalid --speed fails before any request", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: an invalid --speed fails before any request", async () => {
     reset();
     const { client, createTaskCalls } = makePlainClient();
     currentClient = client;
@@ -1020,7 +1044,7 @@ describe("--speed", () => {
     expect(createTaskCalls).toEqual([]);
   });
 
-  test("cmdAdd: --speed ultrafast sends speed, never the legacy fast field", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --speed ultrafast sends speed, never the legacy fast field", async () => {
     reset();
     const { client, createTaskCalls } = makePlainClient();
     currentClient = client;
@@ -1032,7 +1056,7 @@ describe("--speed", () => {
     expect("fast" in createTaskCalls[0]!).toBe(false);
   });
 
-  test("cmdAdd: --fast sends speed fast and --no-fast sends speed off", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --fast sends speed fast and --no-fast sends speed off", async () => {
     reset();
     const { client, createTaskCalls } = makePlainClient();
     currentClient = client;
@@ -1044,7 +1068,7 @@ describe("--speed", () => {
     expect(createTaskCalls.some((c) => "fast" in c)).toBe(false);
   });
 
-  test("cmdAdd: the later speed flag is the one sent", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: the later speed flag is the one sent", async () => {
     reset();
     const { client, createTaskCalls } = makePlainClient();
     currentClient = client;
@@ -1054,7 +1078,7 @@ describe("--speed", () => {
     expect(createTaskCalls[0]!.speed).toBe("ultrafast");
   });
 
-  test("cmdAdd: no speed flag leaves speed to the server's default", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: no speed flag leaves speed to the server's default", async () => {
     reset();
     const { client, createTaskCalls } = makePlainClient();
     currentClient = client;
@@ -1067,12 +1091,12 @@ describe("--speed", () => {
   // The wizard's Speed step reads exactly this helper (cmdAdd itself always
   // runs with the mocked `isTTY: false`, so the step isn't driven here).
 
-  test("wizardSpeedChoices: a kind with nothing beyond off offers no step", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("wizardSpeedChoices: a kind with nothing beyond off offers no step", () => {
     expect(wizardSpeedChoices("claude-code", DEFAULT_MODEL["claude-code"], null, [])).toEqual([]);
     expect(wizardSpeedChoices("codex", DEFAULT_MODEL.codex, "high", [])).toEqual([]);
   });
 
-  test("wizardSpeedChoices: fx offers the tiers discovery flagged on the selected model row", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("wizardSpeedChoices: fx offers the tiers discovery flagged on the selected model row", () => {
     const rows = [
       { id: "vendor/model-a", label: "A", fast: true, ultrafast: true },
       { id: "vendor/model-b", label: "B", fast: true },
@@ -1089,7 +1113,7 @@ describe("--speed", () => {
     expect(wizardSpeedChoices("fx", "vendor/unknown", "auto", rows)).toEqual([]);
   });
 
-  test("wizardSpeedChoices: cursor offers Fast exactly when the model/effort pair has a Fast variant", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("wizardSpeedChoices: cursor offers Fast exactly when the model/effort pair has a Fast variant", () => {
     const fastCapable = AGENT_OPTIONS.cursor.models.find((m) =>
       [null, ...supportedEfforts("cursor", m.id).map((e) => e.id)].some((e) => cursorModelSupportsFast(m.id, e)),
     );
@@ -1105,7 +1129,7 @@ describe("--speed", () => {
     if (notCapable) expect(wizardSpeedChoices("cursor", notCapable.id, null, [])).toEqual([]);
   });
 
-  test("wizardSpeedChoices: rows carry the shared Off / Fast / Ultrafast labels", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("wizardSpeedChoices: rows carry the shared Off / Fast / Ultrafast labels", () => {
     const rows = [{ id: "vendor/model-a", label: "A", fast: true, ultrafast: true }];
     expect(wizardSpeedChoices("fx", "vendor/model-a", null, rows).map((o) => o.label)).toEqual([
       "Off",
@@ -1125,15 +1149,15 @@ describe("--speed", () => {
 // speed/maxMode entirely when a profile id is present; ref resolution goes
 // through the already-unit-tested `matchAgentProfileRef`.
 
-describe("--profile", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("--profile", () => {
   // ── parseAdd ───────────────────────────────────────────────────────────
 
-  test("parseAdd: --profile <ref> sets profile", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd: --profile <ref> sets profile", () => {
     const o = parseAdd(["--profile", "Reviewer"]);
     expect(o.profile).toBe("Reviewer");
   });
 
-  test("parseAdd: no --profile leaves profile undefined", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd: no --profile leaves profile undefined", () => {
     const o = parseAdd(["--title", "T", "--prompt", "P"]);
     expect(o.profile).toBeUndefined();
   });
@@ -1145,77 +1169,77 @@ describe("--profile", () => {
   // is needed to observe it — the promise rejects synchronously-caused
   // before any await that would need one.
 
-  test("cmdAdd: --profile combined with --agent throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile combined with --agent throws the usage error", async () => {
     reset();
     await expect(
       cmdAdd(["--profile", "Reviewer", "--agent", "codex"], flags()),
     ).rejects.toThrow(/--profile cannot be combined with --agent\/--model\/--mode\/--effort\/--speed\/--fast\/--max-mode/);
   });
 
-  test("cmdAdd: --profile combined with --model throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile combined with --model throws the usage error", async () => {
     reset();
     await expect(
       cmdAdd(["--profile", "Reviewer", "--model", "gpt-6-astra"], flags()),
     ).rejects.toThrow(/--profile cannot be combined/);
   });
 
-  test("cmdAdd: --profile combined with --mode throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile combined with --mode throws the usage error", async () => {
     reset();
     await expect(
       cmdAdd(["--profile", "Reviewer", "--mode", "auto"], flags()),
     ).rejects.toThrow(/--profile cannot be combined/);
   });
 
-  test("cmdAdd: --profile combined with --effort throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile combined with --effort throws the usage error", async () => {
     reset();
     await expect(
       cmdAdd(["--profile", "Reviewer", "--effort", "high"], flags()),
     ).rejects.toThrow(/--profile cannot be combined/);
   });
 
-  test("cmdAdd: --profile combined with --speed throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile combined with --speed throws the usage error", async () => {
     reset();
     await expect(cmdAdd(["--profile", "Reviewer", "--speed", "ultrafast"], flags())).rejects.toThrow(
       /--profile cannot be combined/,
     );
   });
 
-  test("cmdAdd: --profile combined with --speed off throws the usage error too", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile combined with --speed off throws the usage error too", async () => {
     reset();
     await expect(cmdAdd(["--profile", "Reviewer", "--speed", "off"], flags())).rejects.toThrow(
       /--profile cannot be combined/,
     );
   });
 
-  test("cmdAdd: --profile combined with --fast throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile combined with --fast throws the usage error", async () => {
     reset();
     await expect(cmdAdd(["--profile", "Reviewer", "--fast"], flags())).rejects.toThrow(
       /--profile cannot be combined/,
     );
   });
 
-  test("cmdAdd: --profile combined with --no-fast throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile combined with --no-fast throws the usage error", async () => {
     reset();
     await expect(cmdAdd(["--profile", "Reviewer", "--no-fast"], flags())).rejects.toThrow(
       /--profile cannot be combined/,
     );
   });
 
-  test("cmdAdd: --profile combined with --max-mode throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile combined with --max-mode throws the usage error", async () => {
     reset();
     await expect(cmdAdd(["--profile", "Reviewer", "--max-mode"], flags())).rejects.toThrow(
       /--profile cannot be combined/,
     );
   });
 
-  test("cmdAdd: --profile combined with --no-max-mode throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile combined with --no-max-mode throws the usage error", async () => {
     reset();
     await expect(cmdAdd(["--profile", "Reviewer", "--no-max-mode"], flags())).rejects.toThrow(
       /--profile cannot be combined/,
     );
   });
 
-  test("cmdAdd: --profile alone (no conflicting flags) passes the combo guard and proceeds to resolve it", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile alone (no conflicting flags) passes the combo guard and proceeds to resolve it", async () => {
     reset();
     const { client, createTaskCalls } = makeProfileClient([makeAgentProfile()]);
     currentClient = client;
@@ -1229,7 +1253,7 @@ describe("--profile", () => {
   // ── ref resolution (matchAgentProfileRef, already unit-tested elsewhere —
   // one integration-style assertion each for id and name is enough here) ──
 
-  test("cmdAdd: --profile resolves by exact id", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile resolves by exact id", async () => {
     reset();
     const profile = makeAgentProfile({ id: "abc-123", name: "Reviewer" });
     const { client, createTaskCalls } = makeProfileClient([profile]);
@@ -1241,7 +1265,7 @@ describe("--profile", () => {
     expect(createTaskCalls[0]!.agentProfileId).toBe("abc-123");
   });
 
-  test("cmdAdd: --profile resolves by case-insensitive, trimmed name", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile resolves by case-insensitive, trimmed name", async () => {
     reset();
     const profile = makeAgentProfile({ id: "abc-123", name: "Reviewer" });
     const { client, createTaskCalls } = makeProfileClient([profile]);
@@ -1253,7 +1277,7 @@ describe("--profile", () => {
     expect(createTaskCalls[0]!.agentProfileId).toBe("abc-123");
   });
 
-  test("cmdAdd: --profile with an unknown ref throws, never calling createTask", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile with an unknown ref throws, never calling createTask", async () => {
     reset();
     const { client, createTaskCalls } = makeProfileClient([makeAgentProfile({ name: "Reviewer" })]);
     currentClient = client;
@@ -1267,7 +1291,7 @@ describe("--profile", () => {
     expect(createTaskCalls).toEqual([]);
   });
 
-  test("cmdAdd: --profile with an ambiguous name throws, never calling createTask", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile with an ambiguous name throws, never calling createTask", async () => {
     reset();
     const { client, createTaskCalls } = makeProfileClient([
       makeAgentProfile({ id: "a", name: "Reviewer" }),
@@ -1284,7 +1308,7 @@ describe("--profile", () => {
   // ── baseInput's profile branch: agentProfileId replaces the whole manual
   // agent/model/mode/effort/speed/maxMode block ───────────────────────────
 
-  test("cmdAdd: a --profile task carries agentProfileId and omits agent/model/mode/effort/speed/maxMode entirely", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: a --profile task carries agentProfileId and omits agent/model/mode/effort/speed/maxMode entirely", async () => {
     reset();
     const { client, createTaskCalls } = makeProfileClient([makeAgentProfile({ id: "abc-123", name: "Reviewer" })]);
     currentClient = client;
@@ -1308,7 +1332,7 @@ describe("--profile", () => {
     expect(input.mode).toBeUndefined();
   });
 
-  test("cmdAdd: --profile still carries workdir/isolation/baseRef/taskType/references through baseInput normally", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile still carries workdir/isolation/baseRef/taskType/references through baseInput normally", async () => {
     reset();
     const { client, createTaskCalls } = makeProfileClient([makeAgentProfile({ id: "abc-123", name: "Reviewer" })]);
     currentClient = client;
@@ -1351,92 +1375,92 @@ describe("--profile", () => {
 // maxMode entirely when a pipeline id is present; ref resolution goes
 // through the already-unit-tested `matchPipelineRef`.
 
-describe("--pipeline", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("--pipeline", () => {
   // ── parseAdd ───────────────────────────────────────────────────────────
 
-  test("parseAdd: --pipeline <ref> sets pipeline", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd: --pipeline <ref> sets pipeline", () => {
     const o = parseAdd(["--pipeline", "Bug fix flow"]);
     expect(o.pipeline).toBe("Bug fix flow");
   });
 
-  test("parseAdd: no --pipeline leaves pipeline undefined", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd: no --pipeline leaves pipeline undefined", () => {
     const o = parseAdd(["--title", "T", "--prompt", "P"]);
     expect(o.pipeline).toBeUndefined();
   });
 
   // ── assertPipelineFlagCombo, exercised through cmdAdd's thrown usage error ──
 
-  test("cmdAdd: --pipeline combined with --profile throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --pipeline combined with --profile throws the usage error", async () => {
     reset();
     await expect(
       cmdAdd(["--pipeline", "Bug fix flow", "--profile", "Reviewer"], flags()),
     ).rejects.toThrow(/--pipeline cannot be combined with --profile\/--agent\/--model\/--mode\/--effort\/--speed\/--fast\/--max-mode/);
   });
 
-  test("cmdAdd: --pipeline combined with --agent throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --pipeline combined with --agent throws the usage error", async () => {
     reset();
     await expect(
       cmdAdd(["--pipeline", "Bug fix flow", "--agent", "codex"], flags()),
     ).rejects.toThrow(/--pipeline cannot be combined/);
   });
 
-  test("cmdAdd: --pipeline combined with --model throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --pipeline combined with --model throws the usage error", async () => {
     reset();
     await expect(
       cmdAdd(["--pipeline", "Bug fix flow", "--model", "gpt-6-astra"], flags()),
     ).rejects.toThrow(/--pipeline cannot be combined/);
   });
 
-  test("cmdAdd: --pipeline combined with --mode throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --pipeline combined with --mode throws the usage error", async () => {
     reset();
     await expect(
       cmdAdd(["--pipeline", "Bug fix flow", "--mode", "auto"], flags()),
     ).rejects.toThrow(/--pipeline cannot be combined/);
   });
 
-  test("cmdAdd: --pipeline combined with --effort throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --pipeline combined with --effort throws the usage error", async () => {
     reset();
     await expect(
       cmdAdd(["--pipeline", "Bug fix flow", "--effort", "high"], flags()),
     ).rejects.toThrow(/--pipeline cannot be combined/);
   });
 
-  test("cmdAdd: --pipeline combined with --speed throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --pipeline combined with --speed throws the usage error", async () => {
     reset();
     await expect(cmdAdd(["--pipeline", "Bug fix flow", "--speed", "fast"], flags())).rejects.toThrow(
       /--pipeline cannot be combined/,
     );
   });
 
-  test("cmdAdd: --pipeline combined with --fast throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --pipeline combined with --fast throws the usage error", async () => {
     reset();
     await expect(cmdAdd(["--pipeline", "Bug fix flow", "--fast"], flags())).rejects.toThrow(
       /--pipeline cannot be combined/,
     );
   });
 
-  test("cmdAdd: --pipeline combined with --no-fast throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --pipeline combined with --no-fast throws the usage error", async () => {
     reset();
     await expect(cmdAdd(["--pipeline", "Bug fix flow", "--no-fast"], flags())).rejects.toThrow(
       /--pipeline cannot be combined/,
     );
   });
 
-  test("cmdAdd: --pipeline combined with --max-mode throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --pipeline combined with --max-mode throws the usage error", async () => {
     reset();
     await expect(cmdAdd(["--pipeline", "Bug fix flow", "--max-mode"], flags())).rejects.toThrow(
       /--pipeline cannot be combined/,
     );
   });
 
-  test("cmdAdd: --pipeline combined with --no-max-mode throws the usage error", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --pipeline combined with --no-max-mode throws the usage error", async () => {
     reset();
     await expect(cmdAdd(["--pipeline", "Bug fix flow", "--no-max-mode"], flags())).rejects.toThrow(
       /--pipeline cannot be combined/,
     );
   });
 
-  test("cmdAdd: --pipeline alone (no conflicting flags) passes the combo guard and proceeds to resolve it", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --pipeline alone (no conflicting flags) passes the combo guard and proceeds to resolve it", async () => {
     reset();
     const { client, createTaskCalls } = makePipelineClient([makePipeline()]);
     currentClient = client;
@@ -1450,7 +1474,7 @@ describe("--pipeline", () => {
   // ── ref resolution (matchPipelineRef, already unit-tested elsewhere — one
   // integration-style assertion each for id and name is enough here) ──────
 
-  test("cmdAdd: --pipeline resolves by exact id", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --pipeline resolves by exact id", async () => {
     reset();
     const pipeline = makePipeline({ id: "abc-123", name: "Bug fix flow" });
     const { client, createTaskCalls } = makePipelineClient([pipeline]);
@@ -1462,7 +1486,7 @@ describe("--pipeline", () => {
     expect(createTaskCalls[0]!.pipelineId).toBe("abc-123");
   });
 
-  test("cmdAdd: --pipeline resolves by case-insensitive, trimmed name", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --pipeline resolves by case-insensitive, trimmed name", async () => {
     reset();
     const pipeline = makePipeline({ id: "abc-123", name: "Bug fix flow" });
     const { client, createTaskCalls } = makePipelineClient([pipeline]);
@@ -1474,7 +1498,7 @@ describe("--pipeline", () => {
     expect(createTaskCalls[0]!.pipelineId).toBe("abc-123");
   });
 
-  test("cmdAdd: --pipeline with an unknown ref throws, never calling createTask", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --pipeline with an unknown ref throws, never calling createTask", async () => {
     reset();
     const { client, createTaskCalls } = makePipelineClient([makePipeline({ name: "Bug fix flow" })]);
     currentClient = client;
@@ -1486,7 +1510,7 @@ describe("--pipeline", () => {
     expect(createTaskCalls.length).toBe(0);
   });
 
-  test("cmdAdd: --pipeline with an ambiguous name throws, never calling createTask", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --pipeline with an ambiguous name throws, never calling createTask", async () => {
     reset();
     const { client, createTaskCalls } = makePipelineClient([
       makePipeline({ id: "a", name: "Bug fix flow" }),
@@ -1504,7 +1528,7 @@ describe("--pipeline", () => {
   // ── baseInput's pipeline branch: pipelineId replaces the whole manual
   // agent/model/mode/effort/speed/maxMode AND agentProfileId block ────────
 
-  test("cmdAdd: a --pipeline task carries pipelineId and omits agentProfileId/agent/model/mode/effort/speed/maxMode entirely", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: a --pipeline task carries pipelineId and omits agentProfileId/agent/model/mode/effort/speed/maxMode entirely", async () => {
     reset();
     const { client, createTaskCalls } = makePipelineClient([makePipeline({ id: "abc-123", name: "Bug fix flow" })]);
     currentClient = client;
@@ -1527,7 +1551,7 @@ describe("--pipeline", () => {
     expect(input.mode).toBeUndefined();
   });
 
-  test("cmdAdd: --pipeline still carries workdir/isolation/baseRef/taskType/references through baseInput normally", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --pipeline still carries workdir/isolation/baseRef/taskType/references through baseInput normally", async () => {
     reset();
     const { client, createTaskCalls } = makePipelineClient([makePipeline({ id: "abc-123", name: "Bug fix flow" })]);
     currentClient = client;
@@ -1559,7 +1583,7 @@ describe("--pipeline", () => {
   });
 });
 
-describe("--opencode-server (retired: accepted, warned about, never sent)", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("--opencode-server (retired: accepted, warned about, never sent)", () => {
   const NOTICE = "--opencode-server is no longer used: OpenCode 2 tasks run on an agetor-managed server";
 
   /** Run `fn` with stderr captured, restoring the real writer afterwards. */
@@ -1577,7 +1601,7 @@ describe("--opencode-server (retired: accepted, warned about, never sent)", () =
     }
   }
 
-  test("parseAdd: still validates the value, refusing anything but shared | standalone", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd: still validates the value, refusing anything but shared | standalone", () => {
     expect(parseAdd(["--opencode-server", "shared"]).opencodeServerIgnored).toBe(true);
     expect(parseAdd(["--opencode-server", "standalone"]).opencodeServerIgnored).toBe(true);
     expect(parseAdd(["--title", "T"]).opencodeServerIgnored).toBeUndefined();
@@ -1589,7 +1613,7 @@ describe("--opencode-server (retired: accepted, warned about, never sent)", () =
     expect(() => parseAdd(["--opencode-server", "x\u001b[2J"])).toThrow("(got 'x\\u001b[2J')");
   });
 
-  test("cmdAdd: the flag is NOT sent on the create payload, and one stderr line says why", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: the flag is NOT sent on the create payload, and one stderr line says why", async () => {
     reset();
     const { client, createTaskCalls } = makePlainClient();
     currentClient = client;
@@ -1602,7 +1626,7 @@ describe("--opencode-server (retired: accepted, warned about, never sent)", () =
     expect(stderr.split("\n").filter((l) => l.includes(NOTICE)).length).toBe(1);
   });
 
-  test("cmdAdd: no flag, no warning", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: no flag, no warning", async () => {
     reset();
     const { client } = makePlainClient();
     currentClient = client;
@@ -1612,7 +1636,7 @@ describe("--opencode-server (retired: accepted, warned about, never sent)", () =
     expect(stderr).not.toContain("no longer used");
   });
 
-  test("cmdAdd: an invalid --opencode-server still fails before any request", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: an invalid --opencode-server still fails before any request", async () => {
     reset();
     const { client, createTaskCalls } = makePlainClient();
     currentClient = client;
@@ -1622,7 +1646,7 @@ describe("--opencode-server (retired: accepted, warned about, never sent)", () =
     expect(createTaskCalls).toEqual([]);
   });
 
-  test("cmdAdd: --profile with --opencode-server is no longer a usage error (the flag does nothing)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --profile with --opencode-server is no longer a usage error (the flag does nothing)", async () => {
     reset();
     const { client, createTaskCalls } = makeProfileClient([makeAgentProfile()]);
     currentClient = client;
@@ -1639,13 +1663,13 @@ describe("--opencode-server (retired: accepted, warned about, never sent)", () =
     );
   });
 
-  test("the add wizard has no OpenCode server step", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("the add wizard has no OpenCode server step", () => {
     expect(addModule).not.toHaveProperty("wizardOpencodeServerChoices");
   });
 });
 
-describe("opencode ask mode", () => {
-  test("parseAdd takes --mode ask and cmdAdd sends it to the core verbatim", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("opencode ask mode", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd takes --mode ask and cmdAdd sends it to the core verbatim", async () => {
     expect(parseAdd(["--agent", "opencode", "--mode", "ask"])).toMatchObject({ agent: "opencode", mode: "ask" });
     reset();
     const { client, createTaskCalls } = makePlainClient();
@@ -1654,23 +1678,23 @@ describe("opencode ask mode", () => {
     expect(createTaskCalls[0]).toMatchObject({ agent: "opencode", mode: "ask" });
   });
 
-  test("the wizard's Mode step (AGENT_OPTIONS) offers ask for opencode", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("the wizard's Mode step (AGENT_OPTIONS) offers ask for opencode", () => {
     expect(AGENT_OPTIONS.opencode.modes.map((m) => m.id)).toContain("ask");
   });
 });
 
 // ── --repo (multi-repository, issue #291) ────────────────────────────────
 
-test("parseAdd: --repo is repeatable and splits an optional =ref", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd: --repo is repeatable and splits an optional =ref", () => {
   const o = parseAdd(["--title", "T", "--prompt", "P", "--repo", "/a", "--repo", "/b=main"]);
   expect(o.repos).toEqual([{ path: "/a" }, { path: "/b", baseRef: "main" }]);
 });
 
-test("parseAdd: no --repo leaves the list empty", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("parseAdd: no --repo leaves the list empty", () => {
   expect(parseAdd(["--title", "T", "--prompt", "P"]).repos).toEqual([]);
 });
 
-test("parseRepoSpec: an existing path containing '=' is not split into a different repo", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("parseRepoSpec: an existing path containing '=' is not split into a different repo", () => {
   // A real directory name may contain '='. Splitting on the last one silently
   // targeted the parent path (or a sibling) with a bogus base ref.
   const dir = mkdtempSync(path.join(tmpdir(), "agetor-repo="));
@@ -1683,7 +1707,7 @@ test("parseRepoSpec: an existing path containing '=' is not split into a differe
   }
 });
 
-test("parseRepoSpec: a non-existent <path>=<ref> still splits, and a bare path stays whole", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("parseRepoSpec: a non-existent <path>=<ref> still splits, and a bare path stays whole", () => {
   expect(parseRepoSpec("/definitely/missing/app=main")).toEqual({
     path: "/definitely/missing/app",
     baseRef: "main",
@@ -1693,7 +1717,7 @@ test("parseRepoSpec: a non-existent <path>=<ref> still splits, and a bare path s
   expect(parseRepoSpec("/definitely/missing/app=")).toEqual({ path: "/definitely/missing/app" });
 });
 
-test("cmdAdd: --repo sends repositories and forces worktree isolation", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --repo sends repositories and forces worktree isolation", async () => {
   const { client, createTaskCalls } = makePlainClient();
   currentClient = client;
   await cmdAdd(
@@ -1710,7 +1734,7 @@ test("cmdAdd: --repo sends repositories and forces worktree isolation", async ()
   expect(input.workdir).toBe("/tmp/frontend");
 });
 
-test("cmdAdd: --workdir alongside --repo is the first repository, not silently dropped (review S16)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --workdir alongside --repo is the first repository, not silently dropped (review S16)", async () => {
   // `--workdir A --repo B` used to send only B: A vanished without a word.
   const { client, createTaskCalls } = makePlainClient();
   currentClient = client;
@@ -1725,7 +1749,7 @@ test("cmdAdd: --workdir alongside --repo is the first repository, not silently d
   expect(input.isolation).toBe("worktree");
 });
 
-test("normalizeRepoSelection: --workdir leads, duplicates collapse, a duplicate's ref fills the kept entry", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("normalizeRepoSelection: --workdir leads, duplicates collapse, a duplicate's ref fills the kept entry", () => {
   expect(normalizeRepoSelection(undefined, [])).toEqual([]);
   // No --repo: --workdir keeps its single-repository meaning.
   expect(normalizeRepoSelection("/w", [])).toEqual([]);
@@ -1736,7 +1760,7 @@ test("normalizeRepoSelection: --workdir leads, duplicates collapse, a duplicate'
   ]);
 });
 
-test("cmdAdd: one --repo is sent as an ordinary single-repository task (review S14)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: one --repo is sent as an ordinary single-repository task (review S14)", async () => {
   // A one-entry `repositories` made the server validate the path as a git
   // repo, refusing the plain folder `--isolation none` has always accepted.
   const { client, createTaskCalls } = makePlainClient();
@@ -1763,7 +1787,7 @@ test("cmdAdd: one --repo is sent as an ordinary single-repository task (review S
   expect(createTaskCalls[0]!.baseRef).toBe("main");
 });
 
-test("cmdAdd: --isolation none with two repositories is a usage error, never a silent override (review S15)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: --isolation none with two repositories is a usage error, never a silent override (review S15)", async () => {
   const { client, createTaskCalls } = makePlainClient();
   currentClient = client;
   await expect(
@@ -1775,7 +1799,7 @@ test("cmdAdd: --isolation none with two repositories is a usage error, never a s
   expect(createTaskCalls).toHaveLength(0);
 });
 
-test("cmdAdd: an older core that ignores repositories fails loudly and does not start the task (review S18)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: an older core that ignores repositories fails loudly and does not start the task (review S18)", async () => {
   const createTaskCalls: CreateTaskInput[] = [];
   const startTaskCalls: string[] = [];
   currentClient = {
@@ -1796,7 +1820,7 @@ test("cmdAdd: an older core that ignores repositories fails loudly and does not 
   expect(startTaskCalls).toEqual([]);
 });
 
-test("cmdAdd: selections the core collapsed to one git root get a note, not an error (review S18)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: selections the core collapsed to one git root get a note, not an error (review S18)", async () => {
   outputs.length = 0;
   currentClient = {
     createTask: async (input: CreateTaskInput) => createdTask("collapsed-task", input, 1),
@@ -1805,7 +1829,7 @@ test("cmdAdd: selections the core collapsed to one git root get a note, not an e
   expect(outputs.some((l) => l.includes("created as a single-repository task"))).toBe(true);
 });
 
-test("repositorySetOutcome: only a missing field on a 2+ request means an old core", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("repositorySetOutcome: only a missing field on a 2+ request means an old core", () => {
   const two = { repositories: [{ path: "/a" }, { path: "/b" }] };
   expect(repositorySetOutcome({}, {})).toBe("ok");
   expect(repositorySetOutcome(two, {})).toBe("core-too-old");
@@ -1813,7 +1837,7 @@ test("repositorySetOutcome: only a missing field on a 2+ request means an old co
   expect(repositorySetOutcome(two, { repositories: [{} as never, {} as never] })).toBe("ok");
 });
 
-test("collapsedRepositoriesNote follows the core's multiRepo verdict, not the kept count (round 15)", () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("collapsedRepositoriesNote follows the core's multiRepo verdict, not the kept count (round 15)", () => {
   const three = { repositories: [{ path: "/a" }, { path: "/b" }, { path: "/c" }] };
   const one = [{ path: "/a", name: "a" } as never];
   // The core kept one entry but made it a multi task: not "single-repository".
@@ -1871,13 +1895,13 @@ function resetWizardScript(answers: ClackAnswer[]): void {
   clackCalls.length = 0;
 }
 
-describe("add wizard multi-repository (issue #291)", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("add wizard multi-repository (issue #291)", () => {
   const projects = [
     { path: "/src/frontend", name: "frontend" },
     { path: "/src/backend", name: "backend" },
   ];
 
-  test("multi-select sends every repository, per-repo base refs, and forces worktree isolation", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("multi-select sends every repository, per-repo base refs, and forces worktree isolation", async () => {
     const { client } = makeWizardClient(projects);
     resetWizardScript([
       { kind: "text", value: "Multi wizard" },
@@ -1907,7 +1931,7 @@ describe("add wizard multi-repository (issue #291)", () => {
     expect(input!.workdir).toBe("/src/frontend");
   });
 
-  test("a single selection keeps the single-repository wire shape (no forced isolation)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a single selection keeps the single-repository wire shape (no forced isolation)", async () => {
     const { client } = makeWizardClient(projects);
     resetWizardScript([
       { kind: "text", value: "Single wizard" },
@@ -1925,7 +1949,7 @@ describe("add wizard multi-repository (issue #291)", () => {
     expect(input!.workdir).toBe("/src/backend");
   });
 
-  test("--repo skips the picker and uses the flags' set", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("--repo skips the picker and uses the flags' set", async () => {
     const { client } = makeWizardClient(projects);
     resetWizardScript([
       { kind: "text", value: "Flagged wizard" },
@@ -1948,7 +1972,7 @@ describe("add wizard multi-repository (issue #291)", () => {
     expect(input!.workdir).toBe("/src/frontend");
   });
 
-  test("the per-repository base prompt names the --base-ref default, not HEAD (review N5)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("the per-repository base prompt names the --base-ref default, not HEAD (review N5)", async () => {
     const { client } = makeWizardClient(projects);
     resetWizardScript([
       { kind: "text", value: "Multi wizard" },
@@ -1967,7 +1991,7 @@ describe("add wizard multi-repository (issue #291)", () => {
     expect(input!.repositories).toEqual([{ path: "/src/frontend" }, { path: "/src/backend" }]);
   });
 
-  test("without --base-ref the per-repository base prompt still says HEAD", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("without --base-ref the per-repository base prompt still says HEAD", async () => {
     const { client } = makeWizardClient(projects);
     resetWizardScript([
       { kind: "text", value: "Multi wizard" },
@@ -1982,7 +2006,7 @@ describe("add wizard multi-repository (issue #291)", () => {
     expect(basePrompts.map((c) => c.options)).toEqual(["default (HEAD)", "default (HEAD)"]);
   });
 
-  test("picking two repositories under --isolation none is refused before the base prompts (review S15)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("picking two repositories under --isolation none is refused before the base prompts (review S15)", async () => {
     const { client } = makeWizardClient(projects);
     resetWizardScript([
       { kind: "text", value: "Multi wizard" },
@@ -1994,7 +2018,7 @@ describe("add wizard multi-repository (issue #291)", () => {
     ).rejects.toThrow("--isolation none cannot be used with two or more repositories");
   });
 
-  test("an --issue matched against cwd keeps that repository first and can add more (review N5)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("an --issue matched against cwd keeps that repository first and can add more (review N5)", async () => {
     const issueDir = "/src/widgets";
     const { client } = makeWizardClient([{ path: issueDir, name: "widgets" }, ...projects]);
     resetWizardScript([
@@ -2017,7 +2041,7 @@ describe("add wizard multi-repository (issue #291)", () => {
     expect(input!.isolation).toBe("worktree");
   });
 
-  test("an --issue wizard that adds nothing stays an ordinary single-repository task", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("an --issue wizard that adds nothing stays an ordinary single-repository task", async () => {
     const issueDir = "/src/widgets";
     const { client } = makeWizardClient([{ path: issueDir, name: "widgets" }, ...projects]);
     resetWizardScript([
@@ -2031,7 +2055,7 @@ describe("add wizard multi-repository (issue #291)", () => {
     expect(input!.workdir).toBe(issueDir);
   });
 
-  test("an --issue matched against an explicit --workdir skips the picker", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("an --issue matched against an explicit --workdir skips the picker", async () => {
     const issueDir = "/src/widgets";
     const { client } = makeWizardClient([{ path: issueDir, name: "widgets" }, ...projects]);
     resetWizardScript([{ kind: "confirm", value: false }]);
@@ -2045,7 +2069,7 @@ describe("add wizard multi-repository (issue #291)", () => {
 
 // ── dynamic model catalog: the wizard offers what the CLI's catalog lists ──────
 
-describe("add wizard — models, efforts and Speed the CLI's own catalog reports", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("add wizard — models, efforts and Speed the CLI's own catalog reports", () => {
   const catalog: Record<string, DiscoveredModel[]> = {
     "claude-code": [
       { id: "opus-6", label: "Opus 6", efforts: ["low", "turbo", "max"], fast: true },
@@ -2060,7 +2084,7 @@ describe("add wizard — models, efforts and Speed the CLI's own catalog reports
     return { client, createTaskCalls };
   }
 
-  test("a model only the CLI lists leads the Model picker, its own effort ladder (with the unknown level) follows, and Speed is offered", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a model only the CLI lists leads the Model picker, its own effort ladder (with the unknown level) follows, and Speed is offered", async () => {
     const { client } = clientWith(catalog);
     resetWizardScript([
       { kind: "text", value: "T" },
@@ -2083,7 +2107,7 @@ describe("add wizard — models, efforts and Speed the CLI's own catalog reports
     expect(input).toMatchObject({ model: "opus-6", effort: "turbo", speed: "fast" });
   });
 
-  test("a hostile CLI label is escaped before it reaches the picker", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a hostile CLI label is escaped before it reaches the picker", async () => {
     const hostile: Record<string, DiscoveredModel[]> = {
       "claude-code": [{ id: "opus-6", label: "Opus\u001b[31m 6", description: "evil\u001b]0;pwned\u0007", efforts: ["high"] }],
     };
@@ -2103,7 +2127,7 @@ describe("add wizard — models, efforts and Speed the CLI's own catalog reports
     expect(JSON.stringify(row)).not.toContain("\u0007");
   });
 
-  test("codex: the Speed step appears from the discovered tier flag, and the CLI's default model is the picker's seed when the owner's pick is missing", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("codex: the Speed step appears from the discovered tier flag, and the CLI's default model is the picker's seed when the owner's pick is missing", async () => {
     const { client } = clientWith(catalog);
     (client as unknown as { listHarnesses: () => Promise<unknown> }).listHarnesses = async () => ({
       harnesses: [{ id: "codex", kind: "codex", label: "Codex", isBuiltin: true, home: null, bin: null, env: {}, enabled: true }],
@@ -2134,7 +2158,7 @@ describe("add wizard — models, efforts and Speed the CLI's own catalog reports
     });
   }
 
-  test("codex: a remembered built-in model the trusted catalog lacks is not offered, and the Model picker starts on the default", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("codex: a remembered built-in model the trusted catalog lacks is not offered, and the Model picker starts on the default", async () => {
     const { client } = clientWith({
       codex: [
         { id: "gpt-6.1-sol", label: "GPT-6.1 Sol", efforts: ["low", "high"] },
@@ -2158,7 +2182,7 @@ describe("add wizard — models, efforts and Speed the CLI's own catalog reports
     expect(ids).not.toContain("gpt-5.6-sol");
   });
 
-  test("codex: with no catalog yet, a remembered built-in model still seeds the Model picker", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("codex: with no catalog yet, a remembered built-in model still seeds the Model picker", async () => {
     const { client } = clientWith({});
     rememberCodexModel(client, "gpt-5.6-sol");
     resetWizardScript([
@@ -2176,7 +2200,7 @@ describe("add wizard — models, efforts and Speed the CLI's own catalog reports
     expect(input).toMatchObject({ model: "gpt-5.6-sol" });
   });
 
-  test("non-interactive: --model opus-6 and an unknown --effort are accepted verbatim", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("non-interactive: --model opus-6 and an unknown --effort are accepted verbatim", async () => {
     reset();
     const { client, createTaskCalls } = makePlainClient();
     currentClient = client;
@@ -2184,7 +2208,7 @@ describe("add wizard — models, efforts and Speed the CLI's own catalog reports
     expect(createTaskCalls[0]).toMatchObject({ model: "opus-6", effort: "turbo" });
   });
 
-  test("wizardSpeedChoices: claude and codex offer Fast only for a model whose row says so", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("wizardSpeedChoices: claude and codex offer Fast only for a model whose row says so", () => {
     const rows = [
       { id: "a", label: "A", fast: true },
       { id: "b", label: "B" },
@@ -2192,5 +2216,141 @@ describe("add wizard — models, efforts and Speed the CLI's own catalog reports
     expect(wizardSpeedChoices("claude-code", "a", "high", rows).map((o) => o.id)).toEqual(["off", "fast"]);
     expect(wizardSpeedChoices("claude-code", "b", "high", rows)).toEqual([]);
     expect(wizardSpeedChoices("codex", "a", "high", rows).map((o) => o.id)).toEqual(["off", "fast"]);
+  });
+});
+
+describe.skipIf(AGETOR_WINDOWS_SKIP)("add antigravity: the default mode follows the account's sign-in class", () => {
+  type SignIn = "google-account" | "api-key" | "enterprise";
+
+  /** An Antigravity harness the way the core serializes it to the CLI: env VALUES redacted, class derived. */
+  function antigravityRow(signIn: SignIn, id = "antigravity"): Harness {
+    const env: Record<string, string> =
+      signIn === "api-key" ? { GEMINI_API_KEY: "••••" } : signIn === "enterprise" ? { AGY_ADC_AUTH: "••••" } : {};
+    return {
+      id, kind: "antigravity", label: "Antigravity", isBuiltin: id === "antigravity",
+      home: signIn === "google-account" ? null : "/h", bin: null, env, enabled: true, antigravitySignIn: signIn,
+    } as unknown as Harness;
+  }
+
+  // `lastMode:antigravity` is shared by every account of the kind, so the
+  // stored pick must not become another account's default.
+  const classDefaults: Array<{ signIn: SignIn; expected: string; remembered: string }> = [
+    { signIn: "google-account", expected: "auto", remembered: "plan" },
+    { signIn: "api-key", expected: "yolo", remembered: "auto" },
+    { signIn: "enterprise", expected: "yolo", remembered: "auto" },
+  ];
+  for (const { signIn, expected, remembered } of classDefaults) {
+    test.skipIf(AGETOR_WINDOWS_SKIP)(`antigravity (${signIn}): the Mode picker offers all five modes with the account's class default '${expected}' preselected`, async () => {
+      const { client, createTaskCalls } = makeWizardClient([{ path: "/src/backend", name: "backend" }]);
+      Object.assign(client, {
+        listHarnesses: async () => ({ harnesses: [antigravityRow(signIn)], statuses: [] }),
+        getPreferences: async () => ({ "lastMode:antigravity": remembered }),
+      });
+      resetWizardScript([
+        { kind: "text", value: "T" },
+        { kind: "text", value: "P" },
+        { kind: "select", value: "gemini-4-neon" },
+        { kind: "select", value: expected }, // Mode
+        { kind: "select", value: "high" },
+        { kind: "multiselect", value: ["/src/backend"] },
+        { kind: "confirm", value: false },
+      ]);
+      const input = await wizard(client, parseAdd(["--agent", "antigravity"]), undefined);
+      const mode = clackCalls.find((c) => c.kind === "select" && c.message === "Mode")!;
+      expect((mode.options as Array<{ value: string }>).map((o) => o.value).sort()).toEqual(
+        ["ask", "askAll", "auto", "plan", "yolo"],
+      );
+      expect(mode.initialValue).toBe(expected);
+      expect(input).toMatchObject({ agent: "antigravity", mode: expected });
+      // The wizard returns the input; `cmdAdd` sends it.
+      expect(createTaskCalls).toEqual([]);
+    });
+  }
+
+  /** A client for the scripted path: `getHarness` answers from `rows`, 404 otherwise. */
+  function scriptedClient(rows: Harness[], getHarnessError?: Error) {
+    const createTaskCalls: CreateTaskInput[] = [];
+    const startTaskCalls: string[] = [];
+    const getHarnessCalls: string[] = [];
+    const client = {
+      getHarness: async (id: string) => {
+        getHarnessCalls.push(id);
+        if (getHarnessError) throw getHarnessError;
+        const row = rows.find((h) => h.id === id);
+        if (!row) throw new ApiError(404, { error: "not found" }, "not found");
+        return row;
+      },
+      createTask: async (input: CreateTaskInput) => {
+        createTaskCalls.push(input);
+        return createdTask("agy-task-id", input);
+      },
+      startTask: async (id: string) => {
+        startTaskCalls.push(id);
+        return { runId: "run-1" };
+      },
+    } as unknown as AgetorClient;
+    return { client, createTaskCalls, startTaskCalls, getHarnessCalls };
+  }
+
+  const scripted = (agent: string, ...extra: string[]) =>
+    cmdAdd(["--title", "T", "--prompt", "P", "--agent", agent, ...extra], flags());
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: `--agent antigravity --start` creates in ready with the Google default and starts the task, with no local refusal", async () => {
+    reset();
+    const { client, createTaskCalls, startTaskCalls, getHarnessCalls } = scriptedClient([]);
+    currentClient = client;
+
+    await scripted("antigravity", "--start");
+
+    expect(createTaskCalls).toHaveLength(1);
+    expect(createTaskCalls[0]).toMatchObject({ agent: "antigravity", mode: "auto", column: "ready" });
+    expect(startTaskCalls).toEqual(["agy-task-id"]);
+    expect(outputs.join("\n")).toContain("▸ started");
+    // The built-in row's id is its kind: nothing to look up.
+    expect(getHarnessCalls).toEqual([]);
+  });
+
+  for (const { signIn, expected } of classDefaults) {
+    test.skipIf(AGETOR_WINDOWS_SKIP)(`cmdAdd: a scripted add on a second antigravity account (${signIn}) with no --mode stores '${expected}'`, async () => {
+      reset();
+      const { client, createTaskCalls, getHarnessCalls } = scriptedClient([antigravityRow(signIn, "agy-second")]);
+      currentClient = client;
+
+      await scripted("agy-second");
+
+      expect(getHarnessCalls).toEqual(["agy-second"]);
+      expect(createTaskCalls).toHaveLength(1);
+      expect(createTaskCalls[0]).toMatchObject({ agent: "agy-second", mode: expected });
+    });
+  }
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: an explicit --mode on a second antigravity account is sent as is, without reading the harness", async () => {
+    reset();
+    const { client, createTaskCalls, getHarnessCalls } = scriptedClient([antigravityRow("enterprise", "agy-second")]);
+    currentClient = client;
+
+    await scripted("agy-second", "--mode", "plan");
+
+    expect(createTaskCalls[0]!.mode).toBe("plan");
+    expect(getHarnessCalls).toEqual([]);
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: an unknown harness id keeps the claude-code fallback and leaves the refusal to the core", async () => {
+    reset();
+    const { client, createTaskCalls } = scriptedClient([]);
+    currentClient = client;
+
+    await scripted("no-such-harness");
+
+    expect(createTaskCalls[0]!.mode).toBe("auto");
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cmdAdd: a harness read that fails for any other reason stops the add instead of guessing a mode", async () => {
+    reset();
+    const { client, createTaskCalls } = scriptedClient([], new ApiError(503, { error: "core busy" }, "core busy"));
+    currentClient = client;
+
+    await expect(scripted("agy-second")).rejects.toThrow("core busy");
+    expect(createTaskCalls).toEqual([]);
   });
 });

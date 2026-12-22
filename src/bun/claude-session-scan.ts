@@ -10,7 +10,8 @@
  * cached per file until its size or mtime changes. `git` runs only for rows
  * that stay visible.
  */
-import { closeSync, createReadStream, existsSync, lstatSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, createReadStream, readSync, realpathSync } from "node:fs";
+import { lstat, readdir, stat } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -63,7 +64,6 @@ export interface ClaudeRegistryRecord {
   pid: number | null;
   procStart: string | null;
   kind: string | null;
-  tmux: string | null;
 }
 
 export interface ClaudeHarnessRef {
@@ -156,16 +156,18 @@ function envOf(opts: { env?: Record<string, string | undefined> }): Record<strin
   return opts.env ?? process.env;
 }
 
-function safeRealpath(p: string): string {
-  try { return realpathSync(p); } catch { return path.resolve(p); }
+/** Async `existsSync`: true when the path can be stat-ed (following links). */
+async function pathExists(p: string): Promise<boolean> {
+  try {
+    await stat(p);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-export function isAgetorOwnedTmux(tmux: string | null | undefined): boolean {
-  if (!tmux) return false;
-  // `sessionNameFor` is `agetor-` + the first 12 chars of a uuid, which is
-  // `8 hex + hyphen + 3 hex` (`agetor-07b34738-b02`). Also accept 12
-  // contiguous hex digits.
-  return /^agetor-(?:[0-9a-f]{12}|[0-9a-f]{8}-[0-9a-f]{3})(?![0-9a-f])/i.test(tmux);
+function safeRealpath(p: string): string {
+  try { return realpathSync(p); } catch { return path.resolve(p); }
 }
 
 function isBackgroundKind(kind: string | null | undefined): boolean {
@@ -235,24 +237,24 @@ function isTempAgetorCwd(cwd: string): boolean {
 }
 
 /** `~/.agetor` and `~/.agetor-*` data dirs that contain `agetor.sqlite`. */
-export function discoverAgetorWorktreeRoots(homeDir: string): string[] {
+export async function discoverAgetorWorktreeRoots(homeDir: string): Promise<string[]> {
   const roots: string[] = [];
   let entries: string[] = [];
   try {
-    entries = readdirSync(homeDir);
+    entries = await readdir(homeDir);
   } catch {
     return roots;
   }
   for (const name of entries) {
     if (name !== ".agetor" && !name.startsWith(".agetor-")) continue;
     const dir = path.join(homeDir, name);
-    if (!existsSync(path.join(dir, "agetor.sqlite"))) continue;
+    if (!(await pathExists(path.join(dir, "agetor.sqlite")))) continue;
     roots.push(path.join(dir, "worktrees"));
   }
   return roots;
 }
 
-export function claudeConfigDirsToScan(opts: ScanClaudeSessionsOptions): string[] {
+export async function claudeConfigDirsToScan(opts: ScanClaudeSessionsOptions): Promise<string[]> {
   const discovery = { homeDir: opts.homeDir, env: envOf(opts) };
   const found: string[] = [];
   for (const harness of opts.harnesses ?? []) {
@@ -261,7 +263,7 @@ export function claudeConfigDirsToScan(opts: ScanClaudeSessionsOptions): string[
   }
   found.push(effectiveClaudeConfigDir(null, discovery));
   try {
-    for (const entry of readdirSync(opts.homeDir, { withFileTypes: true })) {
+    for (const entry of await readdir(opts.homeDir, { withFileTypes: true })) {
       if (entry.isDirectory() && entry.name.startsWith(".claude")) {
         found.push(path.join(opts.homeDir, entry.name));
       }
@@ -273,7 +275,7 @@ export function claudeConfigDirsToScan(opts: ScanClaudeSessionsOptions): string[
   const seen = new Set<string>();
   const out: string[] = [];
   for (const dir of found) {
-    if (!dir || !existsSync(dir)) continue;
+    if (!dir || !(await pathExists(dir))) continue;
     const real = safeRealpath(dir);
     if (seen.has(real)) continue;
     seen.add(real);
@@ -313,10 +315,15 @@ function parseAgentList(value: unknown): ListedClaudeAgent[] {
   return out;
 }
 
+/** Request-path JSON reads (the sessions/ registry, the agents stub) are on
+ *  agent-writable files read in-process on the shared main thread: a planted
+ *  multi-hundred-MB file is refused, never read whole. Real records are tiny. */
+const SMALL_JSON_MAX_BYTES = 64 * 1024;
+
 function agentsFromStubFile(file: string, configDir: string): ListedClaudeAgent[] {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readTextNoFollow(file));
+    parsed = JSON.parse(readTextNoFollow(file, { maxBytes: SMALL_JSON_MAX_BYTES }));
   } catch {
     return [];
   }
@@ -392,14 +399,14 @@ function harnessBinFor(
   return null;
 }
 
-export function readClaudeRegistry(configDir: string): ClaudeRegistryRecord[] {
+export async function readClaudeRegistry(configDir: string): Promise<ClaudeRegistryRecord[]> {
   const dir = path.join(configDir, "sessions");
   // The config dir is the user's; `sessions/` inside it is agent-writable and
   // is never listed in-process through a planted symlink (no-follow.ts).
   if (!isPlainDirBelow(configDir, dir)) return [];
   let names: string[] = [];
   try {
-    names = readdirSync(dir);
+    names = await readdir(dir);
   } catch {
     return [];
   }
@@ -408,7 +415,7 @@ export function readClaudeRegistry(configDir: string): ClaudeRegistryRecord[] {
     if (!name.endsWith(".json")) continue;
     let parsed: unknown;
     try {
-      parsed = JSON.parse(readTextNoFollow(path.join(dir, name)));
+      parsed = JSON.parse(readTextNoFollow(path.join(dir, name), { maxBytes: SMALL_JSON_MAX_BYTES }));
     } catch {
       continue;
     }
@@ -422,7 +429,6 @@ export function readClaudeRegistry(configDir: string): ClaudeRegistryRecord[] {
       pid,
       procStart: typeof rec.procStart === "string" ? rec.procStart : null,
       kind: typeof rec.kind === "string" ? rec.kind : null,
-      tmux: typeof rec.tmux === "string" ? rec.tmux : null,
     });
   }
   return out;
@@ -579,7 +585,6 @@ async function fillLiveBranches(records: readonly ClaudeSessionRecord[]): Promis
 
 interface Collected {
   record: ClaudeSessionRecord;
-  ownedTmux: boolean;
   continued: boolean;
   noUser: boolean;
 }
@@ -726,8 +731,8 @@ async function loadMeta(
   hidePrefixes: readonly string[],
   opts: ScanClaudeSessionsOptions,
 ): Promise<{ meta: ClaudeSessionMeta; mtime: number } | "hidden" | null> {
-  let st: ReturnType<typeof statSync>;
-  try { st = lstatSync(jsonlPath); } catch { return null; }
+  let st: Awaited<ReturnType<typeof lstat>>;
+  try { st = await lstat(jsonlPath); } catch { return null; }
   // A planted symlink is never read (no-follow.ts); Claude writes regular files.
   if (!st.isFile()) return null;
   let entry = metaCache.get(jsonlPath);
@@ -751,16 +756,16 @@ async function loadMeta(
   return { meta: entry.meta, mtime: st.mtimeMs };
 }
 
-function folderExists(cwd: string): boolean {
+async function folderExists(cwd: string): Promise<boolean> {
   try {
-    return statSync(cwd).isDirectory();
+    return (await stat(cwd)).isDirectory();
   } catch {
     return false;
   }
 }
 
 async function collect(opts: ScanClaudeSessionsOptions): Promise<Collected[]> {
-  const encode = opts.encodePath ?? (await import("./claude-tmux.ts")).encodeProjectPath;
+  const encode = opts.encodePath ?? (await import("./claude-session-path.ts")).encodeProjectPath;
   const harnesses = opts.harnesses ?? [];
   // A full list may skip what it will hide anyway. A lookup by id must still
   // find owned and hidden sessions (the commit path refuses them by name).
@@ -771,19 +776,18 @@ async function collect(opts: ScanClaudeSessionsOptions): Promise<Collected[]> {
   const out: Collected[] = [];
   let sliceStart = Date.now();
 
-  for (const configDir of claudeConfigDirsToScan(opts)) {
+  for (const configDir of await claudeConfigDirsToScan(opts)) {
     const projects = path.join(configDir, "projects");
     // Same rule one level up: a `projects/` linked elsewhere is not listed.
     if (!isPlainDirBelow(configDir, projects)) continue;
     let projectDirs: string[] = [];
     try {
-      projectDirs = readdirSync(projects);
+      projectDirs = await readdir(projects);
     } catch {
       continue;
     }
     const harnessId = harnessIdFor(configDir, harnesses, opts);
     const registry = await (opts.readRegistry ?? readClaudeRegistry)(configDir);
-    const ownedTmux = new Set(registry.filter((r) => isAgetorOwnedTmux(r.tmux)).map((r) => r.sessionId));
     const registryById = new Map(registry.map((r) => [r.sessionId, r]));
 
     const { known, agentMap } = await readAgentMap(configDir, opts);
@@ -791,13 +795,13 @@ async function collect(opts: ScanClaudeSessionsOptions): Promise<Collected[]> {
 
     for (const dirName of projectDirs) {
       const dirPath = path.join(projects, dirName);
-      let st: ReturnType<typeof statSync>;
+      let st: Awaited<ReturnType<typeof lstat>>;
       // lstat: a project dir planted as a symlink into a protected folder is
       // skipped, never listed in-process (no-follow.ts).
-      try { st = lstatSync(dirPath); } catch { continue; }
+      try { st = await lstat(dirPath); } catch { continue; }
       if (!st.isDirectory()) continue;
       let files: string[] = [];
-      try { files = readdirSync(dirPath); } catch { continue; }
+      try { files = await readdir(dirPath); } catch { continue; }
       for (const file of files) {
         if (!file.endsWith(".jsonl")) continue;
         if (Date.now() - sliceStart >= SLICE_MS) {
@@ -816,7 +820,7 @@ async function collect(opts: ScanClaudeSessionsOptions): Promise<Collected[]> {
         const unresolved = claudeProjectDirUnresolved(meta.cwd, dirName, encode);
         let folderOk = folders.get(meta.cwd);
         if (folderOk === undefined) {
-          folderOk = folderExists(meta.cwd);
+          folderOk = await folderExists(meta.cwd);
           folders.set(meta.cwd, folderOk);
         }
         const reg = registryById.get(sessionId);
@@ -844,7 +848,6 @@ async function collect(opts: ScanClaudeSessionsOptions): Promise<Collected[]> {
         stampLiveness(record, known, agentMap?.get(sessionId), regLive.get(sessionId), reg?.kind);
         out.push({
           record,
-          ownedTmux: ownedTmux.has(sessionId),
           continued: meta.continuedIn !== null,
           noUser: !meta.hasUser,
         });
@@ -864,7 +867,6 @@ function shouldHide(item: Collected, opts: ScanClaudeSessionsOptions): boolean {
   if (item.noUser) return true;
   if (opts.ownedSessionIds?.has(record.sessionId)) return true;
   if (cwdHidden(record.cwd, opts)) return true;
-  if (item.ownedTmux) return true;
   if (item.continued) return true;
   return false;
 }

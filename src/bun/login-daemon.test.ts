@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { afterAll, expect, test } from "bun:test";
 import { createLiveCoreCheck, createSupervisor, portAcceptsConnections, type CoreChild } from "./login-daemon.ts";
 import { DEFAULT_CONFIG } from "./login-daemon-machine.ts";
@@ -20,6 +25,7 @@ import {
   type CoreCreds,
 } from "./core-creds.ts";
 import { readLoginDaemonState, requestSupervisorStop } from "./login-daemon-state.ts";
+import { readProcId } from "./host/process-tree.ts";
 import { rmTestDataDir } from "./test-data-dir.ts";
 
 /**
@@ -57,7 +63,7 @@ const stray = new Set<number>();
 const strayProcs = new Set<Proc>();
 const dirs: string[] = [];
 
-afterAll(() => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
   for (const pid of stray) {
     try {
       process.kill(pid, "SIGKILL");
@@ -125,8 +131,7 @@ function env(dir: string, port: number, bundle: string, handoffGraceMs = 8000): 
     AGETOR_LOGIN_ITEM_LABEL: "test.agetor.daemon",
     AGETOR_LOGIN_DAEMON_TICK_MS: "200",
     AGETOR_LOGIN_DAEMON_HANDOFF_GRACE_MS: String(handoffGraceMs),
-    // Keep the core off the real machine: no tmux, no CLIs, no notifications.
-    AGETOR_TMUX_BIN: "/bin/echo",
+    // Keep the core off the real machine: no CLIs, no notifications.
     AGETOR_CLAUDE_DRIVER: "fake",
     AGETOR_CODEX_DRIVER: "fake",
     AGETOR_CODEX_BIN: "/bin/echo",
@@ -222,7 +227,7 @@ function standInApp(dir: string, port: number): { stop(): void } {
   );
   return {
     stop() {
-      server.stop(true);
+      void server.stop(true);
     },
   };
 }
@@ -230,7 +235,7 @@ function standInApp(dir: string, port: number): { stop(): void } {
 // Rows 1–3 of the §3.2 table in one flow: boot the core; hand the port to an
 // app (core exits 76 → waiting → parked behind it); the app goes away and the
 // supervisor takes the port back; then a plain shutdown ends the supervisor.
-test(
+test.skipIf(AGETOR_WINDOWS_SKIP)(
   "supervisor boots the core, parks behind the app on handoff, takes the port back, and stops on a plain shutdown",
   async () => {
     const dir = newDir();
@@ -305,7 +310,7 @@ test(
 
 // Row 4, plus the isolation rule: parked behind an app from the very start, the
 // supervisor must never open a database (login-daemon.ts must not reach db.ts).
-test(
+test.skipIf(AGETOR_WINDOWS_SKIP)(
   "a supervisor parked behind a live app opens no database and exits 0 on the stop control file",
   async () => {
     const dir = newDir();
@@ -316,6 +321,12 @@ test(
     try {
       await until("state parked", () => readLoginDaemonState(dir)?.state === "parked");
       expect(readLoginDaemonState(dir)?.corePid).toBeNull();
+      // The record carries the supervisor's own process identity, the form `endVerified` compares.
+      const self = await readProcId(sup.pid);
+      expect(self).not.toBeNull();
+      expect(self).not.toBe("lookup-failed");
+      expect(readLoginDaemonState(dir)?.procStart).toBe((self as { start: string }).start);
+      expect(readLoginDaemonState(dir)?.procCmd).toBe((self as { cmd: string }).cmd);
       // Let several ticks pass while parked, then look for any database file.
       await Bun.sleep(1500);
       expect(readLoginDaemonState(dir)?.state).toBe("parked");
@@ -341,7 +352,7 @@ test(
 
 // Row 5: launchd stopping the job delivers SIGTERM to the supervisor; the core
 // is terminated through the supervisor and the creds go with it.
-test(
+test.skipIf(AGETOR_WINDOWS_SKIP)(
   "SIGTERM stops the core and the supervisor with exit 0 and removes the creds",
   async () => {
     const dir = newDir();
@@ -367,7 +378,7 @@ test(
 // Row 6: an update replaces the bundle's Info.plist (new inode). Once the new
 // file has been stable for a moment the supervisor stops its core and exits 75
 // so launchd relaunches it from the new bundle.
-test(
+test.skipIf(AGETOR_WINDOWS_SKIP)(
   "a replaced Info.plist makes the supervisor stop its core and exit 75",
   async () => {
     const dir = newDir();
@@ -405,7 +416,7 @@ const credsOf = (over: Partial<CoreCreds> = {}): CoreCreds => ({
   ...over,
 });
 
-test("liveCore: a creds pid recycled by an unrelated process (probe fails) is not a live core", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("liveCore: a creds pid recycled by an unrelated process (probe fails) is not a live core", async () => {
   let probes = 0;
   const check = createLiveCoreCheck({
     readCreds: () => credsOf(),
@@ -420,7 +431,7 @@ test("liveCore: a creds pid recycled by an unrelated process (probe fails) is no
   expect(probes).toBe(1);
 });
 
-test("liveCore: a confirmed core is probed once per TTL, not every tick", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("liveCore: a confirmed core is probed once per TTL, not every tick", async () => {
   let t = 0;
   let probes = 0;
   const check = createLiveCoreCheck({
@@ -441,7 +452,7 @@ test("liveCore: a confirmed core is probed once per TTL, not every tick", async 
   expect(probes).toBe(2);
 });
 
-test("liveCore: a dead pid, our own pid, our own child and a missing file never probe", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("liveCore: a dead pid, our own pid, our own child and a missing file never probe", async () => {
   let probes = 0;
   const probe = async () => {
     probes++;
@@ -456,7 +467,7 @@ test("liveCore: a dead pid, our own pid, our own child and a missing file never 
   expect(probes).toBe(0);
 });
 
-test("liveCore: one failed probe of a core seen live is tolerated, the second drops it once its port refuses", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("liveCore: one failed probe of a core seen live is tolerated, the second drops it once its port refuses", async () => {
   let t = 0;
   let answer = true;
   const check = createLiveCoreCheck({
@@ -479,7 +490,7 @@ test("liveCore: one failed probe of a core seen live is tolerated, the second dr
   expect(await check(null)).toBe(true); // recovers
 });
 
-test("supervisor: an idle parked supervisor refreshes its state heartbeat and awaits an async liveCore", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("supervisor: an idle parked supervisor refreshes its state heartbeat and awaits an async liveCore", async () => {
   let t = 1_000_000;
   const writes: { state: string; at: number }[] = [];
   let ticks = 0;
@@ -508,7 +519,7 @@ test("supervisor: an idle parked supervisor refreshes its state heartbeat and aw
   expect(parked.length).toBeGreaterThanOrEqual(3);
 });
 
-test("supervisor: a core that crashes is retried after a backoff, not by exiting", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("supervisor: a core that crashes is retried after a backoff, not by exiting", async () => {
   let t = 0;
   let spawns = 0;
   let stop = false;
@@ -535,7 +546,7 @@ test("supervisor: a core that crashes is retried after a backoff, not by exiting
   expect(spawns).toBe(3);
 });
 
-test("liveCore: a confirmed core whose thread is blocked (probe fails, port still accepts) stays live", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("liveCore: a confirmed core whose thread is blocked (probe fails, port still accepts) stays live", async () => {
   let t = 0;
   let answer = true;
   let connects = 0;
@@ -558,7 +569,7 @@ test("liveCore: a confirmed core whose thread is blocked (probe fails, port stil
   expect(connects).toBeGreaterThan(2);
 });
 
-test("liveCore: a pid that never answered is not trusted even when its port accepts", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("liveCore: a pid that never answered is not trusted even when its port accepts", async () => {
   let connects = 0;
   const check = createLiveCoreCheck({
     readCreds: () => credsOf(),
@@ -574,7 +585,7 @@ test("liveCore: a pid that never answered is not trusted even when its port acce
   expect(connects).toBe(0);
 });
 
-test("liveCore: a new creds key starts over at 'never answered'", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("liveCore: a new creds key starts over at 'never answered'", async () => {
   let t = 0;
   let creds = credsOf({ startedAt: 1 });
   let answer = true;
@@ -594,7 +605,7 @@ test("liveCore: a new creds key starts over at 'never answered'", async () => {
   expect(await check(null)).toBe(false);
 });
 
-test("portAcceptsConnections: true while something listens, false once it is gone", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("portAcceptsConnections: true while something listens, false once it is gone", async () => {
   const listener = Bun.listen({
     hostname: "127.0.0.1",
     port: 0,

@@ -1,4 +1,6 @@
+import { writeOnboardingChoice } from "@/lib/onboarding-choice";
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, Loader2, Minus, Monitor, Moon, Plus, Sun, X } from "lucide-react";
 import { toast } from "sonner";
@@ -16,17 +18,25 @@ import { AgentProfilesSection } from "@/components/settings/AgentProfilesSection
 import { StackEditor } from "@/components/settings/StackEditor";
 import { HarnessesPage } from "@/components/settings/HarnessesPage";
 import { isExperimentalKind } from "@/components/settings/HarnessAccountRow";
+import { AntigravitySignInField } from "@/components/settings/AntigravitySignInField";
 import { StackHistory } from "@/components/settings/StackHistory";
 import { BackgroundSection } from "@/components/settings/BackgroundSection";
+import { RemoteAccessSection } from "@/components/settings/RemoteAccessSection";
 import { GitHubTokensSection } from "@/components/settings/GitHubTokensSection";
 import { PipelinesSection } from "@/components/settings/PipelinesSection";
 import { SavedPromptsSection } from "@/components/settings/SavedPromptsSection";
+import { DictationSection } from "@/components/settings/DictationSection";
 import { useFontSize } from "@/components/font-size-provider";
 import { useTheme } from "@/components/theme-provider";
 import { isMacPlatform } from "@/lib/platform";
+import {
+  DEFAULT_KEEP_AWAKE_PREFERENCE,
+  KEEP_AWAKE_OPTIONS,
+  KEEP_AWAKE_PREF,
+  parseKeepAwakePreference,
+  type KeepAwakePreference,
+} from "../../../shared/keep-awake.ts";
 import { IDENTIFIER_INPUT_PROPS } from "@/lib/identifier-input";
-import { ONBOARDING_DISMISSED_PREF } from "@/lib/onboarding";
-import { FX_AUTO_RESUME_MAX, parseFxAutoResumeDelayInput } from "@/lib/fx-auto-resume-prefs";
 import {
   ARCHIVED_HISTORY_RETENTION_PREF,
   formatBytes,
@@ -62,8 +72,6 @@ import {
   FONT_SIZE_DEFAULT,
   FONT_SIZE_MAX,
   FONT_SIZE_MIN,
-  FX_AUTO_RESUME_MAX_DELAY_SEC,
-  FX_AUTO_RESUME_MIN_DELAY_SEC,
   HARNESS_TEMPLATES,
   THEME_PREFERENCES,
   type AgentKind,
@@ -75,7 +83,6 @@ import {
   type HarnessStack,
   type HarnessTemplate,
   type ThemePreference,
-  CLAUDE_SESSIONS_LAUNCH_SCAN_PREF,
 } from "../../../shared/types.ts";
 import { t as tr, LOCALES, getLocale, setLocale, type Locale } from "@/lib/i18n";
 
@@ -99,6 +106,8 @@ const THEME_PREFERENCE_ICON: Record<ThemePreference, typeof Monitor> = {
 const NO_USAGE: Record<string, HarnessQuota> = {};
 
 interface Props {
+  /** A new value while the dialog is open raises it above a dialog opened over it (`ui/dialog.tsx` `frontKey`). */
+  frontKey?: unknown;
   open: boolean;
   onClose: () => void;
   /** Whether sent user messages pin to the top of the transcript. */
@@ -125,6 +134,10 @@ interface Props {
    *  opens (a deep link, e.g. "Edit in Settings" from a task's agent
    *  details). Wins over `initialSection`; absent/null falls back to it. */
   initialAgentProfileId?: string | null;
+  /** When set, the modal opens on that stack's swap-history subpage (the
+   *  app bar's Harnesses panel "Swap history" link). Wins over
+   *  `initialSection` and loses to `initialAgentProfileId`. */
+  initialStackHistoryId?: string | null;
   /** Navigate the app-level `view` to the pipelines page/editor — see
    *  `PipelinesSection`'s `onOpenPipelines` prop. The caller closes this
    *  dialog in the same callback. */
@@ -190,7 +203,7 @@ function resolveTemplate(t: HarnessTemplate, dataDir: string): HarnessTemplate {
  * kind's env var accurately — codex sets HOME+CODEX_HOME, cursor sets a
  * plain HOME with no dedicated var, gemini sets its own GEMINI_CLI_HOME.
  */
-const HARNESS_HOME_COPY: Record<AgentKind, { label: string; slug: string; help: string }> = {
+const HARNESS_HOME_COPY: Record<Exclude<AgentKind, "rovo">, { label: string; slug: string; help: string }> = {
   "claude-code": {
     label: "CLAUDE_CONFIG_DIR override (absolute path; optional)",
     slug: "claude-2",
@@ -311,23 +324,23 @@ export function stackSavedHandler(
   return () => setView((current) => viewAfterSave(current, viewAtRender));
 }
 
-/** The view the modal opens on: a deep-linked agent's edit subpage, else the
- *  requested section, else General. */
-function entryView(
+/** The view the modal opens on: a deep-linked agent's edit subpage, else a
+ *  deep-linked stack's swap history, else the requested section, else General. */
+export function entryView(
   initialSection: SettingsSectionId | undefined,
   initialAgentProfileId: string | null | undefined,
+  initialStackHistoryId?: string | null,
 ): SettingsView {
   if (initialAgentProfileId) return openAgentEditor(initialAgentProfileId);
+  if (initialStackHistoryId) return openStackHistory(initialStackHistoryId);
   if (initialSection) return openSection(initialSection);
   return initialView();
 }
 
-export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUserMessagesChange, fxAutoResume, onFxAutoResumeChange, onChange, homeDir, dataDir, initialSection, initialAgentProfileId, onOpenPipelines, usage = NO_USAGE }: Props) {
+export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUserMessagesChange, fxAutoResume, onFxAutoResumeChange, onChange, homeDir, dataDir, initialSection, initialAgentProfileId, initialStackHistoryId, onOpenPipelines, usage = NO_USAGE, frontKey }: Props) {
   const [version, setVersion] = useState<string>("");
   const [payload, setPayload] = useState<HarnessesPayload>({ harnesses: [], statuses: [] });
   const [defaultHarness, setDefaultHarness] = useState<string>("claude-code");
-  const [tmuxSource, setTmuxSource] = useState<"system" | "bundled">("system");
-  const [bundledTmuxAvailable, setBundledTmuxAvailable] = useState(false);
   // The ONE macOS "disclaim" switch (D7) — see src/bun/disclaim.ts. It covers
   // agents AND the programs the core runs in the background (git, harness
   // checks). The core reads the stored value once at launch into memory
@@ -336,7 +349,20 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
   // Only the literal stored value "false" reads as off in this UI; unset or
   // anything else reads as on.
   const [disclaimSpawnedAgents, setDisclaimSpawnedAgents] = useState(true);
-  const [view, setView] = useState<SettingsView>(() => entryView(initialSection, initialAgentProfileId));
+  // Settings → General → Power. The core reads the same stored value at boot
+  // and applies a write immediately (src/bun/keep-awake.ts).
+  const [keepAwake, setKeepAwake] = useState<KeepAwakePreference>(DEFAULT_KEEP_AWAKE_PREFERENCE);
+  // The picker stays disabled until this open's preference read lands. Writes
+  // are serialized (one request at a time, in click order), and a refresh
+  // started before a click (or while a write was in flight) must not put the
+  // older saved value back on screen.
+  const [keepAwakeLoaded, setKeepAwakeLoaded] = useState(false);
+  const keepAwakeVersionRef = useRef(0);
+  const keepAwakeWriteSeqRef = useRef(0);
+  const keepAwakeWriteChainRef = useRef<Promise<void>>(Promise.resolve());
+  const keepAwakeWritesSettledRef = useRef(0);
+  const keepAwakeWritesPendingRef = useRef(0);
+  const [view, setView] = useState<SettingsView>(() => entryView(initialSection, initialAgentProfileId, initialStackHistoryId));
   // The view (and a per-open counter) must be correct on the very FIRST commit
   // after the modal opens: the dialog stays mounted while closed, and an
   // effect-driven reset would let that commit render the previous subpage —
@@ -345,16 +371,17 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
   // is adjusted during render, on the props' change, React's "derive state
   // from props" pattern. `openCount` rides in the agent editor's `key` so a
   // reopen onto the SAME profile id still mounts a fresh form.
-  const [entry, setEntry] = useState({ open, initialSection, initialAgentProfileId });
+  const [entry, setEntry] = useState({ open, initialSection, initialAgentProfileId, initialStackHistoryId });
   const [openCount, setOpenCount] = useState(0);
   if (
     entry.open !== open ||
     entry.initialSection !== initialSection ||
-    entry.initialAgentProfileId !== initialAgentProfileId
+    entry.initialAgentProfileId !== initialAgentProfileId ||
+    entry.initialStackHistoryId !== initialStackHistoryId
   ) {
-    setEntry({ open, initialSection, initialAgentProfileId });
+    setEntry({ open, initialSection, initialAgentProfileId, initialStackHistoryId });
     if (open) {
-      setView(entryView(initialSection, initialAgentProfileId));
+      setView(entryView(initialSection, initialAgentProfileId, initialStackHistoryId));
       if (!entry.open) setOpenCount((n) => n + 1);
     }
   }
@@ -390,13 +417,12 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
   const confirm = useConfirm();
 
   const refresh = async () => {
-    const [info, data, prefs, tmux] = await Promise.all([
+    const keepAwakeVersion = keepAwakeVersionRef.current;
+    const keepAwakeWritesSettled = keepAwakeWritesSettledRef.current;
+    const [info, data, prefs] = await Promise.all([
       api.info().catch(() => ({ version: "?" })),
       api.listHarnesses().catch(() => ({ harnesses: [], statuses: [] })),
       api.listPreferences().catch((): Record<string, string> => ({})),
-      api
-        .getTmuxSource()
-        .catch(() => ({ source: "system" as const, bundledAvailable: false, bundledPath: "", resolvedBin: "" })),
     ]);
     setVersion(info.version);
     setPayload(data);
@@ -417,30 +443,30 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
     } else {
       setDefaultHarness(stored);
     }
-    setTmuxSource(tmux.source);
-    setBundledTmuxAvailable(tmux.bundledAvailable);
     // keep in sync with DISCLAIM_PREF_KEY in src/bun/disclaim.ts
     setDisclaimSpawnedAgents(prefs["disclaimSpawnedAgents"] !== "false");
-  };
-
-  const onPickTmuxSource = async (source: "system" | "bundled") => {
-    setTmuxSource(source);
-    try {
-      await api.setTmuxSource(source);
-      onChange?.();
-    } catch {
-      /* revert? next open re-fetches truth. */
+    // Apply the loaded keepAwake value only when nothing local changed since
+    // this refresh started and no write is still queued/in flight. Otherwise
+    // the late read can carry the pre-click value and stomp the selection.
+    if (
+      keepAwakeVersionRef.current === keepAwakeVersion
+      && keepAwakeWritesSettledRef.current === keepAwakeWritesSettled
+      && keepAwakeWritesPendingRef.current === 0
+    ) {
+      setKeepAwake(parseKeepAwakePreference(prefs[KEEP_AWAKE_PREF]));
     }
+    setKeepAwakeLoaded(true);
   };
 
   useEffect(() => {
     if (!open) return;
+    setKeepAwakeLoaded(false);
     void refresh();
     // The view itself is reset during render (see `entry` above), so a
     // half-filled editor never greets the user on the next open.
     subpageDirtyRef.current = false;
     setFormError(null);
-  }, [open, initialSection, initialAgentProfileId]);
+  }, [open, initialSection, initialAgentProfileId, initialStackHistoryId]);
 
   const statusByHarness = useMemo(() => {
     const map = new Map(payload.statuses.map((s) => [s.harnessId, s]));
@@ -465,6 +491,34 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
       // click can't be stomped by an older, now-resolving request.
       setDisclaimSpawnedAgents((current) => current === enabled ? !enabled : current);
     });
+  };
+
+  const onKeepAwakeChange = (next: KeepAwakePreference) => {
+    if (!keepAwakeLoaded) return;
+    const previous = keepAwake;
+    const requestId = ++keepAwakeWriteSeqRef.current;
+    // Invalidate any refresh that started before this click, and count this
+    // write until it settles so a refresh overlapping it is ignored.
+    keepAwakeVersionRef.current += 1;
+    keepAwakeWritesPendingRef.current += 1;
+    setKeepAwake(next);
+    const write = async () => {
+      try {
+        await api.setPreference(KEEP_AWAKE_PREF, next);
+      } catch {
+        // Roll back the picker only when this failing request is still the
+        // latest selection; an older failure must not stomp a newer click.
+        if (keepAwakeWriteSeqRef.current === requestId) {
+          setKeepAwake((current) => (current === next ? previous : current));
+        }
+      } finally {
+        keepAwakeWritesPendingRef.current -= 1;
+        keepAwakeWritesSettledRef.current += 1;
+      }
+    };
+    // One request at a time, in click order: an earlier write can never land
+    // on the server after a later one.
+    keepAwakeWriteChainRef.current = keepAwakeWriteChainRef.current.then(write);
   };
 
   const onPickDefault = async (id: string) => {
@@ -724,7 +778,7 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
           title: tr("Discard unsaved changes?"),
           description:
             current.kind === "agent-editor"
-              ? "Your edits to this agent will be lost."
+              ? tr("Your edits to this agent will be lost.")
               : current.kind === "stack-editor"
                 ? "Your edits to this stack will be lost."
                 : "Your edits to this harness will be lost.",
@@ -753,6 +807,7 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
   return (
     <Dialog
       open={open}
+      frontKey={frontKey}
       onClose={() => void leaveSubpage(popOrClose)}
       className="flex max-h-[85vh] w-full max-w-4xl flex-col p-0"
       labelledBy="settings-dialog-title"
@@ -770,7 +825,7 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
             </Button>
           )}
           <h2 id="settings-dialog-title" className="text-base font-semibold">
-            {view.kind === "section" && "Settings"}
+            {view.kind === "section" && tr("Settings")}
             {view.kind === "templates" && "Add harness"}
             {view.kind === "editor" && (view.harnessId ? "Edit harness" : "Add harness")}
             {view.kind === "agent-editor" && (view.profileId ? "Edit agent" : view.duplicateFromId ? "Duplicate agent" : "Add agent")}
@@ -825,13 +880,11 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
                       onPickDefault={onPickDefault}
                       stickyUserMessages={stickyUserMessages}
                       onStickyUserMessagesChange={onStickyUserMessagesChange}
-                      fxAutoResume={fxAutoResume}
-                      onFxAutoResumeChange={onFxAutoResumeChange}
-                      tmuxSource={tmuxSource}
-                      bundledTmuxAvailable={bundledTmuxAvailable}
-                      onPickTmuxSource={onPickTmuxSource}
                       disclaimSpawnedAgents={disclaimSpawnedAgents}
                       onDisclaimSpawnedAgentsChange={onDisclaimSpawnedAgentsChange}
+                      keepAwake={keepAwake}
+                      keepAwakeLoaded={keepAwakeLoaded}
+                      onKeepAwakeChange={onKeepAwakeChange}
                       onClose={closeModal}
                     />
                   );
@@ -869,6 +922,10 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
                       pendingProfileMcp={pendingProfileMcp}
                       onClearCooldown={onClearCooldown}
                       onRestore={onRestoreMirror}
+                      behaviour={{
+                        fxAutoResume,
+                        onFxAutoResumeChange,
+                      }}
                     />
                   );
                 case "agents":
@@ -890,6 +947,8 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
                 case "prompts":
                   // Rendered by the always-mounted div below instead.
                   return null;
+                case "dictation":
+                  return <DictationSection />;
                 default: {
                   const _exhaustive: never = view.section;
                   void _exhaustive;
@@ -1275,19 +1334,29 @@ function ArchivedHistorySection() {
   );
 }
 
+/** A General-page group heading. Groups: Appearance, Power, Tasks, Privacy &
+ *  security, Background, Getting started. Harness-specific rows live on the
+ *  Harnesses page, under Behaviour. */
+function SettingsGroup({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="space-y-3" aria-label={title} data-testid={`settings-group-${title.toLowerCase().replace(/[^a-z]+/g, "-")}`}>
+      <h3 className="border-b pb-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{title}</h3>
+      {children}
+    </section>
+  );
+}
+
 function GeneralSection({
   payload,
   defaultHarness,
   onPickDefault,
   stickyUserMessages,
   onStickyUserMessagesChange,
-  fxAutoResume,
-  onFxAutoResumeChange,
-  tmuxSource,
-  bundledTmuxAvailable,
-  onPickTmuxSource,
   disclaimSpawnedAgents,
   onDisclaimSpawnedAgentsChange,
+  keepAwake,
+  keepAwakeLoaded,
+  onKeepAwakeChange,
   onClose,
 }: {
   payload: HarnessesPayload;
@@ -1295,13 +1364,11 @@ function GeneralSection({
   onPickDefault: (id: string) => void;
   stickyUserMessages: boolean;
   onStickyUserMessagesChange: (sticky: boolean) => void;
-  fxAutoResume: { enabled: boolean; delaySec: number };
-  onFxAutoResumeChange: (next: { enabled: boolean; delaySec: number }) => void;
-  tmuxSource: "system" | "bundled";
-  bundledTmuxAvailable: boolean;
-  onPickTmuxSource: (source: "system" | "bundled") => void;
   disclaimSpawnedAgents: boolean;
   onDisclaimSpawnedAgentsChange: (enabled: boolean) => void;
+  keepAwake: KeepAwakePreference;
+  keepAwakeLoaded: boolean;
+  onKeepAwakeChange: (next: KeepAwakePreference) => void;
   /** Closes the Settings dialog — used by "Show getting started guide" so the
    *  onboarding checklist underneath is visible after replaying it. */
   onClose: () => void;
@@ -1310,316 +1377,227 @@ function GeneralSection({
   // soft-deleted harness can't silently become the default for new tasks.
   const enabledHarnesses = payload.harnesses.filter((h) => h.enabled);
   const { preference: themePreference, setPreference: setThemePreference } = useTheme();
-  const [launchScan, setLaunchScan] = useState(true);
-  const launchScanTouchedRef = useRef(false);
-  const launchScanDesiredRef = useRef<boolean | null>(null);
-  const launchScanWriteRef = useRef(Promise.resolve());
-  useEffect(() => {
-    let cancelled = false;
-    void api.listPreferences().then((prefs) => {
-      if (cancelled || launchScanTouchedRef.current) return;
-      setLaunchScan(prefs[CLAUDE_SESSIONS_LAUNCH_SCAN_PREF] !== "0");
-    }).catch(() => { /* default stays on */ });
-    return () => { cancelled = true; };
-  }, []);
-  const setLaunchScanPref = (on: boolean) => {
-    launchScanTouchedRef.current = true;
-    launchScanDesiredRef.current = on;
-    setLaunchScan(on);
-    // Writes run one at a time. A toggle that lands while an older request
-    // is queued skips that request, so the stored value is the last switch.
-    launchScanWriteRef.current = launchScanWriteRef.current.then(async () => {
-      if (launchScanDesiredRef.current !== on) return;
-      try {
-        await api.setPreference(CLAUDE_SESSIONS_LAUNCH_SCAN_PREF, on ? "1" : "0");
-      } catch {
-        if (launchScanDesiredRef.current !== on) return;
-        launchScanDesiredRef.current = !on;
-        setLaunchScan(!on);
-      }
-    });
-  };
   const { percent: fontSizePercent, increase: increaseFontSize, decrease: decreaseFontSize, reset: resetFontSize } = useFontSize();
   const canDecreaseFontSize = fontSizePercent > FONT_SIZE_MIN;
   const canIncreaseFontSize = fontSizePercent < FONT_SIZE_MAX;
   const canResetFontSize = fontSizePercent !== FONT_SIZE_DEFAULT;
   const [replayingOnboarding, setReplayingOnboarding] = useState(false);
-  // Local text mirror of `fxAutoResume.delaySec` so the field can hold an
-  // in-progress keystroke (e.g. a momentarily-empty box while retyping)
-  // without that draft round-tripping through the parent/preferences store
-  // on every keystroke. Committed (clamped) on blur or Enter; resynced
-  // whenever the prop changes from outside (e.g. another Settings instance,
-  // or a revert on write failure).
-  const [fxDelayInput, setFxDelayInput] = useState(String(fxAutoResume.delaySec));
-  useEffect(() => {
-    setFxDelayInput(String(fxAutoResume.delaySec));
-  }, [fxAutoResume.delaySec]);
-  const commitFxDelay = () => {
-    const clamped = parseFxAutoResumeDelayInput(fxDelayInput);
-    setFxDelayInput(String(clamped));
-    if (clamped !== fxAutoResume.delaySec) {
-      onFxAutoResumeChange({ ...fxAutoResume, delaySec: clamped });
-    }
-  };
   return (
-    <div className="space-y-4 pt-3 text-sm">
-      <section className="space-y-1">
-        <label className="text-xs text-muted-foreground">{tr("Default harness for new tasks")}</label>
-        <Select value={defaultHarness} onChange={(e) => onPickDefault(e.target.value)}>
-          {enabledHarnesses.map((h) => (
-            <option key={h.id} value={h.id}>
-              {h.label}{" "}
-              {h.label.toLowerCase() !== h.kind ? `(${h.kind})` : ""}
-            </option>
-          ))}
-        </Select>
-      </section>
+    <div className="space-y-6 pt-3 text-sm">
+      <SettingsGroup title="Appearance">
+        <section className="space-y-1">
+          <label className="text-xs text-muted-foreground">{tr("Theme")}</label>
+          <div className="grid grid-cols-3 gap-1">
+            {THEME_PREFERENCES.map((t) => {
+              const Icon = THEME_PREFERENCE_ICON[t.id];
+              return (
+                <Button
+                  key={t.id}
+                  size="sm"
+                  variant={themePreference === t.id ? "default" : "outline"}
+                  onClick={() => setThemePreference(t.id)}
+                  className="justify-start"
+                >
+                  <Icon className="mr-1.5 size-3.5" />
+                  {tr(t.label)}
+                </Button>
+              );
+            })}
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            {tr("Auto follows your system's appearance and switches live if it changes.")}
+          </p>
+        </section>
 
-      <section className="space-y-1">
-        <label className="text-xs text-muted-foreground">tmux for Claude Code</label>
-        <Select
-          value={tmuxSource}
-          onChange={(e) => onPickTmuxSource(e.target.value as "system" | "bundled")}
-        >
-          <option value="system">{tr("System tmux (from PATH)")}</option>
-          <option value="bundled" disabled={!bundledTmuxAvailable}>
-            {bundledTmuxAvailable
-              ? "Bundled tmux (shipped with Agetor)"
-              : "Bundled tmux — not available in this build"}
-          </option>
-        </Select>
-        <p className="text-[11px] text-muted-foreground">
-          {tr("Claude Code runs through a tmux session per task. Switch to the bundled binary if you don't want to install tmux system-wide.")}
-        </p>
-      </section>
-
-      <section className="space-y-1">
-        <label className="text-xs text-muted-foreground">{tr("Language")}</label>
-        <div className="grid grid-cols-2 gap-1" role="group" aria-label={tr("Language")}>
-          {LOCALES.map((l) => (
+        <section className="space-y-1">
+          <label className="text-xs text-muted-foreground">{tr("Font size")}</label>
+          <div role="group" aria-label={tr("Font size")} className="flex items-center gap-1.5">
             <Button
-              key={l.id}
               size="sm"
-              variant={getLocale() === l.id ? "default" : "outline"}
+              variant="outline"
+              className="w-8 px-0 aria-disabled:cursor-default aria-disabled:opacity-50"
+              aria-label={tr("Decrease font size")}
+              aria-disabled={!canDecreaseFontSize}
               onClick={() => {
-                // Se guarda también en el core (preferencia `locale`) para que sus mensajes y el CLI usen el mismo idioma.
-                void api.setPreference("locale", l.id).catch(() => {}).finally(() => setLocale(l.id as Locale));
+                if (!canDecreaseFontSize) return;
+                decreaseFontSize({ silent: true });
               }}
-              className="justify-start"
-              data-testid={`language-${l.id}`}
             >
-              {l.label}
+              <Minus className="size-3.5" />
             </Button>
-          ))}
-        </div>
-        <p className="text-[11px] text-muted-foreground">{tr("The interface language. Changing it reloads the app.")}</p>
-      </section>
+            <span role="status" aria-live="polite" className="w-10 text-center text-xs tabular-nums">
+              {fontSizePercent}%
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              className="w-8 px-0 aria-disabled:cursor-default aria-disabled:opacity-50"
+              aria-label={tr("Increase font size")}
+              aria-disabled={!canIncreaseFontSize}
+              onClick={() => {
+                if (!canIncreaseFontSize) return;
+                increaseFontSize({ silent: true });
+              }}
+            >
+              <Plus className="size-3.5" />
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="aria-disabled:cursor-default aria-disabled:opacity-50"
+              aria-label={tr("Reset font size")}
+              aria-disabled={!canResetFontSize}
+              onClick={() => {
+                if (!canResetFontSize) return;
+                resetFontSize({ silent: true });
+              }}
+            >
+              {tr("Reset")}
+            </Button>
+          </div>
+          <p className="text-[11px] text-muted-foreground">{FONT_SIZE_HINT}</p>
+        </section>
 
-      <section className="space-y-1">
-        <label className="text-xs text-muted-foreground">{tr("Theme")}</label>
-        <div className="grid grid-cols-3 gap-1">
-          {THEME_PREFERENCES.map((th) => {
-            const Icon = THEME_PREFERENCE_ICON[th.id];
-            return (
+        <section className="space-y-1">
+          <label className="text-xs text-muted-foreground">{tr("Language")}</label>
+          <div className="grid grid-cols-2 gap-1" role="group" aria-label={tr("Language")}>
+            {LOCALES.map((l) => (
               <Button
-                key={th.id}
+                key={l.id}
                 size="sm"
-                variant={themePreference === th.id ? "default" : "outline"}
-                onClick={() => setThemePreference(th.id)}
+                variant={getLocale() === l.id ? "default" : "outline"}
+                onClick={() => {
+                  // Se guarda también en el core (preferencia `locale`) para que sus mensajes y el CLI usen el mismo idioma.
+                  void api.setPreference("locale", l.id).catch(() => {}).finally(() => setLocale(l.id as Locale));
+                }}
                 className="justify-start"
+                data-testid={`language-${l.id}`}
               >
-                <Icon className="mr-1.5 size-3.5" />
-                {tr(th.label)}
+                {l.label}
               </Button>
-            );
-          })}
-        </div>
-        <p className="text-[11px] text-muted-foreground">
-          {tr("Auto follows your system's appearance and switches live if it changes.")}
-        </p>
-      </section>
+            ))}
+          </div>
+          <p className="text-[11px] text-muted-foreground">{tr("The interface language. Changing it reloads the app.")}</p>
+        </section>
 
-      <section className="space-y-1">
-        <label className="text-xs text-muted-foreground">{tr("Font size")}</label>
-        <div role="group" aria-label={tr("Font size")} className="flex items-center gap-1.5">
-          <Button
-            size="sm"
-            variant="outline"
-            className="w-8 px-0 aria-disabled:cursor-default aria-disabled:opacity-50"
-            aria-label={tr("Decrease font size")}
-            aria-disabled={!canDecreaseFontSize}
-            onClick={() => {
-              if (!canDecreaseFontSize) return;
-              decreaseFontSize({ silent: true });
-            }}
+        <section className="space-y-1">
+          <div className="flex items-center justify-between gap-4">
+            <label htmlFor="sticky-user-messages" className="text-xs text-muted-foreground">
+              {tr("Sticky user messages")}
+            </label>
+            <Switch
+              id="sticky-user-messages"
+              checked={stickyUserMessages}
+              onCheckedChange={onStickyUserMessagesChange}
+              aria-label={tr("Sticky user messages")}
+            />
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            {tr("Keep your latest sent message visible while its response scrolls. Turn this off for a standard chat list.")}
+          </p>
+        </section>
+      </SettingsGroup>
+
+      <SettingsGroup title={tr("Power")}>
+        <section className="space-y-1">
+          <label htmlFor="keep-awake" className="text-xs text-muted-foreground">
+            {tr("Keep this computer awake")}
+          </label>
+          <Select
+            id="keep-awake"
+            data-testid="keep-awake-select"
+            value={keepAwake}
+            disabled={!keepAwakeLoaded}
+            onChange={(e) => onKeepAwakeChange(e.target.value as KeepAwakePreference)}
           >
-            <Minus className="size-3.5" />
-          </Button>
-          <span role="status" aria-live="polite" className="w-10 text-center text-xs tabular-nums">
-            {fontSizePercent}%
-          </span>
-          <Button
-            size="sm"
-            variant="outline"
-            className="w-8 px-0 aria-disabled:cursor-default aria-disabled:opacity-50"
-            aria-label={tr("Increase font size")}
-            aria-disabled={!canIncreaseFontSize}
-            onClick={() => {
-              if (!canIncreaseFontSize) return;
-              increaseFontSize({ silent: true });
-            }}
-          >
-            <Plus className="size-3.5" />
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            className="aria-disabled:cursor-default aria-disabled:opacity-50"
-            aria-label={tr("Reset font size")}
-            aria-disabled={!canResetFontSize}
-            onClick={() => {
-              if (!canResetFontSize) return;
-              resetFontSize({ silent: true });
-            }}
-          >
-            {tr("Reset")}
-          </Button>
-        </div>
-        <p className="text-[11px] text-muted-foreground">{FONT_SIZE_HINT}</p>
-      </section>
+            {KEEP_AWAKE_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </Select>
+          <p className="text-2xs text-muted-foreground">
+            {tr("Prevents the computer from sleeping, so a long agent response isn't cut off. The screen can still turn off. In the background, Agetor only holds it while tasks are running.")}
+          </p>
+        </section>
+      </SettingsGroup>
 
-      <BackgroundSection />
+      <SettingsGroup title="Tasks">
+        <section className="space-y-1">
+          <label className="text-xs text-muted-foreground">{tr("Default harness for new tasks")}</label>
+          <Select value={defaultHarness} onChange={(e) => onPickDefault(e.target.value)}>
+            {enabledHarnesses.map((h) => (
+              <option key={h.id} value={h.id}>
+                {h.label}{" "}
+                {h.label.toLowerCase() !== h.kind ? `(${h.kind})` : ""}
+              </option>
+            ))}
+          </Select>
+        </section>
 
-      <section className="space-y-1">
-        <div className="flex items-center justify-between gap-4">
-          <label htmlFor="claude-sessions-launch-scan" className="text-xs text-muted-foreground">
-            {tr("Look for Claude Code and OpenCode sessions on launch")}
-          </label>
-          <Switch
-            id="claude-sessions-launch-scan"
-            data-testid="claude-sessions-launch-scan"
-            checked={launchScan}
-            onCheckedChange={setLaunchScanPref}
-            aria-label={tr("Look for Claude Code and OpenCode sessions on launch")}
-          />
-        </div>
-        <p className="text-[11px] text-muted-foreground">
-          {tr("On startup, notice Claude Code and OpenCode sessions that were started outside Agetor so you can import them.")}
-        </p>
-      </section>
+        <ArchivedHistorySection />
+      </SettingsGroup>
 
-      <section className="space-y-1">
-        <div className="flex items-center justify-between gap-4">
-          <label htmlFor="sticky-user-messages" className="text-xs text-muted-foreground">
-            {tr("Sticky user messages")}
-          </label>
-          <Switch
-            id="sticky-user-messages"
-            checked={stickyUserMessages}
-            onCheckedChange={onStickyUserMessagesChange}
-            aria-label={tr("Sticky user messages")}
-          />
-        </div>
-        <p className="text-[11px] text-muted-foreground">
-          {tr("Keep your latest sent message visible while its response scrolls. Turn this off for a standard chat list.")}
-        </p>
-      </section>
+      <SettingsGroup title="Privacy & security">
+        <section className="space-y-1">
+          <div className="flex items-center justify-between gap-4">
+            <label htmlFor="disclaim-spawned-agents" className="text-xs text-muted-foreground">
+              {tr("Keep Agetor's macOS permissions away from agents (macOS)")}
+            </label>
+            <Switch
+              id="disclaim-spawned-agents"
+              checked={disclaimSpawnedAgents}
+              // keep in sync with DISCLAIM_PREF_KEY in src/bun/disclaim.ts
+              onCheckedChange={onDisclaimSpawnedAgentsChange}
+              aria-label={tr("Keep Agetor's macOS permissions away from agents (macOS)")}
+            />
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            Agents and the programs Agetor runs in the background, such as git and harness checks, ask for macOS
+            permissions under their own name instead of Agetor's, so a grant sticks after you allow it once. Turned off,
+            they run with Agetor's macOS permissions, including the microphone if you allowed it. Only this switch can
+            turn it off, and Agetor asks again at the next launch.
+          </p>
+        </section>
+      </SettingsGroup>
 
-      <section className="space-y-1">
-        <div className="flex items-center justify-between gap-4">
-          <label htmlFor="disclaim-spawned-agents" className="text-xs text-muted-foreground">
-            {tr("Keep Agetor's macOS permissions away from agents (macOS)")}
-          </label>
-          <Switch
-            id="disclaim-spawned-agents"
-            checked={disclaimSpawnedAgents}
-            // keep in sync with DISCLAIM_PREF_KEY in src/bun/disclaim.ts
-            onCheckedChange={onDisclaimSpawnedAgentsChange}
-            aria-label={tr("Keep Agetor's macOS permissions away from agents (macOS)")}
-          />
-        </div>
-        <p className="text-[11px] text-muted-foreground">
-          Agents and the programs Agetor runs in the background, such as git and harness checks, ask for macOS
-          permissions under their own name instead of Agetor's, so a grant sticks after you allow it once. Only this
-          switch can turn it off, and Agetor asks again at the next launch.
-        </p>
-      </section>
+      <SettingsGroup title="Background">
+        <BackgroundSection />
+      </SettingsGroup>
 
-      <section className="space-y-1">
-        <div className="flex items-center justify-between gap-4">
-          <label htmlFor="fx-auto-resume" className="text-xs text-muted-foreground">
-            {tr("Auto-resume fx after a rate limit")}
-          </label>
-          <Switch
-            id="fx-auto-resume"
-            data-testid="settings-fx-auto-resume"
-            checked={fxAutoResume.enabled}
-            onCheckedChange={(enabled) => onFxAutoResumeChange({ ...fxAutoResume, enabled })}
-            aria-label={tr("Auto-resume fx after a rate limit")}
-          />
-        </div>
-        <p className="text-[11px] text-muted-foreground">
-          When fx pauses after repeated Gateway 429s, Agetor resumes the response automatically, up to {FX_AUTO_RESUME_MAX} times per pause.
-        </p>
-        <div className="flex items-center justify-between gap-4 pt-1">
-          <label htmlFor="fx-auto-resume-delay" className="text-xs text-muted-foreground">
-            {tr("Auto-resume delay (seconds)")}
-          </label>
-          <Input
-            id="fx-auto-resume-delay"
-            data-testid="settings-fx-auto-resume-delay"
-            type="number"
-            min={FX_AUTO_RESUME_MIN_DELAY_SEC}
-            max={FX_AUTO_RESUME_MAX_DELAY_SEC}
-            step={10}
-            className="w-24"
-            disabled={!fxAutoResume.enabled}
-            value={fxDelayInput}
-            onChange={(e) => setFxDelayInput(e.target.value)}
-            onBlur={commitFxDelay}
-            onKeyDown={(e) => {
-              if (e.key !== "Enter") return;
-              e.preventDefault();
-              commitFxDelay();
-              e.currentTarget.blur();
-            }}
-          />
-        </div>
-      </section>
+      {/* Renders nothing in a build that ships without the Companion. */}
+      <RemoteAccessSection />
 
-      <ArchivedHistorySection />
-
-      <section className="space-y-1">
-        <label className="text-xs text-muted-foreground">{tr("Getting started")}</label>
-        <div>
-          <Button
-            variant="outline"
-            size="sm"
-            data-testid="settings-replay-onboarding"
-            disabled={replayingOnboarding}
-            onClick={async () => {
-              if (replayingOnboarding) return;
-              setReplayingOnboarding(true);
-              // Await the write before closing — App re-reads preferences on
-              // close, so a fire-and-forget PUT can lose the race against
-              // that GET and silently discard the replay.
-              await api.setPreference(ONBOARDING_DISMISSED_PREF, "false").catch(() => {
-                // Best-effort, matching the theme/defaultHarness write idiom
-                // above — the checklist will simply not reappear if this
-                // silently fails, which is a minor papercut, not a hard
-                // error worth surfacing.
-              });
-              setReplayingOnboarding(false);
-              onClose();
-            }}
-          >
-            {tr("Show getting started guide")}
-          </Button>
-        </div>
-        <p className="text-[11px] text-muted-foreground">
-          {tr("Bring back the onboarding checklist.")}
-        </p>
-      </section>
+      <SettingsGroup title={tr("Getting started")}>
+        <section className="space-y-1">
+          <div>
+            <Button
+              variant="outline"
+              size="sm"
+              data-testid="settings-replay-onboarding"
+              disabled={replayingOnboarding}
+              onClick={async () => {
+                if (replayingOnboarding) return;
+                setReplayingOnboarding(true);
+                // Await the write before closing — App re-reads preferences on
+                // close, so a fire-and-forget PUT can lose the race against
+                // that GET and silently discard the replay.
+                // Through the shared writer, so a dismissal still being
+                // retried can't land after this and hide the guide again.
+                // Best-effort: a failed write is retried in the background.
+                await writeOnboardingChoice("false");
+                setReplayingOnboarding(false);
+                onClose();
+              }}
+            >
+              {tr("Show getting started guide")}
+            </Button>
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            {tr("Bring back the onboarding checklist.")}
+          </p>
+        </section>
+      </SettingsGroup>
     </div>
   );
 }
@@ -1808,7 +1786,8 @@ function Editor({
       setLocalError("label is required");
       return;
     }
-    const homeTrim = home.trim();
+    // Changing kind can leave another CLI's suggested home in the form.
+    const homeTrim = kind === "rovo" ? "" : home.trim();
     const homeAbs = expandTilde(homeTrim || null, homeDir);
     if (homeAbs && !homeAbs.startsWith("/")) {
       setLocalError("HOME must be an absolute path (use `/...` or `~/...`)");
@@ -1854,8 +1833,8 @@ function Editor({
       </div>
       <div className="space-y-1">
         <label className="text-xs text-muted-foreground">{tr("Harness type")}</label>
-        <div className="grid grid-cols-3 gap-1 sm:grid-cols-8">
-          {(["claude-code", "codex", "cursor", "gemini", "antigravity", "fx", "opencode", "copilot"] as AgentKind[]).map((k) => {
+        <div className="grid grid-cols-3 gap-1">
+          {(["claude-code", "codex", "cursor", "gemini", "antigravity", "fx", "opencode", "copilot", "rovo"] as AgentKind[]).map((k) => {
             const experimental = isExperimentalKind(k);
             return (
               <Button
@@ -1878,26 +1857,32 @@ function Editor({
           })}
         </div>
       </div>
-      <div className="space-y-1">
-        <label className="text-xs text-muted-foreground">
-          {HARNESS_HOME_COPY[kind].label}
-        </label>
-        <Input
-          {...IDENTIFIER_INPUT_PROPS}
-          value={home}
-          onChange={(e) => setHome(e.target.value)}
-          disabled={busy}
-          placeholder={
-            dataDir
-              ? abbreviateHome(`${dataDir}/harnesses/${HARNESS_HOME_COPY[kind].slug}`, homeDir)
-              : "~/.agetor/harnesses/claude-2"
-          }
-        />
+      {kind === "rovo" ? (
         <p className="text-[11px] leading-snug text-muted-foreground">
-          {HARNESS_HOME_COPY[kind].help}
-          {" "}Leave empty to share the default account.
+          {tr("Rovo uses the default CLI account. Sign in with")}{" "}<code>rovo login</code>.
         </p>
-      </div>
+      ) : (
+        <div className="space-y-1">
+          <label className="text-xs text-muted-foreground">
+            {HARNESS_HOME_COPY[kind].label}
+          </label>
+          <Input
+            {...IDENTIFIER_INPUT_PROPS}
+            value={home}
+            onChange={(e) => setHome(e.target.value)}
+            disabled={busy}
+            placeholder={
+              dataDir
+                ? abbreviateHome(`${dataDir}/harnesses/${HARNESS_HOME_COPY[kind].slug}`, homeDir)
+                : "~/.agetor/harnesses/claude-2"
+            }
+          />
+          <p className="text-[11px] leading-snug text-muted-foreground">
+            {HARNESS_HOME_COPY[kind].help}
+            {" "}Leave empty to share the default account.
+          </p>
+        </div>
+      )}
       <div className="space-y-1">
         <label className="text-xs text-muted-foreground">{tr("Bin override (absolute path; optional)")}</label>
         <Input
@@ -1905,9 +1890,17 @@ function Editor({
           value={bin}
           onChange={(e) => setBin(e.target.value)}
           disabled={busy}
-          placeholder="/opt/homebrew/bin/claude"
+          placeholder={kind === "rovo" ? "/usr/local/bin/rovo" : "/opt/homebrew/bin/claude"}
         />
       </div>
+      {kind === "antigravity" && (
+        <AntigravitySignInField
+          hasHome={home.trim() !== ""}
+          env={parsedEnv.env}
+          onEnvChange={(next) => setEnvText(stringifyEnv(next))}
+          disabled={busy}
+        />
+      )}
       <div className="space-y-1">
         <label className="text-xs text-muted-foreground">{tr("Env vars (one KEY=value per line)")}</label>
         <Textarea
@@ -1935,7 +1928,7 @@ function Editor({
           {tr("Cancel")}
         </Button>
         <Button onClick={submit} disabled={busy}>
-          {isEdit ? "Save" : "Add harness"}
+          {isEdit ? tr("Save") : "Add harness"}
         </Button>
       </div>
     </div>

@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, afterEach } from "bun:test";
 import { mkdtempSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,7 +14,7 @@ import { coreCredsPath, writeCoreCreds } from "../bun/core-creds.ts";
 // End-to-end: the supervisor spawns a real headless daemon, the typed client
 // talks to it over HTTP, a second ensureCore discovers the SAME daemon (no
 // double-spawn), and stopDaemon tears it down.
-test("supervisor spawns a daemon and the client talks to it", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("supervisor spawns a daemon and the client talks to it", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "agetor-cli-int-"));
   const opts = { dataDir: dir, port: 4489 };
   try {
@@ -56,8 +61,8 @@ const STUB_TOKEN = "stub-cli-token";
 let stub: ReturnType<typeof Bun.serve> | null = null;
 let stubDir: string | null = null;
 
-afterEach(() => {
-  stub?.stop(true);
+if (!AGETOR_WINDOWS_SKIP) afterEach(() => {
+  void stub?.stop(true);
   stub = null;
   if (stubDir) rmSync(stubDir, { recursive: true, force: true });
   stubDir = null;
@@ -87,7 +92,7 @@ function startStubCore(opts: { shutdownStatus?: number } = {}): Captured[] {
   return seen;
 }
 
-test("shutdownCore() sends no body, and shutdownCore('handoff') sends {\"mode\":\"handoff\"}", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("shutdownCore() sends no body, and shutdownCore('handoff') sends {\"mode\":\"handoff\"}", async () => {
   const seen = startStubCore();
   const client = new AgetorClient({ port: STUB_PORT, token: STUB_TOKEN });
 
@@ -110,7 +115,37 @@ test("shutdownCore() sends no body, and shutdownCore('handoff') sends {\"mode\":
   expect(seen[2]!.body).toBe('{"mode":"stop"}');
 });
 
-test("stopCore reports a login-item core and sends no body", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("shutdownCore reports stopTasks as accepted only when the core's answer carries it", async () => {
+  const seen = startStubCore(); // answers {ok: true}: a core that predates the field
+  const client = new AgetorClient({ port: STUB_PORT, token: STUB_TOKEN });
+  expect(await client.shutdownCore("stop", { stopTasks: true })).toEqual({ stopTasksAccepted: false });
+  expect(seen[0]!.body).toBe('{"mode":"stop","stopTasks":true}');
+  expect(await client.shutdownCore("stop")).toEqual({ stopTasksAccepted: false });
+  void stub?.stop(true);
+  stub = Bun.serve({
+    port: STUB_PORT,
+    hostname: "127.0.0.1",
+    fetch: () => Response.json({ ok: true, stopTasks: true }),
+  });
+  expect(await client.shutdownCore("stop", { stopTasks: true })).toEqual({ stopTasksAccepted: true });
+  // The core answering stopTasks to a request that did not ask for it is not an acceptance.
+  expect(await client.shutdownCore("stop")).toEqual({ stopTasksAccepted: false });
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("shutdownCore reports that the app's own dialog decides about the tasks (S44), and never as an acceptance", async () => {
+  startStubCore();
+  const client = new AgetorClient({ port: STUB_PORT, token: STUB_TOKEN });
+  void stub?.stop(true);
+  stub = Bun.serve({
+    port: STUB_PORT,
+    hostname: "127.0.0.1",
+    fetch: () => Response.json({ ok: true, tasksDecidedBy: "app" }),
+  });
+  expect(await client.shutdownCore("stop", { stopTasks: true })).toEqual({ stopTasksAccepted: false, appDecidesTasks: true });
+  expect(await client.shutdownCore("stop")).toEqual({ stopTasksAccepted: false });
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("stopCore reports a login-item core and sends no body", async () => {
   const seen = startStubCore();
   stubDir = mkdtempSync(path.join(tmpdir(), "agetor-cli-stopcore-"));
   writeCoreCreds(
@@ -146,7 +181,7 @@ test("stopCore reports a login-item core and sends no body", async () => {
   expect(await stopDaemon(stubDir)).toBe(true);
 });
 
-test("stopCore swallows a failed or dropped shutdown request (the core exits as it answers)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("stopCore swallows a failed or dropped shutdown request (the core exits as it answers)", async () => {
   startStubCore({ shutdownStatus: 500 });
   stubDir = mkdtempSync(path.join(tmpdir(), "agetor-cli-stopcore-"));
   writeCoreCreds(
@@ -168,7 +203,7 @@ test("stopCore swallows a failed or dropped shutdown request (the core exits as 
   expect((await stopCore(stubDir)).stopped).toBe(true);
 });
 
-test("stopCore with no core running reports stopped:false", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("stopCore with no core running reports stopped:false", async () => {
   stubDir = mkdtempSync(path.join(tmpdir(), "agetor-cli-stopcore-"));
   expect(await stopCore(stubDir)).toEqual({ stopped: false });
   expect(await stopDaemon(stubDir)).toBe(false);

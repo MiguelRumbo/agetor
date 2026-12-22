@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { FilePlus, FolderPlus, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { InfoTip } from "@/components/ui/info-tip";
 import { cn } from "@/lib/utils";
 import { iconForRef, refBasename } from "@/lib/file-icons";
 import { captureDroppedOrPastedItems } from "@/lib/capture-refs";
@@ -33,12 +32,14 @@ export function dropHintMessage(
   { items, skipped, skippedFolders, error }: Pick<CaptureResult, "items" | "skipped" | "skippedFolders" | "error">,
   messages: { partialFolder: string; allFolder: string; nothingToAttach: string },
 ): string | null {
-  if (error) return `Couldn't attach: ${error}`;
+  if (error) return t("Couldn't attach: {error}", { error });
   if (skippedFolders > 0 && items.length > 0) return messages.partialFolder;
   if (skippedFolders > 0) return messages.allFolder;
   if (skipped > 0 && !items.length) return messages.nothingToAttach;
   return null;
 }
+
+const REFS_HELP = t("Attach files or folders with the buttons or drag from Finder. Absolute paths are inlined into the prompt as text.");
 
 interface Props {
   refs: TaskReference[];
@@ -70,7 +71,7 @@ export function ReferencesPicker({
   refs,
   onChange,
   variant,
-  label = "Files / Folders",
+  label = t("Files / Folders"),
   startingFolder,
   className,
 }: Props) {
@@ -87,9 +88,12 @@ export function ReferencesPicker({
     if (wasEmptyRef.current && refs.length > 0) setOpen(true);
     wasEmptyRef.current = refs.length === 0;
   }, [refs.length]);
+  // What is picked or dropped lands after a wait: it is added to what is attached by then, not to the list of the click.
+  const refsRef = useRef(refs);
+  refsRef.current = refs;
   const append = (additions: TaskReference[]) => {
-    const next = mergeRefs(refs, additions);
-    if (next !== refs) onChange(next);
+    const next = mergeRefs(refsRef.current, additions);
+    if (next !== refsRef.current) onChange(next);
   };
 
   const remove = (p: string) => onChange(refs.filter((r) => r.path !== p));
@@ -104,7 +108,7 @@ export function ReferencesPicker({
       const picked = await api.pickRefs(mode, startingFolder);
       if (picked.length) append(picked);
     } catch (e) {
-      setHint(`Couldn't open the picker: ${(e as Error).message}`);
+      setHint(t("Couldn't open the picker: {error}", { error: (e as Error).message }));
     } finally {
       setPicking(false);
     }
@@ -117,9 +121,9 @@ export function ReferencesPicker({
     setHint(null);
     const result = await captureDroppedOrPastedItems(e.dataTransfer, { kind: "drop" });
     setHint(dropHintMessage(result, {
-      partialFolder: "Attached the files — one folder couldn't be attached; use the folder picker above.",
-      allFolder: "Couldn't attach the folder — use the folder picker above instead.",
-      nothingToAttach: "Drag a file from Finder, or a screenshot from the macOS thumbnail.",
+      partialFolder: t("Attached the files — one folder couldn't be attached; use the folder picker above."),
+      allFolder: t("Couldn't attach the folder — use the folder picker above instead."),
+      nothingToAttach: t("Drag a file from Finder, or a screenshot from the macOS thumbnail."),
     }));
     append(result.items.map((i) => i.ref));
   };
@@ -176,10 +180,10 @@ export function ReferencesPicker({
         size="sm"
         disabled={picking}
         data-testid="refs-pick-files"
-        className="h-6 gap-1 px-2 text-[11px]"
+        className="h-8 gap-1 px-2.5 text-xs"
         onClick={(e) => { e.stopPropagation(); void pick("files"); }}
       >
-        <FilePlus className="size-3" /> Files
+        <FilePlus className="size-3.5" aria-hidden />{" "}{t("Files")}
       </Button>
       <Button
         type="button"
@@ -187,10 +191,10 @@ export function ReferencesPicker({
         size="sm"
         disabled={picking}
         data-testid="refs-pick-folder"
-        className="h-6 gap-1 px-2 text-[11px]"
+        className="h-8 gap-1 px-2.5 text-xs"
         onClick={(e) => { e.stopPropagation(); void pick("folder"); }}
       >
-        <FolderPlus className="size-3" /> Folder
+        <FolderPlus className="size-3.5" aria-hidden />{" "}{t("Folder")}
       </Button>
     </div>
   );
@@ -226,7 +230,7 @@ export function ReferencesPicker({
         ) : (
           <div className="flex items-center justify-end">{buttons}</div>
         )}
-        {hint && <p className="mt-1 text-[10px] text-muted-foreground">{hint}</p>}
+        {hint && <p className="mt-1 text-3xs text-muted-foreground">{hint}</p>}
         {dropOverlay}
       </div>
     );
@@ -238,7 +242,7 @@ export function ReferencesPicker({
       onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}
       data-testid="refs-dropzone-expandable"
       className={cn(
-        "relative rounded-md border border-border/60 bg-card/40 px-2 py-1.5",
+        "relative rounded-md border border-input bg-background/40 px-2.5 py-1.5",
         dragging && "border-primary/60 bg-primary/5",
         className,
       )}
@@ -248,24 +252,22 @@ export function ReferencesPicker({
     >
       <summary
         data-testid="refs-summary"
-        className="flex cursor-pointer items-center justify-between gap-2 text-[11px] text-muted-foreground"
+        className="flex min-h-8 cursor-pointer items-center justify-between gap-2 text-xs font-medium text-muted-foreground"
       >
         <span className="inline-flex items-center gap-1">
           {label}{" "}
           {refs.length > 0 && <span className="font-mono">({refs.length})</span>}
-          <InfoTip
-            text={t("Attach files or folders with the buttons or drag from Finder. Absolute paths are inlined into the prompt as text.")}
-            label={t("About files and folders")}
-            align="left"
-          />
         </span>
         {buttons}
       </summary>
       <div className="mt-1.5 space-y-1">
         {refs.length > 0
           ? chips
-          : <p className="text-[10px] text-muted-foreground">{t("No files attached yet.")}</p>}
-        {hint && <p className="text-[10px] text-muted-foreground">{hint}</p>}
+          : <p className="text-3xs text-muted-foreground">{t("No files attached yet.")}</p>}
+        {/* Plain text, not an InfoTip: this picker renders inside the Git launch dialogs, where a
+            portaled tip's Escape would close the dialog and drop the draft (docs/architecture/task-launch-ui.md). */}
+        <p className="text-3xs text-muted-foreground">{REFS_HELP}</p>
+        {hint && <p className="text-3xs text-muted-foreground">{hint}</p>}
       </div>
       {dropOverlay}
     </details>

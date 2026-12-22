@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, afterAll } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,14 +30,13 @@ import { SPAWN_RESPONSE_BUDGET_MS, type GlobalEvent } from "../shared/types.ts";
 process.env.AGETOR_DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-send-budget-"));
 process.env.AGETOR_CLAUDE_DRIVER = "fake";
 process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
-process.env.AGETOR_TMUX_BIN = "/bin/echo";
 process.env.AGETOR_CLAUDE_ARGS = "";
 process.env.AGETOR_CODEX_DRIVER = "fake";
 delete process.env.AGETOR_SKIP_CLI_VERSION_FLOOR;
 
 const scratch = mkdtempSync(path.join(tmpdir(), "agetor-send-budget-scratch-"));
 
-afterAll(() => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
   rmTestDataDir(process.env.AGETOR_DATA_DIR!);
   rmSync(scratch, { recursive: true, force: true });
 });
@@ -142,7 +146,10 @@ async function makeCodexTask(title: string) {
  * Synchronous refusal and fast path
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("sync refusal: an unknown run answers immediately with no pending key", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("sync refusal: an unknown run answers immediately with no pending key", async () => {
+  // Warm db.ts (98 SQLite migrations) before timing the refusal itself so a
+  // fresh isolated process measures sendInput, not cold DB bootstrap.
+  await import("./db.ts");
   const { sendInput } = await import("./orchestrator.ts");
   const before = Date.now();
   const res = await sendInput("run-does-not-exist-send-budget", "hi", { bounded: true });
@@ -151,7 +158,7 @@ test("sync refusal: an unknown run answers immediately with no pending key", asy
   expect("pending" in res).toBe(false);
 });
 
-test("fast path: a quick delivered send has no pending key at all", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fast path: a quick delivered send has no pending key at all", async () => {
   delete process.env.AGETOR_FAKE_CLAUDE_SPAWN_DELAY_MS;
   const { startTask, sendInput } = await import("./orchestrator.ts");
   const { tasks } = await import("./db.ts");
@@ -179,7 +186,7 @@ test("fast path: a quick delivered send has no pending key at all", async () => 
  * Slow pre-dispatch → pending, then late success / failure
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("slow pre-dispatch (held teardown): answers pending with the addressed run; a late delivered:true emits no send-failed", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("slow pre-dispatch (held teardown): answers pending with the addressed run; a late delivered:true emits no send-failed", async () => {
   delete process.env.AGETOR_FAKE_CLAUDE_SPAWN_DELAY_MS;
   const { sendInput } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
@@ -216,7 +223,7 @@ test("slow pre-dispatch (held teardown): answers pending with the addressed run;
   }
 });
 
-test("slow pre-dispatch then restore failure: raw text re-stashed into the backlog and exactly one send-failed fires", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("slow pre-dispatch then restore failure: raw text re-stashed into the backlog and exactly one send-failed fires", async () => {
   delete process.env.AGETOR_FAKE_CLAUDE_SPAWN_DELAY_MS;
   const { createTask, sendInput } = await import("./orchestrator.ts");
   const { tasks } = await import("./db.ts");
@@ -281,7 +288,7 @@ test("slow pre-dispatch then restore failure: raw text re-stashed into the backl
   }
 });
 
-test("slow codex floor refusal: raw text re-stashed and exactly one send-failed fires", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("slow codex floor refusal: raw text re-stashed and exactly one send-failed fires", async () => {
   const { sendInput } = await import("./orchestrator.ts");
   const { tasks } = await import("./db.ts");
 
@@ -314,7 +321,7 @@ test("slow codex floor refusal: raw text re-stashed and exactly one send-failed 
   }
 });
 
-test("late floor refusal on an archived task does not un-archive it (floor check precedes the archivedAt clear)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("late floor refusal on an archived task does not un-archive it (floor check precedes the archivedAt clear)", async () => {
   const { sendInput } = await import("./orchestrator.ts");
   const { tasks } = await import("./db.ts");
 
@@ -352,7 +359,7 @@ test("late floor refusal on an archived task does not un-archive it (floor check
  * Slow claude mint: the pending runId is the NEW run
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("slow claude mint: pending answer carries the newly minted run's id, not the addressed one", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("slow claude mint: pending answer carries the newly minted run's id, not the addressed one", async () => {
   delete process.env.AGETOR_FAKE_CLAUDE_SPAWN_DELAY_MS;
   const { startTask, sendInput } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");

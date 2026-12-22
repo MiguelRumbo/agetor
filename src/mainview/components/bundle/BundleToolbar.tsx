@@ -52,7 +52,7 @@ export function BundleToolbar({
       </label>
       <div className="ml-auto flex items-center gap-1">
         <Button variant="ghost" size="sm" data-testid="bundle-import-open" onClick={onImport} className="gap-1">
-          <Upload className="size-3.5" aria-hidden /> Import
+          <Upload className="size-3.5" aria-hidden />{" "}{t("Import")}
         </Button>
         <Button
           variant="ghost"

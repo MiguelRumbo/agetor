@@ -28,7 +28,7 @@ let currentClient: AgetorClient | null = null;
 const outputs: string[] = [];
 const jsonOutputs: unknown[] = [];
 
-mock.module("../context.ts", () => ({
+void mock.module("../context.ts", () => ({
   ...realContextSnapshot,
   getClient: async () => {
     if (!currentClient) throw new Error("no fake client set for this test");
@@ -36,7 +36,7 @@ mock.module("../context.ts", () => ({
   },
 }));
 
-mock.module("../output.ts", () => ({
+void mock.module("../output.ts", () => ({
   ...realOutputSnapshot,
   isTTY: false,
   c: {
@@ -60,8 +60,8 @@ mock.module("../output.ts", () => ({
 }));
 
 afterAll(() => {
-  mock.module("../context.ts", () => realContextSnapshot);
-  mock.module("../output.ts", () => realOutputSnapshot);
+  void mock.module("../context.ts", () => realContextSnapshot);
+  void mock.module("../output.ts", () => realOutputSnapshot);
 });
 
 const {
@@ -884,6 +884,17 @@ test("pipelineStatusLines: status/progress header, blocked, active, and history 
   expect(text).toContain("succeeded");
 });
 
+test("pipelineStatusLines: a looping done run prints Done with its run counts", () => {
+  const run = pipelineRun();
+  // s1 ran three times and s2 twice; both distinct steps finished.
+  const rec = (seq: number, stepId: string) => ({
+    seq, stepId, taskId: `t${seq}`, startedAt: seq, endedAt: seq + 1, outcome: "succeeded" as const, handoff: null, nextStepIds: [],
+  });
+  const done = { ...run, status: "done" as const, active: [], blocked: [], history: [rec(1, "s1"), rec(2, "s2"), rec(3, "s1"), rec(4, "s1"), rec(5, "s2")] };
+  const text = pipelineStatusLines(task({ pipelineRun: done }), []).join("\n");
+  expect(text).toContain("steps: ✓ Done (5 step runs · 3 re-runs)");
+});
+
 test("pipelineStatusLines: the task title and block messages are free text (escapeFreeText)", () => {
   const run = pipelineRun();
   const t = task({
@@ -904,6 +915,56 @@ test("pipelineStatusLines: an active step's own live column is shown when its st
   const steps = [task({ id: "step-task-1", column: "blocked", pipelineId: undefined })];
   const lines = pipelineStatusLines(t, steps);
   expect(lines.join("\n")).toContain("blocked");
+});
+
+test("pipelineStatusLines: each execution lists its helpers (persona, status, task id), never as steps", () => {
+  const base = pipelineRun();
+  const helper = (taskId: string, persona: string, status: "running" | "succeeded" | "failed" | "cancelled") => ({
+    taskId, profileId: `prof-${persona}`, persona, task: "look", status,
+  });
+  const round = (seq: number, helpers: ReturnType<typeof helper>[]) => ({
+    seq, requestedAt: 0, source: "block" as const, nonce: "0a1b2c3d", helpers, rejected: [], deliveredAt: null,
+  });
+  const run = pipelineRun({
+    history: [
+      { ...base.history[0]!, delegations: [round(1, [helper("aaaaaaaa-1", "Docs\u001b[2J", "succeeded")])] },
+      {
+        seq: 2, stepId: "s2", taskId: "step-task-1", startedAt: 1, endedAt: null, outcome: null, handoff: null,
+        nextStepIds: [],
+        delegations: [
+          round(1, [helper("bbbbbbbb-1", "Reviewer", "failed"), helper("cccccccc-1", "Reviewer", "cancelled")]),
+          round(2, [helper("dddddddd-1", "Tester", "running"), helper("eeeeeeee-1", "", "running")]),
+        ],
+      },
+    ],
+  });
+  const steps = [
+    task({ id: "step-task-1", column: "review", pipelineId: undefined }),
+    task({ id: "dddddddd-1", column: "blocked", pipelineId: undefined, helperOfTaskId: "step-task-1" }),
+    task({ id: "eeeeeeee-1", column: "running", pipelineId: undefined, helperOfTaskId: "step-task-1" }),
+  ];
+
+  const lines = pipelineStatusLines(task({ pipelineRun: run }), steps);
+  const at = (needle: string) => {
+    const i = lines.findIndex((l) => l.includes(needle));
+    expect(i).toBeGreaterThanOrEqual(0);
+    return i;
+  };
+
+  expect(lines[at("aaaaaaaa")]).toBe("       ↳ helper Docs\\u001b[2J  succeeded  aaaaaaaa");
+  expect(lines[at("bbbbbbbb")]).toBe("       ↳ helper Reviewer  failed  bbbbbbbb");
+  expect(lines[at("cccccccc")]).toBe("       ↳ helper Reviewer  cancelled  cccccccc");
+  // A running helper waiting on an answer shows its column; a running one doesn't repeat itself.
+  expect(lines[at("dddddddd")]).toBe("       ↳ helper Tester  running  dddddddd  blocked");
+  expect(lines[at("eeeeeeee")]).toBe("       ↳ helper prof-  running  eeeeeeee");
+  // Under their own execution, in round order.
+  expect(at("1. Investigate")).toBeLessThan(at("aaaaaaaa"));
+  expect(at("aaaaaaaa")).toBeLessThan(at("2. Fix"));
+  expect(at("2. Fix")).toBeLessThan(at("bbbbbbbb"));
+  expect(at("cccccccc")).toBeLessThan(at("dddddddd"));
+  // The active section lists the step execution only.
+  const active = lines.slice(at("active:") + 1, at("history (oldest first):")).filter((l) => l !== "");
+  expect(active).toEqual(["    ▸ Fix  step-tas  review"]);
 });
 
 test("pipelineStatusLines: history rows print the response kind and (reminded) when set", () => {
@@ -1310,6 +1371,17 @@ test("cmdPipeline restart --json: prints the raw { runId, pending? } response", 
 });
 
 // ── cmdPipeline: status (task-scoped) ────────────────────────────────────
+
+test("cmdPipeline status: a helper task's id is refused as a helper, pointing at the pipeline task", async () => {
+  currentClient = makeClient({
+    listTasks: async () => [
+      task({ id: "helper-1", pipelineId: null, pipelineParentId: "parent-1", helperOfTaskId: "step-task-1" }),
+    ],
+  });
+  await expect(cmdPipeline(["status", "helper-1"], flags)).rejects.toThrow(
+    '"helper-1" is a helper task of pipeline task parent-1 — target that id instead',
+  );
+});
 
 test("cmdPipeline status: missing ref throws the usage error", async () => {
   currentClient = makeClient({ listTasks: async () => [] });

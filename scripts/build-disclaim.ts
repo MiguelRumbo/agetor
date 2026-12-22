@@ -20,8 +20,8 @@
 // Developer ID certificate", "signature does not include a secure timestamp",
 // "does not have the hardened runtime enabled"). So: sign inside-out with
 // --options runtime --timestamp under the release Developer ID when
-// ELECTROBUN_DEVELOPER_ID is set, exactly like scripts/fetch-tmux.ts and
-// scripts/build-notifier.ts do for their own nested binaries.
+// ELECTROBUN_DEVELOPER_ID is set, exactly like
+// scripts/build-notifier.ts does for its own nested binary.
 //
 // Idempotent: skips when the built binary is newer than both sources AND the
 // .signed-by stamp records the identity we'd sign with now — without that
@@ -59,6 +59,12 @@ async function run(cmd: string[], opts: { silent?: boolean } = {}): Promise<stri
 }
 
 async function main() {
+  if (process.platform !== "darwin") {
+    // The disclaim helper isolates macOS TCC responsibility; no Windows
+    // equivalent is needed (coreSpawn falls through to a plain spawn).
+    console.log("[build-disclaim] non-darwin host — skipping the macOS disclaim helper");
+    return;
+  }
   if (process.platform !== "darwin") {
     // Same reasoning as build-notifier.ts: electrobun's dev watcher
     // fs.watch()es every `copy` source dir (including vendor/disclaim)

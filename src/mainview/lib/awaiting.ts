@@ -1,4 +1,5 @@
-/**
+
+import { t } from "@/lib/i18n";/**
  * The board card's "waiting on you" look and wording, shared by every
  * surface that has to read the same as the card: the kanban `TaskCard`
  * itself and the pipeline run view's `StepNode` (a step that needs the
@@ -17,9 +18,9 @@
  * approval heuristic), so promising a Q&A flow would be wrong.
  */
 export function awaitingLabel(pendingCount: number): string {
-  if (pendingCount > 1) return `Answer (${pendingCount})`;
-  if (pendingCount === 1) return "Answer";
-  return "Review";
+  if (pendingCount > 1) return t("Answer ({count})", { count: pendingCount });
+  if (pendingCount === 1) return t("Answer");
+  return t("Review");
 }
 
 /** The static amber ring around a card/node that is waiting on the user.

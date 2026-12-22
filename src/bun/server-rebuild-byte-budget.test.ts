@@ -48,10 +48,10 @@ beforeAll(async () => {
   server = startApiServer() as unknown as { stop: () => void; port: number };
   token = API_TOKEN;
   // Deferred until after db.ts/server.ts are loaded (and AGETOR_DATA_DIR is
-  // already captured) — claude-tmux.ts statically imports `{ tasks }` from
-  // db.ts, so a top-level static import here would risk winning the
+  // already captured) — claude-session-tailer.ts statically imports `{ tasks }` from
+  // db-async.ts (which loads db.ts under test), so a top-level static import here would risk winning the
   // module-load race against this file's own env-var assignment above.
-  ({ encodeProjectPath } = await import("./claude-tmux.ts"));
+  ({ encodeProjectPath } = await import("./claude-session-path.ts"));
 });
 
 afterAll(() => {
@@ -307,7 +307,7 @@ function makeClaudeHarnessAlias(): { id: string; home: string } {
 
 /** Seeds a task + run whose `claudeSessionId` points at a synthetic JSONL
  *  file written under the alias harness's `home`, at the exact path
- *  `jsonlPathFor`/`encodeProjectPath` (claude-tmux.ts) would resolve for
+ *  `jsonlPathFor`/`encodeProjectPath` (claude-session-path.ts) would resolve for
  *  this (cwd, sessionId, configDir) triple. `lineCount` assistant-text
  *  lines of `lineLen` bytes each, prefixed `L###-` for content-based
  *  window assertions. */
@@ -391,4 +391,22 @@ test("/runs/:id/rebuild-events without `limit` keeps the bare `{events, source}`
   expect(events[events.length - 1]!.data.startsWith("L009-")).toBe(true);
   expect("hasMore" in body).toBe(false);
   expect(typeof body.source).toBe("string");
+});
+
+test("/runs/:id/rebuild-events carries throughEventId: the run_events id high-water read before the transcript was opened", async () => {
+  // The panel judges the replay rows it is still receiving by it
+  // (src/mainview/lib/rebuilt-mask.ts): every row stored before the request
+  // is at or below it, and a row stored afterwards is above it.
+  const { runId } = seedRebuildFixture(10, 1000);
+  runs.appendEvent(runId, "status", "stored before the rebuild");
+  const before = runs.eventIdHighWater();
+
+  for (const query of ["?limit=50", ""]) {
+    const res = await authedFetch(`/runs/${runId}/rebuild-events${query}`);
+    expect(res.status).toBe(200);
+    const body = await res.json() as { throughEventId?: number };
+    expect(body.throughEventId).toBe(before);
+  }
+  const after = runs.appendEvent(runId, "status", "stored after the rebuild");
+  expect(after!.id).toBeGreaterThan(before);
 });

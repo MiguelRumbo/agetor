@@ -1,6 +1,8 @@
+import { isImeKey } from "@/lib/ime-key";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { api, type AvailableExtension } from "@/lib/api";
+import { useClaudeExtVersion } from "@/lib/claude-ext-store";
 import { IDENTIFIER_INPUT_PROPS } from "@/lib/identifier-input";
 import { cn } from "@/lib/utils";
 import { AGENT_PROFILE_LIMITS, normalizeSkillName, skillQueryText } from "../../../shared/agent-profile.ts";
@@ -8,11 +10,36 @@ import { t } from "@/lib/i18n";
 
 // Per-harness-id suggestion cache, module-level so switching tabs or
 // remounting the profile form doesn't re-walk the harness's skill/plugin
-// dirs on every mount — same rationale as `useAgentProfiles`'s cache.
+// dirs on every mount — same rationale as `useAgentProfiles`'s cache. It is
+// of one `useClaudeExtVersion`: a skill or plugin added, removed or switched
+// starts it again.
 const suggestionCache = new Map<string, AvailableExtension[]>();
 const suggestionInFlight = new Map<string, Promise<AvailableExtension[]>>();
+let suggestionVersion = 0;
+// The last list of each harness that could be read, whatever its version: what a failed re-read falls back to.
+const lastSuggestions = new Map<string, AvailableExtension[]>();
 
-async function fetchSkillSuggestions(harnessId: string): Promise<AvailableExtension[]> {
+/** The cache is the process's, and only a newer version starts it again: a test that counts versions from its own start clears it. */
+export const __skillSuggestionsForTest = {
+  reset(): void {
+    suggestionVersion = 0;
+    suggestionCache.clear();
+    suggestionInFlight.clear();
+    lastSuggestions.clear();
+  },
+};
+
+/**
+ * `asked`: the store's version, at the call. A list read before it changed is not used again; a call that comes late, for an
+ * older version, takes nothing from the newer one and gets its list.
+ */
+export async function fetchSkillSuggestions(harnessId: string, asked: number): Promise<AvailableExtension[]> {
+  const version = Math.max(asked, suggestionVersion);
+  if (version > suggestionVersion) {
+    suggestionVersion = version;
+    suggestionCache.clear();
+    suggestionInFlight.clear();
+  }
   const cached = suggestionCache.get(harnessId);
   if (cached) return cached;
   let inFlight = suggestionInFlight.get(harnessId);
@@ -24,14 +51,17 @@ async function fetchSkillSuggestions(harnessId: string): Promise<AvailableExtens
         // Cache only on success — a failed fetch is never cached (matches
         // the repo-wide rule), so the next mount/focus retries instead of
         // being stuck on an empty suggestion list forever.
-        suggestionCache.set(harnessId, result);
+        if (suggestionVersion === version) {
+          suggestionCache.set(harnessId, result);
+          lastSuggestions.set(harnessId, result);
+        }
         return result;
       })
-      // A fetch failure just means no suggestions this time — free text
-      // still works.
-      .catch(() => [] as AvailableExtension[])
+      // A failure keeps what this harness had; with nothing yet it just means
+      // no suggestions this time — free text still works.
+      .catch(() => lastSuggestions.get(harnessId) ?? [])
       .finally(() => {
-        suggestionInFlight.delete(harnessId);
+        if (suggestionVersion === version) suggestionInFlight.delete(harnessId);
       });
     suggestionInFlight.set(harnessId, inFlight);
   }
@@ -67,20 +97,22 @@ export function SkillsPicker({ value, onChange, harnessId, disabled, className }
   const [suggestions, setSuggestions] = useState<AvailableExtension[]>([]);
   const rootRef = useRef<HTMLDivElement>(null);
   const listboxId = useId();
+  const version = useClaudeExtVersion();
 
-  useEffect(() => {
-    if (!harnessId) {
-      setSuggestions([]);
-      return;
-    }
-    let cancelled = false;
-    void fetchSkillSuggestions(harnessId).then((rows) => {
-      if (!cancelled) setSuggestions(rows);
+  // The read whose list is shown: one asked for before it, for another account, an older version or a picker that is gone by
+  // then, is not.
+  const lastRead = useRef(0);
+  const readSuggestions = (id: string): void => {
+    const read = ++lastRead.current;
+    void fetchSkillSuggestions(id, version).then((rows) => {
+      if (lastRead.current === read) setSuggestions(rows);
     });
-    return () => {
-      cancelled = true;
-    };
-  }, [harnessId]);
+  };
+  useEffect(() => {
+    if (harnessId) readSuggestions(harnessId);
+    else setSuggestions([]);
+    return () => void lastRead.current++;
+  }, [harnessId, version]);
 
   useEffect(() => {
     if (!open) return;
@@ -145,6 +177,7 @@ export function SkillsPicker({ value, onChange, harnessId, disabled, className }
       setActive((i) => (i <= 0 ? filtered.length - 1 : i - 1));
       return;
     }
+    if (e.key === "Enter" && isImeKey(e)) return;
     if (e.key === "Enter" || e.key === "Tab" || e.key === ",") {
       // Shift+Tab must never commit — it's a backward focus move, not a
       // commit gesture, regardless of what's typed or highlighted.
@@ -219,7 +252,7 @@ export function SkillsPicker({ value, onChange, harnessId, disabled, className }
           }}
           onFocus={() => {
             setOpen(true);
-            if (harnessId) void fetchSkillSuggestions(harnessId).then(setSuggestions);
+            if (harnessId) readSuggestions(harnessId);
           }}
           onKeyDown={onKeyDown}
           placeholder={atLimit ? "" : "Add a skill…"}

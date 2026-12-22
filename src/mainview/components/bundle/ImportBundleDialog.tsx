@@ -901,7 +901,7 @@ export function ImportBundleDialog({
                     ? planChanged
                       ? "Import updated plan"
                       : `Import ${countsSummary({ agents: plan.agents.length, pipelines: plan.pipelines.length })}`
-                    : "Import"}
+                    : t("Import")}
               </Button>
             )}
           </div>

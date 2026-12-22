@@ -7,6 +7,7 @@
 import { harnessMoveNote, harnessStackBannerMode, memberReasonText } from "../../shared/harness-stack.ts";
 import type { Task } from "../../shared/types.ts";
 import { formatResetClock } from "./stack-badge.ts";
+import { t } from "./i18n";
 
 export type HarnessStackBannerView =
   | { kind: "pending"; text: string }
@@ -44,7 +45,7 @@ export function harnessStackBannerView(
   const state = task.harnessState;
   const mode = harnessStackBannerMode(state, now);
   if (mode === "pending" && state?.pendingSwap) {
-    return { kind: "pending", text: `Switching to ${labelOf(state.pendingSwap.to)}…` };
+    return { kind: "pending", text: t("Switching to {account}…", { account: labelOf(state.pendingSwap.to) }) };
   }
   if (mode === "moved" && state?.lastMove) {
     const to = labelOf(state.lastMove.to);
@@ -57,13 +58,13 @@ export function harnessStackBannerView(
   // entire retry run and Run now answered "task already running" (review
   // S20). A running task with the marker IS the retry run.
   if (ex.inFlight === true || task.column === "running") {
-    const attempt = `attempt ${Math.min(ex.attempts + 1, ex.max)}/${ex.max}`;
+    const attempt = t("attempt {n}/{max}", { n: Math.min(ex.attempts + 1, ex.max), max: ex.max });
     const account = labelOf(task.agent);
     return {
       kind: "retry-running",
       text: ex.reason === "no-usable-member"
-        ? `Running on ${account} (${attempt}).`
-        : `Running on ${account} after a quota reset (${attempt}).`,
+        ? t("Running on {account} ({attempt}).", { account, attempt })
+        : t("Running on {account} after a quota reset ({attempt}).", { account, attempt }),
     };
   }
   const targetAt = ex.nextAttemptAt;
@@ -74,17 +75,17 @@ export function harnessStackBannerView(
   const retrying = targetAt <= 0 && ex.reason !== "no-usable-member" && ex.attempts < ex.max;
   const earliest = ex.earliestResetAtMs;
   const resetNote = earliest != null && earliest > 0 && ex.reason !== "no-usable-member"
-    ? ` Next reset around ${formatResetClock(earliest, now)}.`
+    ? ` ${t("Next reset around {time}.", { time: formatResetClock(earliest, now) })}`
     : "";
   const base = ex.attempts >= ex.max
-    ? "Every account in this stack is out of quota — run the task manually after a reset."
+    ? t("Every account in this stack is out of quota — run the task manually after a reset.")
     : targetAt > 0
       ? ex.reason === "no-usable-member"
-        ? `No account in this stack can run this task — retrying in ${formatCountdown(secondsLeft)} (attempt ${ex.attempts + 1}/${ex.max}).`
-        : `Every account in this stack is out of quota — retrying in ${formatCountdown(secondsLeft)} (attempt ${ex.attempts + 1}/${ex.max}).`
+        ? t("No account in this stack can run this task — retrying in {time} (attempt {n}/{max}).", { time: formatCountdown(secondsLeft), n: ex.attempts + 1, max: ex.max })
+        : t("Every account in this stack is out of quota — retrying in {time} (attempt {n}/{max}).", { time: formatCountdown(secondsLeft), n: ex.attempts + 1, max: ex.max })
       : retrying
-        ? `Retrying on the next available account (attempt ${ex.attempts + 1}/${ex.max})…`
-        : "No account in this stack can run this task — fix one in Settings → Harnesses.";
+        ? t("Retrying on the next available account (attempt {n}/{max})…", { n: ex.attempts + 1, max: ex.max })
+        : t("No account in this stack can run this task — fix one in Settings → Harnesses.");
   return {
     kind: "exhausted",
     text: `${base}${resetNote}`,

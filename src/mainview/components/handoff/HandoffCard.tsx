@@ -55,7 +55,7 @@ function OpenButton({ onClick, testId = "handoff-card-open" }: { onClick: () => 
       className="ml-auto inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-border/60 px-2 text-xs text-muted-foreground hover:bg-muted/50 hover:text-foreground"
     >
       <Maximize2 className="size-3" aria-hidden />
-      Open
+      {t("Open")}
     </button>
   );
 }
@@ -270,7 +270,7 @@ export const InvalidHandoffCard = memo(function InvalidHandoffCard({
     >
       <div className="flex items-center gap-1.5 text-xs font-medium text-danger">
         <CircleAlert className="size-3.5 shrink-0" aria-hidden />
-        Invalid handoff
+        {t("Invalid handoff")}
       </div>
       <p className="mt-1 whitespace-pre-wrap break-words text-xs text-danger">{error}</p>
       {raw !== null && raw !== "" && (

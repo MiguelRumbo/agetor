@@ -3,6 +3,8 @@ import type {
   AgentProfile,
   AgentStatus,
   AppEvent,
+  AvailableCommand,
+  AvailableExtension,
   BackgroundStatus,
   BranchInfo,
   BranchNamingConfig,
@@ -10,6 +12,7 @@ import type {
   DbCompactResult,
   DbStats,
   DiscoveredAccount,
+  EntrySource,
   GlobalEvent,
   HarnessLimitState,
   HarnessStack,
@@ -55,6 +58,9 @@ import type {
   GitHubPullMergeability,
   GitHubPullMergeMethod,
   GitHubPullReviewCommentsResult,
+  GitHubPullReview,
+  GitHubPullReviewSummary,
+  GitHubPullReviewsResult,
   GitHubPullReviewThreadsResult,
   GitHubPullMergeResult,
   GitHubPullReviewEvent,
@@ -99,17 +105,26 @@ import type {
   TaskEventsReplayMeta,
   TaskGitStatus,
   TaskTeardownPreview,
+  TaskDraft,
   TaskReference,
   TaskType,
   TerminalTab,
+  TmuxPromptAnswerBody,
   UpdateStatus,
   WorktreeGitStatus,
   WorktreeInfo,
   WorktreeTeardownResult,
 } from "../../shared/types.ts";
-import { TASK_EVENTS_REPLAY_META_EVENT } from "../../shared/types.ts";
+import type { RemoteDevicesResult, RemoteLogResult } from "../../shared/remote-types.ts";
+import type {
+  DictationErrorCode,
+  DictationModelId,
+  DictationSettings,
+  DictationStatus,
+} from "../../shared/dictation.ts";
+import { TASK_EVENTS_REPLAY_META_EVENT, taskListPath, type QueueResponse, type TaskDelta, type TaskListOptions } from "../../shared/types.ts";
+import { isTaskDelta, taskDeltaPath } from "../../shared/task-delta.ts";
 import { parseReplayMeta } from "../../shared/task-stream-resume.ts";
-import type { NotificationKind } from "../../shared/os-notification.ts";
 import type { DiscoveredModel } from "../../shared/model-options.ts";
 import type {
   BundleExportResponse,
@@ -118,10 +133,46 @@ import type {
   BundleSelection,
 } from "../../shared/bundle.ts";
 import type { BundleImportOptions, BundleImportPlan, BundleImportResponse } from "../../shared/bundle-import.ts";
+import {
+  ACCEPT_REPLACE_PARAM,
+  EXT_ERROR_CODES,
+  type AskAnswerRequest,
+  type ClaudeExtRoute,
+  type ClaudeExtRoutes,
+  type ConnectorAddRequest,
+  type CensusPickRequest,
+  type ExtConfigScope,
+  type ExtErrorBody,
+  type ExtErrorCode,
+  type ExtErrorExtras,
+  type ExtScope,
+  type FolderAddRequest,
+  type FolderRemoveRequest,
+  type HookAddRequest,
+  type HookRemoveRequest,
+  type HookUpdateRequest,
+  type MarketplaceAddRequest,
+  type PluginInstallRequest,
+  type PluginOptionsRequest,
+  type PluginScopeRequest,
+  type ProjectServerDecisionRequest,
+  type RuleAddRequest,
+  type RuleRemoveRequest,
+  type ServerAddRequest,
+  type ServerEditRequest,
+  type SessionApplyRequest,
+  type SkillCreateRequest,
+  type SkillImportPreviewRequest,
+  type SkillImportRequest,
+  type SkillStateRequest,
+  type AccountSignInCodeRequest,
+} from "../../shared/claude-ext.ts";
 import { ApiTransitError, fetchWithRecovery } from "./net-retry.ts";
-import { configureCoreBusy, suspendCoreBusy, trackRequest } from "./core-busy.ts";
+import { configureCoreBusy, noteCoreFrame, noteCoreHeartbeat, setCoreHeartbeatConnected, suspendCoreBusy, trackRequest } from "./core-busy.ts";
+import { CORE_HEARTBEAT_PARAM, isCoreHeartbeatFrame } from "../../shared/core-heartbeat.ts";
 import { opencodeSkipBody } from "./opencode-interactions.ts";
 import { openEventStream } from "./sse-fetch.ts";
+import { t } from "./i18n";
 import { setProviderInfoFetcher } from "./provider-info-cache.ts";
 
 export interface UpdateSnapshot {
@@ -169,6 +220,9 @@ export type {
   GitHubPullMergeability,
   GitHubPullMergeMethod,
   GitHubPullReviewCommentsResult,
+  GitHubPullReview,
+  GitHubPullReviewSummary,
+  GitHubPullReviewsResult,
   GitHubPullReviewThreadsResult,
   GitHubPullMergeResult,
   GitHubPullReviewEvent,
@@ -195,28 +249,8 @@ export type {
 };
 export { commitPushPrompt } from "../../shared/types.ts";
 
-/** Where a command/extension comes from. `plugin` entries are contributed by an
- *  enabled Claude Code plugin and are namespaced `<plugin>:<name>`; `builtin`
- *  entries are baked into the harness binary (e.g. /init, /review). */
-export type EntrySource = "user" | "project" | "plugin" | "builtin";
-
-export interface AvailableCommand {
-  name: string;
-  description: string;
-  source: EntrySource;
-  kind: "command" | "skill";
-}
-
-/** An MCP server / skill / plugin surfaced by the prompt-top picker.
- *  `insert` is the token dropped into the textarea (`/name` for skills,
- *  `@name` for MCP servers and plugins). */
-export interface AvailableExtension {
-  name: string;
-  insert: string;
-  description: string;
-  source: EntrySource;
-  kind: "mcp" | "skill" | "plugin" | "agent";
-}
+// Re-exported so the pickers keep importing them from here; the one definition is in src/shared/types.ts.
+export type { AvailableCommand, AvailableExtension, EntrySource };
 
 /** Per-kind model id list from the CLI's own catalog discovery — kept fresh
  *  by the boot sweep, the periodic 15-minute re-probe, harness-status
@@ -233,6 +267,7 @@ export interface AgentModelMap {
   "fx": DiscoveredModel[];
   "opencode": DiscoveredModel[];
   "copilot": DiscoveredModel[];
+  "rovo": DiscoveredModel[];
 }
 
 /** Per-harness model id list from `GET /agent-models/harnesses` — one entry
@@ -249,7 +284,7 @@ export interface HarnessModelMap {
   byHarness: Record<string, DiscoveredModel[]>;
 }
 
-/** Pending multi-question card. Claude's scraper cards omit the Cursor
+/** Pending multi-question card. Claude's cards omit the Cursor
  *  fields; a Cursor `cursor/ask_question` card sets `source: "cursor"`. */
 export interface PendingAskQuestions {
   kind: "ask_questions";
@@ -262,14 +297,17 @@ export interface PendingAskQuestions {
     header?: string;
     multiSelect?: boolean;
     options: Array<{ id?: string; label: string; description?: string; preview?: string }>;
-    /** OpenCode cards only: this field takes typed free text. */
+    /** Form cards (OpenCode, Antigravity): this field takes typed free text. */
     allowCustom?: boolean;
   }>;
   createdAt: number;
-  source?: "scraper" | "cursor" | "opencode";
-  /** OpenCode cards only: at least one field takes typed free text. */
+  /** `"opencode"` is an OpenCode v2 form; `"antigravity"` is an `agy` ACP
+   *  elicitation form. Both are the same card shape and answer body. */
+  source?: "claude-fake" | "claude-host" | "cursor" | "opencode" | "antigravity";
+  /** Form cards: at least one field takes typed free text. */
   allowCustom?: boolean;
-  /** OpenCode cards only: Skip may carry a reason the user types. */
+  /** OpenCode cards only: Skip may carry a reason the user types. An
+   *  Antigravity card sets it `false`. */
   allowReason?: boolean;
   title?: string;
   toolCallId?: string;
@@ -278,10 +316,8 @@ export interface PendingAskQuestions {
   followupCause?: "restart" | "child-exit";
 }
 
-/** Modal the tmux pane scraper detected — typically a plan-mode safety
- *  dialog or another REPL prompt the PreToolUse hook system never sees.
- *  Each `choices[i].key` is the literal keystroke the server will
- *  `tmux send-keys` on click. */
+/** A Claude agent host's request card (a `tmux_prompt`, the kept card name): a permission, plan, MCP link or folder-trust
+ *  question. Each `choices[i].key` is the recorded key the answer route looks up. */
 export interface PendingTmuxPrompt {
   kind: "tmux_prompt";
   id: string;
@@ -291,17 +327,34 @@ export interface PendingTmuxPrompt {
   choices: Array<{ key: string; label: string }>;
   fingerprint: string;
   createdAt: number;
-  /** True when the scraper couldn't parse this modal into choices (footer-
-   *  gated fallback or stuck-turn watchdog) — `choices` is always `[]` in
-   *  that case. The RunPanel renders an "Open in Terminal" fallback card
-   *  instead of choice buttons. */
-  unparsable?: boolean;
-  /** True when the pane's own widget shows no `N.` prefixes, so the card
-   *  hides the synthetic keys too (`matchUnnumberedModal` — issue #298's
-   *  Chrome startup prompt). Display-only: `choices[].key` is still what the
-   *  answer route validates. See `tmuxChoiceLabel`. */
-  hideKeys?: boolean;
 }
+
+/** What `POST /app/force-quit` does with the running tasks: `keep` leaves every agent host working, `stop` stops them all. */
+export type ForceQuitTasks = "keep" | "stop";
+
+/** One item of `GET /tasks/:id/background-tasks`: a command, monitor, workflow or subagent the task's agent host reports. */
+export interface BackgroundTaskItem {
+  /** The host's task id: what the stop route takes. */
+  id: string;
+  /** The SDK's `task_type`, e.g. `local_bash` (a command), `local_workflow`, `local_agent` (a subagent). */
+  type: string;
+  description: string;
+  runId?: string;
+  subagentType?: string;
+  parentId?: string;
+  /** Claude's own housekeeping: shown nowhere and not stoppable (the stop route answers 409). */
+  ambient: boolean;
+}
+
+/** The answer of `GET /tasks/:id/background-tasks`. */
+export interface BackgroundTasksResponse {
+  tasks: BackgroundTaskItem[];
+  /** How many wake-ups Claude scheduled. */
+  wakeups: number;
+}
+
+/** Body of `POST /tmux-prompts/:id/answer` (the shared exact-one type). */
+export type { TmuxPromptAnswerBody };
 
 /** The ACP tool call an fx permission request is asking about — mirrors
  *  `FxPermissionToolCall` on the server (`src/bun/interactions.ts`). Only
@@ -339,9 +392,9 @@ export interface PendingFxPermission {
   options: FxPermissionOption[];
   /** The agetor mode (`auto` | `ask` | `plan`) that caused this request to
    *  surface as a card — `yolo` auto-allows and never reaches here. */
-  mode: "auto" | "ask" | "plan";
+  mode: "auto" | "ask" | "plan" | (string & {});
   /** Which harness raised the card. Absent means fx. */
-  harness?: "fx" | "opencode";
+  harness?: "fx" | "opencode" | "antigravity" | "rovo";
   /** OpenCode cards only: Reject may carry a reason the user types. */
   allowReason?: boolean;
 }
@@ -450,6 +503,155 @@ function isStackChangedBody(body: unknown): body is HarnessStackChanged {
     && (body as { stack?: unknown }).stack !== null;
 }
 
+/** Codes the dictation routes answer with (`{ code }` in the error body); the
+ *  controller maps each to a notice. Kept beside the type so the check below
+ *  can't drift from `DictationErrorCode`. */
+const DICTATION_ERROR_CODES: readonly DictationErrorCode[] = [
+  "busy", "helper-missing", "helper-crashed", "model-missing", "model-mismatch", "timeout",
+  "cancelled", "too-long", "bad-request", "no-space", "network", "internal",
+];
+
+/** The server's `DictationErrorCode` from any `ApiError` (`body.code`, checked
+ *  against the list above), or the one its status implies: 409 busy, 413
+ *  too-long, 400 bad-request. Null when the body carried none and the status
+ *  implies none. Reads the parsed body, so it works on a plain `ApiError`. */
+export function dictationErrorCodeFrom(cause: ApiError): DictationErrorCode | null {
+  const raw = cause.body && typeof cause.body === "object" ? (cause.body as { code?: unknown }).code : undefined;
+  const fromBody = DICTATION_ERROR_CODES.find((c) => c === raw);
+  return fromBody
+    ?? (cause.status === 409 ? "busy" : cause.status === 413 ? "too-long" : cause.status === 400 ? "bad-request" : null);
+}
+
+/** A non-2xx answer from a `/dictation/*` route, with the server's
+ *  `DictationErrorCode` (see `dictationErrorCodeFrom`) so callers branch on
+ *  `code`, not on text. `code` is null when the body carried none and the
+ *  status implies none. */
+export class DictationApiError extends ApiError {
+  readonly code: DictationErrorCode | null;
+  constructor(cause: ApiError) {
+    super(cause.message, cause.status, cause.body);
+    this.name = "DictationApiError";
+    this.code = dictationErrorCodeFrom(cause);
+  }
+}
+
+/** Run a dictation route call; a non-2xx answer rejects as a `DictationApiError`
+ *  (anything else, such as a network failure, passes through unchanged). */
+async function dictationCall<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (e) {
+    throw e instanceof ApiError && !(e instanceof DictationApiError) ? new DictationApiError(e) : e;
+  }
+}
+
+/**
+ * A refused `/claude-ext/*` request, or a job of one that ended in a refusal. `code` is null when the answer carried none of the
+ * extension codes (a 401, a 503 while the database restarts). `extra(code)` gives the fields that code carries.
+ */
+export class ClaudeExtApiError extends ApiError {
+  readonly code: ExtErrorCode | null;
+  constructor(message: string, status: number, body: unknown) {
+    super(message, status, body);
+    this.name = "ClaudeExtApiError";
+    const raw = body && typeof body === "object" ? (body as { code?: unknown }).code : undefined;
+    this.code = EXT_ERROR_CODES.find((c) => c === raw) ?? null;
+  }
+  /** The error's extra fields when its code is `code`, else null. */
+  extra<C extends keyof ExtErrorExtras>(code: C): Extract<ExtErrorBody, { code: C }> | null {
+    return this.code === code ? (this.body as Extract<ExtErrorBody, { code: C }>) : null;
+  }
+}
+
+/** What a `/claude-ext` request needs beside its route: the scope, the one path parameter, the query and the body, as the route has them. */
+type ClaudeExtCall<R extends ClaudeExtRoute> = { scope: ExtScope; signal?: AbortSignal }
+  & (R extends `${string}/:${string}` ? { param: string } : { param?: undefined })
+  & (ClaudeExtRoutes[R] extends { query: infer Q } ? { query: Q } : { query?: undefined })
+  & (ClaudeExtRoutes[R]["body"] extends undefined ? { body?: undefined } : { body: ClaudeExtRoutes[R]["body"] });
+
+/** The answer the change being sent carries, set only while `withClaudeExtAcceptReplace` runs its function. */
+let acceptReplace: string | null = null;
+
+/**
+ * Runs `send` with every change it starts before its first `await` carrying `?acceptReplace=<accept>`
+ * (`ACCEPT_REPLACE_PARAM`): the user's answer to `ext-stack-replaces`, which accepts exactly the list that was shown. Only
+ * `runClaudeExtAction` calls it.
+ */
+export function withClaudeExtAcceptReplace<T>(accept: string, send: () => T): T {
+  const before = acceptReplace;
+  acceptReplace = accept;
+  try {
+    return send();
+  } finally {
+    acceptReplace = before;
+  }
+}
+
+/**
+ * One `/claude-ext` request; `route` is its key in `ClaudeExtRoutes`, which types all the rest. Only a GET is sent again after a
+ * dropped connection: a change whose answer was lost may have been made, so it rejects with `ApiTransitError` and the next read
+ * shows what is true.
+ */
+async function claudeExtCall<R extends ClaudeExtRoute>(route: R, call: ClaudeExtCall<R>): Promise<ClaudeExtRoutes[R]["response"]> {
+  const space = route.indexOf(" ");
+  const method = route.slice(0, space);
+  const path = route.slice(space + 1).replace(/:(?:name|id)(?=\/|$)/, () => encodeURIComponent(call.param ?? ""));
+  // Encoding leaves these as they are and the URL parser then resolves them away, so another route would be called.
+  if (call.param !== undefined && ["", ".", ".."].includes(call.param)) {
+    const error = `“${call.param}” cannot be used as a name here. Rename it where it is defined.`;
+    throw new ClaudeExtApiError(error, 400, { error, code: "invalid" });
+  }
+  const query = new URLSearchParams({ ...call.scope, ...(call.query as Record<string, string> | undefined) });
+  // Read before the first `await`, so it belongs to the call `withClaudeExtAcceptReplace` made. A read never carries it.
+  if (acceptReplace !== null && method !== "GET") query.set(ACCEPT_REPLACE_PARAM, acceptReplace);
+  try {
+    return await jObject<ClaudeExtRoutes[R]["response"]>(
+      `${path}?${query.toString()}`,
+      {
+        ...(method === "GET" ? {} : { method }),
+        ...(call.body === undefined ? {} : { body: JSON.stringify(call.body) }),
+        ...(call.signal ? { signal: call.signal } : {}),
+      },
+      { retry: method === "GET" },
+    );
+  } catch (e) {
+    throw e instanceof ApiError ? new ClaudeExtApiError(e.message, e.status, e.body) : e;
+  }
+}
+
+/** Reads take a signal, so a list nobody looks at any more gives its connection back. */
+export interface ClaudeExtReadOpts {
+  signal?: AbortSignal;
+}
+
+/** Set by the first 501 from `/open-external`: this core has no native
+ *  bridge, and it will not grow one while the page lives. */
+let noNativeOpener = false;
+
+/** Open `url` from the webview itself. The scheme check mirrors the one in
+ *  `server.ts`'s `/open-external` and is mandatory here: once the 501 is
+ *  remembered the URL never reaches the core, and it can come from agent or
+ *  third-party text (`javascript:`, `file:`). Throws rather than answering
+ *  `opened: false` because most callers only look at `.catch`. */
+function openInTab(url: string): { opened: boolean; url: string } {
+  if (!/^(https?|mailto):/i.test(url)) {
+    throw new Error("unsupported url scheme (only http, https, mailto)");
+  }
+  if (/^mailto:/i.test(url)) {
+    // Hands off to the mail app without leaving a blank tab behind.
+    window.location.href = url;
+  } else {
+    // Not the "noopener" feature: with it `window.open` always returns null,
+    // and a blocked pop-up could not be told apart. Cut the link right after.
+    const tab = window.open(url, "_blank");
+    if (!tab) {
+      throw new Error(t("The browser blocked the new tab. Allow pop-ups for this page and try again."));
+    }
+    tab.opener = null;
+  }
+  return { opened: true, url };
+}
+
 function j<T>(
   path: string,
   init?: RequestInit,
@@ -492,13 +694,13 @@ async function jRequest<T>(
   return body as T;
 }
 
-/** `j` for the bundle routes, whose callers read fields off the answer:
- *  a 2xx whose body didn't parse as a JSON object (`j` resolves `null` for
- *  an unparsable one) is an answer the request lost on the way back, so it
- *  throws `ApiTransitError` — which the dialogs already word as "the
- *  connection dropped" and treat as "it may have run" — instead of letting
- *  a caller dereference `null` after an import that did commit. */
-async function bundleJ<T extends object>(
+/** `j` for the routes whose callers read fields off the answer (bundle,
+ *  `/claude-ext`): a 2xx whose body didn't parse as a JSON object (`j`
+ *  resolves `null` for an unparsable one) is an answer the request lost on the
+ *  way back, so it throws `ApiTransitError` — which the callers already word as
+ *  "the connection dropped" and treat as "it may have run" — instead of
+ *  letting one dereference `null` after a change that did commit. */
+async function jObject<T extends object>(
   path: string,
   init?: RequestInit,
   opts?: { retry?: boolean },
@@ -651,10 +853,13 @@ export const api = {
   defaults: () => j<AppDefaults>("/defaults"),
   info: () => j<{ version: string }>("/info"),
   /** Toggle the window's macOS "zoom" state. Wired up to double-click on
-   *  the app bar in App.tsx because Electrobun's drag region doesn't
+   *  the app bar (components/app-bar/AppBar.tsx) because Electrobun's drag region doesn't
    *  implement the native title-bar double-click gesture. */
   toggleWindowZoom: () =>
-    j<{ ok: boolean; skipped?: string }>("/window/toggle-zoom", { method: "POST" }),
+    j<{ ok: boolean; skipped?: string; maximized?: boolean }>("/window/toggle-zoom", { method: "POST" }),
+  /** Windows/Linux app-bar caption buttons (the title bar is hidden). */
+  minimizeWindow: () => j<{ ok: boolean }>("/window/minimize", { method: "POST" }),
+  closeWindow: () => j<{ ok: boolean }>("/window/close", { method: "POST" }),
   /** Ask the main process to raise + focus the app window. A WKWebView's own
    *  `window.focus()` can't activate the host NSApplication, so every "bring
    *  agetor to front" affordance (toast clicks, etc.) has to round-trip
@@ -668,7 +873,10 @@ export const api = {
   checkForUpdate: () => j<UpdateSnapshot>("/updates/check", { method: "POST" }),
   applyUpdate: () => j<{ ok: true }>("/updates/apply", { method: "POST" }),
   listAgents: () => j<AgentStatus[]>("/agents"),
-  listHarnesses: () => j<HarnessesPayload>("/harnesses"),
+  /** `fresh` re-runs the login probes instead of reading their cache (an
+   *  explicit "Check again"); the polls leave it off. */
+  listHarnesses: (opts?: { fresh?: boolean }) =>
+    j<HarnessesPayload>(opts?.fresh ? "/harnesses?fresh=1" : "/harnesses"),
   listHarnessStacks: () => j<HarnessStacksPayload>("/harness-stacks"),
   getHarnessStack: (id: string) =>
     j<{ stack: HarnessStack; limitStates: HarnessLimitState[] }>(`/harness-stacks/${encodeURIComponent(id)}`),
@@ -759,10 +967,15 @@ export const api = {
    *  arrive afterwards via the `harness_usage` `AppEvent` on
    *  `subscribeAppEvents`. */
   getAllUsage: () => j<HarnessQuota[]>("/usage"),
-  /** Force a fresh quota fetch for one harness, bypassing the poller's
-   *  cadence floor — the popover's manual Refresh button. */
-  refreshHarnessUsage: (id: string) =>
-    j<HarnessQuota>(`/harnesses/${encodeURIComponent(id)}/usage/refresh`, { method: "POST" }),
+  /** Fetch one harness's quota. By default the fetch is forced, bypassing the
+   *  poller's cadence floor (the manual Refresh button). `force: false` keeps
+   *  the floor, so a fresh snapshot comes back as it is: the on-demand read
+   *  the Harnesses panel makes when it opens. */
+  refreshHarnessUsage: (id: string, opts?: { force?: boolean }) =>
+    j<HarnessQuota>(
+      `/harnesses/${encodeURIComponent(id)}/usage/refresh${opts?.force === false ? "?force=0" : ""}`,
+      { method: "POST" },
+    ),
   /** Claude config dirs with a logged-in account that no harness points at
    *  yet — the Add-harness picker's "use an existing account" entries. */
   discoverAccounts: () => j<{ accounts: DiscoveredAccount[] }>("/harness-discovery"),
@@ -835,14 +1048,14 @@ export const api = {
   /** The canonical bundle text for a selection, plus its counts and
    *  export-time warnings. Read-only, so a replay is harmless. */
   exportBundle: (selection: BundleSelection) =>
-    bundleJ<BundleExportResponse>("/bundle/export", { method: "POST", body: JSON.stringify(selection) }),
+    jObject<BundleExportResponse>("/bundle/export", { method: "POST", body: JSON.stringify(selection) }),
   /** Save the export to ~/Downloads (revealed in Finder) or a folder picked
    *  in the native panel. `retry: false` — a replay would write a second,
    *  numbered copy (or open a second panel). Only the folder target opens a
    *  panel, so only it suspends the busy banner. */
   saveBundle: (selection: BundleSelection, target: "downloads" | "folder") => {
     const request = () =>
-      bundleJ<BundleSaveResponse>(
+      jObject<BundleSaveResponse>(
         "/bundle/export/save",
         { method: "POST", body: JSON.stringify({ ...selection, target }) },
         { retry: false },
@@ -853,26 +1066,28 @@ export const api = {
    *  a replay would open the panel twice. */
   pickBundleFile: () =>
     withCoreBusySuspended(() =>
-      bundleJ<BundlePickResponse>("/bundle/pick-file", { method: "POST", body: "{}" }, { retry: false }),
+      jObject<BundlePickResponse>("/bundle/pick-file", { method: "POST", body: "{}" }, { retry: false }),
     ),
   /** Dry run: what importing `text` would create, rename and bind. `signal`
    *  lets the import dialog drop a preview it no longer wants (the dialog
    *  closed or got new text) instead of waiting for it to land. */
   previewBundleImport: (text: string, options: BundleImportOptions, signal?: AbortSignal) =>
-    bundleJ<BundleImportPlan>("/bundle/import/preview", { method: "POST", body: JSON.stringify({ text, options }), signal }),
+    jObject<BundleImportPlan>("/bundle/import/preview", { method: "POST", body: JSON.stringify({ text, options }), signal }),
   /** Commit an import — all or nothing. 409 `{ error, plan }` when blocked,
    *  or when the re-plan no longer matches the previewed `planFingerprint`.
    *  `retry: false` — a replay after a lost response would import twice. */
   importBundle: (text: string, options: BundleImportOptions, planFingerprint: string) =>
-    bundleJ<BundleImportResponse>(
+    jObject<BundleImportResponse>(
       "/bundle/import",
       { method: "POST", body: JSON.stringify({ text, options, planFingerprint }) },
       { retry: false },
     ),
-  /** A pipeline TASK's live run: the parent task plus every hidden step
-   *  task belonging to it (`GET /tasks/:id/pipeline`) — what
-   *  `PipelineRunView` needs in one round-trip. 404 unknown task, 400 the
-   *  task isn't a pipeline task. */
+  /** A pipeline TASK's live run: the parent task plus every hidden task
+   *  belonging to it (`GET /tasks/:id/pipeline`) — what `PipelineRunView`
+   *  needs in one round-trip. `steps` holds the step tasks and, beside them,
+   *  the helper tasks they delegated to (`helperOfTaskId` set,
+   *  `pipelineStepId` null). 404 unknown task, 400 the task isn't a pipeline
+   *  task. */
   getPipelineRun: (taskId: string) =>
     j<{ task: Task; steps: Task[] }>(`/tasks/${encodeURIComponent(taskId)}/pipeline`),
   /** Manually advance a blocked (or just-settled) pipeline execution: start
@@ -1029,12 +1244,34 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ paths }),
     }).then((r) => r.refs),
+  /** `resolveRefs` for the `file://` paths of the user's OWN drop or paste
+   *  (`capture-refs` rung 1, and nothing else): the same stat, plus
+   *  `previewTwins: true`, which asks the core to also write a preview twin of
+   *  each image so its thumbnail survives macOS's privacy block on the folder
+   *  (docs/architecture/security.md, "Preview twins"). `names` are the basenames
+   *  of the `File`s the same drop/paste carried; the core twins only a path one
+   *  of them vouches for, so a `file://` line in dragged text (agent output)
+   *  can't make it copy a file the user never dropped. Every other caller of
+   *  `/refs/resolve` names agent-chosen paths and must keep using
+   *  `resolveRefs`, which never sends the flag. */
+  resolveCapturedRefs: (paths: string[], names: string[]) =>
+    j<{ refs: TaskReference[] }>("/refs/resolve", {
+      method: "POST",
+      body: JSON.stringify({ paths, names, previewTwins: true }),
+    }).then((r) => r.refs),
   /** Recover the real paths of the drag/drop that just ended, off the macOS
    *  drag pasteboard — WKWebView exposes no `file://` URLs on a drop, so this
    *  is the fallback for non-image files/folders dragged from Finder. The
-   *  server stats each (directory-ness correct, nonexistent dropped). */
-  dragRefs: () =>
-    j<{ refs: TaskReference[] }>("/refs/drag", { method: "POST" }).then((r) => r.refs),
+   *  server stats each (directory-ness correct, nonexistent dropped).
+   *  `names` are the basenames of the `File`s the drop carried; the core
+   *  writes preview twins only for non-uploadable images those names vouch
+   *  for, so a drag pasteboard an agent rewrote mid-drag can't make it copy a
+   *  file the user never dropped. */
+  dragRefs: (names: string[]) =>
+    j<{ refs: TaskReference[] }>("/refs/drag", {
+      method: "POST",
+      body: JSON.stringify({ names }),
+    }).then((r) => r.refs),
   listBranches: (dir: string) =>
     j<BranchInfo[]>(`/projects/branches?path=${encodeURIComponent(dir)}`),
   /** `git fetch --all --prune` on the project so newly pushed remote branches
@@ -1257,7 +1494,7 @@ export const api = {
   // Bitbucket) a project's git remote resolves to.
   getProviderInfo: (path: string) => {
     const q = new URLSearchParams({ path });
-    return j<{ ok: true; provider: GitProvider; owner: string; name: string; host: string; remoteHost: string }>(
+    return j<{ ok: true; provider: GitProvider; owner: string; name: string; host: string; remoteHost: string; webHost?: string }>(
       `/github/provider-info?${q.toString()}`,
     );
   },
@@ -1404,6 +1641,13 @@ export const api = {
       number: String(input.number),
     });
     return j<GitHubPullReviewCommentsResult>(`/github/pull-review-comments?${q.toString()}`);
+  },
+  listGitHubPullReviews: (input: { path: string; number: number }) => {
+    const q = new URLSearchParams({
+      path: input.path,
+      number: String(input.number),
+    });
+    return j<GitHubPullReviewsResult>(`/github/pull-reviews?${q.toString()}`);
   },
   getGitHubPullReviewThreads: (input: { path: string; number: number }) => {
     const q = new URLSearchParams({
@@ -1666,24 +1910,15 @@ export const api = {
     }),
   deleteGitHubToken: (host: string) =>
     j<{ ok: true }>(`/github/tokens/${encodeURIComponent(host)}`, { method: "DELETE" }),
-  getTmuxSource: () =>
-    j<{
-      source: "system" | "bundled";
-      bundledAvailable: boolean;
-      bundledPath: string;
-      resolvedBin: string;
-    }>("/tmux-source"),
-  setTmuxSource: (source: "system" | "bundled") =>
-    j<{ ok: true; source: "system" | "bundled" }>("/tmux-source", {
-      method: "POST",
-      body: JSON.stringify({ source }),
-    }),
   listPreferences: () => j<Record<string, string>>("/preferences"),
-  setPreference: (key: string, value: string) =>
-    j<void>(`/preferences/${encodeURIComponent(key)}`, {
-      method: "PUT",
-      body: JSON.stringify({ value }),
-    }),
+  /** `retry: false` where a replay after a lost answer could overwrite a
+   *  newer write of the same key (onboarding's start and dismiss). */
+  setPreference: (key: string, value: string, opts?: { retry?: boolean }) =>
+    j<void>(
+      `/preferences/${encodeURIComponent(key)}`,
+      { method: "PUT", body: JSON.stringify({ value }) },
+      opts?.retry === false ? { retry: false } : undefined,
+    ),
   listClaudeSessions: () => j<ClaudeSessionList>("/claude-sessions"),
   recheckClaudeSessions: () =>
     j<ClaudeSessionList>("/claude-sessions/recheck", { method: "POST" }),
@@ -1741,7 +1976,7 @@ export const api = {
    *  (both thrown as `ApiError`). `retry: false`. */
   runRetentionPass: () =>
     j<RetentionPassResult>("/db/retention/run", { method: "POST" }, { retry: false }),
-  listAgentCapabilities: (opts: { agent: string; workdir?: string | null; branch?: string }) => {
+  listAgentCapabilities: (opts: { agent: string; workdir?: string | null; branch?: string; task?: string | null; multiRepo?: boolean; signal?: AbortSignal }) => {
     // Slash commands/skills + MCP/skill/plugin extensions in one fetch. `agent`
     // is a harness id (built-ins use id-equals-kind, so "claude-code" / "codex"
     // still works). The server resolves to the harness via getByIdOrKind and
@@ -1749,14 +1984,149 @@ export const api = {
     // server always includes user-level entries + plugins even without one
     // (project-level commands/skills only exist once a workdir is known);
     // omitted/empty means "no workdir" rather than an empty-string one, same
-    // convention as `listProjectFiles`'s `ref`.
+    // convention as `listProjectFiles`'s `ref`. `task`: the id of a task with
+    // several repositories, whose Claude session runs at its workspace root;
+    // the server looks that folder up itself. `multiRepo`: the same before
+    // there is a task: its workspace root will be no repository, so what the
+    // session finds only from a repository's own folder is left out. Sent for
+    // every kind of agent; the server knows which ones it concerns.
     const q = new URLSearchParams({ agent: opts.agent });
     if (opts.workdir) q.set("workdir", opts.workdir);
     if (opts.branch) q.set("branch", opts.branch);
+    if (opts.task) q.set("task", opts.task);
+    if (opts.multiRepo) q.set("multiRepo", "1");
     return j<{ commands: AvailableCommand[]; extensions: AvailableExtension[] }>(
       `/agent-discovery?${q.toString()}`,
+      opts.signal ? { signal: opts.signal } : undefined,
     );
   },
+  // -- Claude extensions (docs/plans/claude-mcp-plugins-parity.md §3.13) -------------------------------------------------------
+  // One method per route. Every refusal is a `ClaudeExtApiError`. A method typed `ExtReply<…>` may answer `{ pending, jobId }`:
+  // call it through `runClaudeExtAction` (claude-ext-store.ts), which follows the job to its result.
+
+  /** Reads only: starts no session. */
+  getClaudeExtOverview: (taskId: string, opts?: ClaudeExtReadOpts) =>
+    claudeExtCall("GET /claude-ext/overview", { scope: { task: taskId }, signal: opts?.signal }),
+
+  listClaudeExtServers: (scope: ExtScope, opts?: ClaudeExtReadOpts) =>
+    claudeExtCall("GET /claude-ext/servers", { scope, signal: opts?.signal }),
+  addClaudeExtServer: (scope: ExtScope, body: ServerAddRequest) =>
+    claudeExtCall("POST /claude-ext/servers", { scope, body }),
+  editClaudeExtServer: (scope: ExtScope, name: string, body: ServerEditRequest) =>
+    claudeExtCall("PUT /claude-ext/servers/:name", { scope, param: name, body }),
+  /** `storedIn` is the row's own `scope`; `own` is the row's `own`: a backup account's own entry, removed there and not on the stack's first account. */
+  removeClaudeExtServer: (scope: ExtScope, name: string, storedIn: ExtConfigScope, own?: boolean) =>
+    claudeExtCall("DELETE /claude-ext/servers/:name", { scope, param: name, query: { scope: storedIn, ...(own ? { own: "1" as const } : {}) } }),
+  toggleClaudeExtServer: (taskId: string, name: string, enabled: boolean) =>
+    claudeExtCall("POST /claude-ext/servers/:name/toggle", { scope: { task: taskId }, param: name, body: { enabled } }),
+  reconnectClaudeExtServer: (scope: ExtScope, name: string) =>
+    claudeExtCall("POST /claude-ext/servers/:name/reconnect", { scope, param: name }),
+  startClaudeExtServerSignIn: (scope: ExtScope, name: string) =>
+    claudeExtCall("POST /claude-ext/servers/:name/sign-in", { scope, param: name }),
+  /** `url` is the address the browser ended on, pasted by the user. */
+  submitClaudeExtServerCallback: (scope: ExtScope, name: string, url: string) =>
+    claudeExtCall("POST /claude-ext/servers/:name/sign-in/callback", { scope, param: name, body: { url } }),
+  cancelClaudeExtServerSignIn: (scope: ExtScope, name: string) =>
+    claudeExtCall("POST /claude-ext/servers/:name/sign-in/cancel", { scope, param: name }),
+  signOutClaudeExtServer: (scope: ExtScope, name: string) =>
+    claudeExtCall("POST /claude-ext/servers/:name/sign-out", { scope, param: name }),
+  /** When `claude` refuses it, the error's `extra("ext-claude-failed")` may carry the page to add the connector on by hand. */
+  addClaudeExtConnector: (scope: ExtScope, body: ConnectorAddRequest) =>
+    claudeExtCall("POST /claude-ext/connectors", { scope, body }),
+  getClaudeExtCensus: (scope: ExtScope, opts?: ClaudeExtReadOpts) =>
+    claudeExtCall("GET /claude-ext/census", { scope, signal: opts?.signal }),
+  checkClaudeExtCensus: (scope: ExtScope) =>
+    claudeExtCall("POST /claude-ext/census", { scope }),
+  pickClaudeExtConnector: (scope: ExtScope, body: CensusPickRequest) =>
+    claudeExtCall("PUT /claude-ext/census", { scope, body }),
+  approveClaudeExtProjectServer: (scope: ExtScope, name: string, body: ProjectServerDecisionRequest) =>
+    claudeExtCall("POST /claude-ext/project-servers/:name/approve", { scope, param: name, body }),
+  rejectClaudeExtProjectServer: (scope: ExtScope, name: string, body: ProjectServerDecisionRequest) =>
+    claudeExtCall("POST /claude-ext/project-servers/:name/reject", { scope, param: name, body }),
+  answerClaudeExtAsk: (taskId: string, askId: string, body: AskAnswerRequest) =>
+    claudeExtCall("POST /claude-ext/asks/:id/answer", { scope: { task: taskId }, param: askId, body }),
+
+  listClaudeExtPlugins: (scope: ExtScope, opts?: ClaudeExtReadOpts) =>
+    claudeExtCall("GET /claude-ext/plugins", { scope, signal: opts?.signal }),
+  /** `ext-confirm-command`: send it again with the error's `hash` as `acceptCommand` once the user confirmed the command. */
+  installClaudeExtPlugin: (scope: ExtScope, body: PluginInstallRequest) =>
+    claudeExtCall("POST /claude-ext/plugins/install", { scope, body }),
+  getClaudeExtPluginDetails: (scope: ExtScope, id: string, opts?: ClaudeExtReadOpts) =>
+    claudeExtCall("GET /claude-ext/plugins/:id", { scope, param: id, signal: opts?.signal }),
+  updateClaudeExtPlugin: (scope: ExtScope, id: string, body: PluginScopeRequest) =>
+    claudeExtCall("POST /claude-ext/plugins/:id/update", { scope, param: id, body }),
+  enableClaudeExtPlugin: (scope: ExtScope, id: string, body: PluginScopeRequest) =>
+    claudeExtCall("POST /claude-ext/plugins/:id/turn-on", { scope, param: id, body }),
+  disableClaudeExtPlugin: (scope: ExtScope, id: string, body: PluginScopeRequest) =>
+    claudeExtCall("POST /claude-ext/plugins/:id/turn-off", { scope, param: id, body }),
+  uninstallClaudeExtPlugin: (scope: ExtScope, id: string, body: PluginScopeRequest) =>
+    claudeExtCall("POST /claude-ext/plugins/:id/uninstall", { scope, param: id, body }),
+  getClaudeExtPluginOptions: (scope: ExtScope, id: string, opts?: ClaudeExtReadOpts) =>
+    claudeExtCall("GET /claude-ext/plugins/:id/options", { scope, param: id, signal: opts?.signal }),
+  saveClaudeExtPluginOptions: (scope: ExtScope, id: string, body: PluginOptionsRequest) =>
+    claudeExtCall("PUT /claude-ext/plugins/:id/options", { scope, param: id, body }),
+  addClaudeExtMarketplace: (scope: ExtScope, body: MarketplaceAddRequest) =>
+    claudeExtCall("POST /claude-ext/marketplaces", { scope, body }),
+  removeClaudeExtMarketplace: (scope: ExtScope, name: string) =>
+    claudeExtCall("DELETE /claude-ext/marketplaces/:name", { scope, param: name }),
+  updateClaudeExtMarketplace: (scope: ExtScope, name: string) =>
+    claudeExtCall("POST /claude-ext/marketplaces/:name/update", { scope, param: name }),
+
+  listClaudeExtSkills: (scope: ExtScope, opts?: ClaudeExtReadOpts) =>
+    claudeExtCall("GET /claude-ext/skills", { scope, signal: opts?.signal }),
+  createClaudeExtSkill: (scope: ExtScope, body: SkillCreateRequest) =>
+    claudeExtCall("POST /claude-ext/skills", { scope, body }),
+  reloadClaudeExtSkills: (scope: ExtScope) =>
+    claudeExtCall("POST /claude-ext/skills/reload", { scope }),
+  setClaudeExtSkillState: (scope: ExtScope, name: string, body: SkillStateRequest) =>
+    claudeExtCall("PUT /claude-ext/skills/:name/state", { scope, param: name, body }),
+  /** A look: it takes the read lane's signal, so one given up or left gives its connection back. */
+  previewClaudeExtSkillImport: (scope: ExtScope, body: SkillImportPreviewRequest, opts?: ClaudeExtReadOpts) =>
+    claudeExtCall("POST /claude-ext/skills/import/preview", { scope, body, signal: opts?.signal }),
+  importClaudeExtSkills: (scope: ExtScope, body: SkillImportRequest) =>
+    claudeExtCall("POST /claude-ext/skills/import", { scope, body }),
+
+  listClaudeExtRules: (scope: ExtScope, opts?: ClaudeExtReadOpts) =>
+    claudeExtCall("GET /claude-ext/rules", { scope, signal: opts?.signal }),
+  addClaudeExtRule: (scope: ExtScope, body: RuleAddRequest) =>
+    claudeExtCall("POST /claude-ext/rules", { scope, body }),
+  removeClaudeExtRule: (scope: ExtScope, body: RuleRemoveRequest) =>
+    claudeExtCall("POST /claude-ext/rules/remove", { scope, body }),
+  addClaudeExtFolder: (scope: ExtScope, body: FolderAddRequest) =>
+    claudeExtCall("POST /claude-ext/folders", { scope, body }),
+  removeClaudeExtFolder: (scope: ExtScope, body: FolderRemoveRequest) =>
+    claudeExtCall("POST /claude-ext/folders/remove", { scope, body }),
+  listClaudeExtHooks: (scope: ExtScope, opts?: ClaudeExtReadOpts) =>
+    claudeExtCall("GET /claude-ext/hooks", { scope, signal: opts?.signal }),
+  addClaudeExtHook: (scope: ExtScope, body: HookAddRequest) =>
+    claudeExtCall("POST /claude-ext/hooks", { scope, body }),
+  updateClaudeExtHook: (scope: ExtScope, body: HookUpdateRequest) =>
+    claudeExtCall("POST /claude-ext/hooks/update", { scope, body }),
+  removeClaudeExtHook: (scope: ExtScope, body: HookRemoveRequest) =>
+    claudeExtCall("POST /claude-ext/hooks/remove", { scope, body }),
+  /** `backupId` comes from the answer of the edit to take back. */
+  undoClaudeExtSettings: (scope: ExtScope, backupId: string) =>
+    claudeExtCall("POST /claude-ext/settings/undo", { scope, body: { backupId } }),
+
+  getClaudeExtAccount: (scope: ExtScope, opts?: ClaudeExtReadOpts) =>
+    claudeExtCall("GET /claude-ext/account", { scope, signal: opts?.signal }),
+  /** The core waits for the end itself; `signIn` of the account read says how it went. */
+  startClaudeExtAccountSignIn: (scope: ExtScope) =>
+    claudeExtCall("POST /claude-ext/account/sign-in", { scope }),
+  submitClaudeExtAccountCode: (scope: ExtScope, body: AccountSignInCodeRequest) =>
+    claudeExtCall("POST /claude-ext/account/sign-in/code", { scope, body }),
+
+  /** The guarded reload of plugins, skills and servers; `ext-held` when it would cost the conversation. */
+  reloadClaudeExt: (scope: ExtScope) =>
+    claudeExtCall("POST /claude-ext/reload", { scope }),
+  applyClaudeExtChanges: (taskId: string, mode: SessionApplyRequest["mode"]) =>
+    claudeExtCall("POST /claude-ext/session/apply", { scope: { task: taskId }, body: { mode } }),
+  restartClaudeExtSession: (taskId: string) =>
+    claudeExtCall("POST /claude-ext/session/restart", { scope: { task: taskId } }),
+  /** For `runClaudeExtAction`, which is the one place that follows a job. */
+  getClaudeExtJob: (scope: ExtScope, jobId: string, opts?: ClaudeExtReadOpts) =>
+    claudeExtCall("GET /claude-ext/jobs/:id", { scope, param: jobId, signal: opts?.signal }),
+
   /** File/directory listing for the `@` file-reference popover and
    *  highlighter — `GET /files/index`. Two modes, chosen by whether `ref` is
    *  given: with a `ref`, the server resolves tracked files at that ref via
@@ -1783,7 +2153,19 @@ export const api = {
     if (scope.limit != null) params.set("limit", String(scope.limit));
     return j<{ files: string[]; truncated: boolean }>(`/files/index?${params.toString()}`, signal ? { signal } : undefined);
   },
-  listTasks: () => j<Task[]>("/tasks"),
+  /** Every task by default. The board poll passes `{ archived: "exclude",
+   *  keep }` so archived tasks stay server-side unless a view needs them
+   *  (`TaskListArchived`, docs/architecture/core-responsiveness.md). */
+  listTasks: (opts?: TaskListOptions) => j<Task[]>(taskListPath(opts)),
+  /** `GET /tasks?delta=1[&since=cursor]` - the board's delta refresh. An older
+   *  core ignores `delta=1` and answers a bare array; that comes back as is (a
+   *  full list) for the caller to treat as a snapshot with no cursor. */
+  listTaskDelta: async (opts?: TaskListOptions, since?: string | null): Promise<TaskDelta | Task[]> => {
+    const body = await j<unknown>(taskDeltaPath(opts, since));
+    if (isTaskDelta(body)) return body;
+    if (Array.isArray(body)) return body as Task[];
+    throw new Error("unexpected /tasks response");
+  },
   /** Single task by id, fresh from the server (bypasses the 2s board poll's
    *  staleness). Used to re-check a task's persisted draft right after the
    *  panel seeds from a possibly-stale polled object — see RunPanel's
@@ -1792,6 +2174,8 @@ export const api = {
   createTask: (input: {
     title: string;
     prompt: string;
+    /** The person typed the prompt (New Task only). Never set for a prompt the app composed from an issue or a PR. */
+    promptTyped?: boolean;
     /** Harness id — see `listHarnesses()`. Built-in ids are `claude-code` / `codex`. */
     agent: string;
     workdir: string;
@@ -1839,7 +2223,8 @@ export const api = {
   /** `opts.retry: false` for an account-switch PATCH: the core copies the
    *  transcript before answering, and a replay after a lost response would
    *  copy it twice (same reason as `switchTaskAccount`). */
-  updateTask: (id: string, patch: Partial<Task>, opts?: { retry?: boolean }) =>
+  /** `promptTyped`: the person typed this edit of the prompt (it keeps a typed prompt theirs, never makes another one so). */
+  updateTask: (id: string, patch: Partial<Task> & { promptTyped?: boolean }, opts?: { retry?: boolean }) =>
     j<Task>(`/tasks/${id}`, { method: "PATCH", body: JSON.stringify(patch) }, opts),
   moveTask: (id: string, column: ColumnId) =>
     j<Task>(`/tasks/${id}`, { method: "PATCH", body: JSON.stringify({ column }) }),
@@ -1955,6 +2340,20 @@ export const api = {
    *  read-only per-subagent tab strip. Polled like `listRuns`; live deltas
    *  also arrive on the task SSE as `stream: "subagent"` events. */
   listSubagents: (taskId: string) => j<Subagent[]>(`/tasks/${taskId}/subagents`),
+  /** End one background agent, monitor or command of the task and leave the main turn running (`POST /tasks/:id/subagents/:subId/stop`).
+   *  404: no such task or tab; 409: this harness cannot stop that item alone; 502: the host did not take the command; 503: reconnecting. */
+  stopSubagent: (taskId: string, subagentId: string) =>
+    j<{ ok: boolean }>(`/tasks/${encodeURIComponent(taskId)}/subagents/${encodeURIComponent(subagentId)}/stop`, { method: "POST" }, { retry: false }),
+  /** The background work the task's agent host reports (`GET /tasks/:id/background-tasks`): commands, monitors, subagents and
+   *  the wake-ups Claude scheduled. 409 when no agent host serves the task in this core. */
+  listBackgroundTasks: (taskId: string) => j<BackgroundTasksResponse>(`/tasks/${encodeURIComponent(taskId)}/background-tasks`),
+  /** Stop one item of that list (`POST /tasks/:id/background-tasks/:bgId/stop`); the main turn goes on. 409: an ambient item or no live host. */
+  stopBackgroundTask: (taskId: string, backgroundTaskId: string) =>
+    j<{ ok: boolean }>(
+      `/tasks/${encodeURIComponent(taskId)}/background-tasks/${encodeURIComponent(backgroundTaskId)}/stop`,
+      { method: "POST" },
+      { retry: false },
+    ),
   /** Everything the task's worktree changed vs its pinned base. Empty `files`
    *  + a `note` when there's no worktree or no diff. */
   getTaskDiff: (taskId: string, repo?: string | null) =>
@@ -1970,14 +2369,14 @@ export const api = {
   cancelRun: (runId: string) =>
     j<{ cancelled: boolean }>(`/runs/${runId}/cancel`, { method: "POST" }),
   // Mirrors the orchestrator's `SendInputResult` (src/bun/orchestrator.ts) —
-  // keep the two in sync. `withheld`/`savedToBacklog` are only ever present
-  // alongside `delivered: false`: they distinguish "claude is showing a
-  // modal, so the message was withheld and re-stashed into the backlog tray"
-  // from an ordinary delivery failure (run/task not found, worktree restore
-  // failure, …), which carries neither flag.
-  sendRunInput: (runId: string, line: string) =>
+  // keep the two in sync.
+  //
+  // `typed: true` only for text the person typed in the message box: Claude then gets it as their own words. Never for
+  // text the app wrote or quoted (Commit & push, Resolve conflicts, diff lines, saved drafts)
+  // (docs/architecture/agent-host.md, "Who typed a message").
+  sendRunInput: (runId: string, line: string, opts: { typed?: boolean } = {}) =>
     // retry: false — a replay would paste a duplicate message into a live
-    // agent tmux session.
+    // agent session.
     j<
       // `unresolvedRefs` = raw `@` tokens the server-side expansion left
       // verbatim. The webview deliberately doesn't render it post-send —
@@ -1985,10 +2384,10 @@ export const api = {
       // `pending: true` (optional): the server returned before the agent spawn
       // finished; the run row already exists (task-details-blank-while-session-restores.md §3.1).
       | { delivered: true; runId: string; unresolvedRefs?: string[]; pending?: true }
-      | { delivered: false; reason: string; withheld?: boolean; savedToBacklog?: boolean }
+      | { delivered: false; reason: string }
     >(
       `/runs/${runId}/input`,
-      { method: "POST", body: JSON.stringify({ line }) },
+      { method: "POST", body: JSON.stringify(opts.typed ? { line, typed: true } : { line }) },
       { retry: false },
     ),
   /** Bumps the task's read watermark to its latest assistant event, clearing
@@ -2032,6 +2431,19 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ order }),
     }),
+
+  // The task's message queue (`queued_inputs`): what was typed that no turn has read yet, and what may not have been
+  // delivered. Every call answers with the queue after the change (`QueueResponse`).
+  getTaskQueue: (taskId: string) => j<QueueResponse>(`/tasks/${taskId}/queue`),
+  /** The waiting messages go in this order (ids); a message that is no longer waiting is a 409. */
+  reorderTaskQueue: (taskId: string, order: string[]) =>
+    j<QueueResponse>(`/tasks/${taskId}/queue`, { method: "PUT", body: JSON.stringify({ order }) }),
+  /** Take a waiting message back, or dismiss one that "may not have been delivered". */
+  removeQueuedMessage: (taskId: string, messageId: string) =>
+    j<QueueResponse>(`/tasks/${taskId}/queue/${messageId}`, { method: "DELETE" }),
+  /** "Send again" on a message that may not have been delivered. */
+  sendQueuedMessageAgain: (taskId: string, messageId: string) =>
+    j<QueueResponse>(`/tasks/${taskId}/queue/${messageId}/send-again`, { method: "POST" }),
 
   // Cursor plans — detected `createPlanToolCall` records on `task.plans`.
   // Every mutation returns the full updated Task so the caller can re-sync.
@@ -2081,13 +2493,80 @@ export const api = {
 
   // Composer draft — the single unsent text+refs autosaved from the task
   // details modal. Every mutation returns the full updated Task.
-  setTaskDraft: (taskId: string, draft: { text: string; references: TaskReference[] }) =>
+  setTaskDraft: (taskId: string, draft: TaskDraft) =>
     j<Task>(`/tasks/${taskId}/draft`, {
       method: "PUT",
       body: JSON.stringify(draft),
     }),
   clearTaskDraft: (taskId: string) =>
     j<Task>(`/tasks/${taskId}/draft`, { method: "DELETE" }),
+  /** Append dictated text to a task's draft in one server transaction
+   *  (docs/plans/agetor-whisper.md §7.4). `retry: false`: a replay after a lost
+   *  response would append the text twice. */
+  appendTaskDraft: (taskId: string, text: string) =>
+    j<Task>(`/tasks/${encodeURIComponent(taskId)}/draft/append`, {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }, { retry: false }),
+
+  // Voice dictation (docs/plans/agetor-whisper.md §3.11). Every route is
+  // desktop-only (`APP`); the CLI token and a phone get 403.
+  getDictation: () => j<DictationStatus>("/dictation"),
+  /** Validates and stores the settings; answers the fresh status. A patch: a
+   *  field left out keeps its stored value, so a caller sends only what it
+   *  changes and can't overwrite an edit made elsewhere. */
+  putDictationSettings: (settings: Partial<DictationSettings>) =>
+    dictationCall(() => j<DictationStatus>("/dictation/settings", { method: "PUT", body: JSON.stringify(settings) })),
+  /** Start or resume a model download. Progress arrives as `dictation_model` events. */
+  startDictationModelDownload: (id: DictationModelId) =>
+    dictationCall(() => j<unknown>(`/dictation/models/${encodeURIComponent(id)}/download`, { method: "POST" })).then(() => undefined),
+  /** Cancel a download; the `.partial` file stays so a retry resumes. */
+  cancelDictationModelDownload: (id: DictationModelId) =>
+    dictationCall(() => j<unknown>(`/dictation/models/${encodeURIComponent(id)}/download`, { method: "DELETE" })).then(() => undefined),
+  /** Unload the model and delete its file and any `.partial`. */
+  removeDictationModel: (id: DictationModelId) =>
+    dictationCall(() => j<unknown>(`/dictation/models/${encodeURIComponent(id)}`, { method: "DELETE" })).then(() => undefined),
+  /** Start the helper and load the model, and reset its idle timer. Fire and
+   *  forget: a failure is swallowed here, because a warm-up that didn't happen
+   *  only means the load runs when the recording stops. An aborted `signal`
+   *  (the recording ended) drops the request, so it holds no connection. */
+  warmDictation: (signal?: AbortSignal): Promise<void> =>
+    j<unknown>("/dictation/warm", { method: "POST", signal }).then(() => undefined, () => undefined),
+  /** Language of the first seconds of a recording (the framed body from
+   *  `encodeDictationBody`). Never rejects: any failure, an aborted `signal`
+   *  included, answers `language: null`, so the final transcribe detects it
+   *  instead. */
+  detectDictationLanguage: (body: Uint8Array, signal?: AbortSignal): Promise<{ language: string | null }> =>
+    j<{ language: string | null }>("/dictation/detect", {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream" },
+      body: body as BodyInit,
+      signal,
+    }, { retry: false }).then(
+      (r) => ({ language: r && typeof r.language === "string" ? r.language : null }),
+      () => ({ language: null }),
+    ),
+  /** Transcribe a finished recording. Rejects with a `DictationApiError` (its
+   *  `code` is the server's `DictationErrorCode`); an aborted `signal` rejects
+   *  with the fetch's own AbortError. `retry: false`: the audio was already
+   *  taken, so a replay would only meet 409 busy. */
+  transcribeDictation: async (
+    body: Uint8Array,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; language: string | null; noSpeech: boolean }> => {
+    return dictationCall(() => j<{ text: string; language: string | null; noSpeech: boolean }>("/dictation/transcribe", {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream" },
+      body: body as BodyInit,
+      signal,
+    }, { retry: false }));
+  },
+  /** Cancel an in-flight transcription by its request id. An unknown id is a 204. */
+  cancelDictationTranscribe: (requestId: string) =>
+    j<unknown>(`/dictation/transcribe/${encodeURIComponent(requestId)}`, { method: "DELETE" }).then(() => undefined),
+  /** Open System Settings → Privacy → Microphone (a no-op on a headless core). */
+  openMicrophoneSettings: () =>
+    j<unknown>("/dictation/open-mic-settings", { method: "POST" }).then(() => undefined),
   /**
    * Open a file or directory with the OS default app. `path` may be absolute
    * or, when `taskId` is supplied, relative to the task's cwd
@@ -2115,22 +2594,27 @@ export const api = {
    * Open an http(s) or mailto URL in the OS default browser. The webview is
    * sandboxed; `target="_blank"` does nothing, so anchor clicks need to
    * round-trip through the Bun main process to reach `Utils.openExternal`.
+   *
+   * A core with no native bridge (headless, where the UI is a browser tab)
+   * answers 501, and the URL opens as a new tab instead. The first 501 is
+   * remembered and later calls skip the request: the click's permission to
+   * open a tab expires after a few seconds, and with a busy core the first
+   * `await` can use it up.
    */
-  openExternal: (url: string) =>
-    j<{ opened: boolean; url: string }>(`/open-external`, {
-      method: "POST",
-      body: JSON.stringify({ url }),
-    }),
-
-  /**
-   * Open the claude-code task's tmux session in a new Terminal.app window.
-   * Returns the session name on success. Server-side checks the session is
-   * actually live and that the task uses a claude-code harness.
-   */
-  openTmux: (taskId: string) =>
-    j<{ ok: true; sessionName: string }>(`/tasks/${taskId}/open-tmux`, {
-      method: "POST",
-    }),
+  openExternal: async (url: string): Promise<{ opened: boolean; url: string }> => {
+    // No `await` may run before this: it must stay inside the click.
+    if (noNativeOpener) return openInTab(url);
+    try {
+      return await j<{ opened: boolean; url: string }>(`/open-external`, {
+        method: "POST",
+        body: JSON.stringify({ url }),
+      });
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 501)) throw e;
+      noNativeOpener = true;
+      return openInTab(url);
+    }
+  },
 
   /** Absolute, TOKEN-LESS URL for an inline thumbnail of a referenced image
    *  path. The route needs the `Authorization` header, which an `<img src>`
@@ -2175,8 +2659,9 @@ export const api = {
    *  tag. `url` is typically one of `taskDiffBlobUrl`'s / `pullBlobUrl`'s
    *  token-less outputs; the header is the only credential. Throws an `Error` whose
    *  message distinguishes a missing blob ("missing", 404) from one over
-   *  the server's size cap ("too-large", 413) from any other failure, so
-   *  callers can render a matching empty state. */
+   *  the server's size cap ("too-large", 413) from one the core couldn't read
+   *  ("denied", 403) from any other failure, so callers can render a matching
+   *  empty state. */
   fetchBlobBytes: async (url: string): Promise<ArrayBuffer> => {
     const res = await fetch(url, {
       headers: { "authorization": `Bearer ${API_TOKEN}` },
@@ -2184,6 +2669,7 @@ export const api = {
     if (!res.ok) {
       if (res.status === 404) throw new Error("missing");
       if (res.status === 413) throw new Error("too-large");
+      if (res.status === 403) throw new Error("denied");
       throw new Error(`${res.status} ${res.statusText}`);
     }
     return res.arrayBuffer();
@@ -2234,17 +2720,13 @@ export const api = {
     return body as { path: string; basename: string };
   },
 
-  /** Answer claude's AskUserQuestion (scraper-sourced). One entry per
+  /** Answer claude's AskUserQuestion (an agent host's card). One entry per
    *  question in the original tool input, in the same order.
    *
-   *  Mirrors `sendRunInput`'s shape for the custom/free-text answer path —
-   *  that's the only branch capable of a withhold (dismissing the modal then
-   *  delivering the answer as a follow-up turn via `sendInput`; the
-   *  drive-a-numbered-modal path types keys straight into the open modal, no
-   *  paste to withhold). `withheld`/`savedToBacklog`/`reason` are only ever
-   *  present alongside `ok: false`, and only for that free-text path — see
-   *  `/ask-questions/:id/answer` in server.ts. A request for a card that
-   *  another request is still answering is refused 409 (thrown as `ApiError`). */
+   *  `ok: false` means the card was already resolved, or (Cursor, restart
+   *  follow-up) the card could not take the answer; `delivery` says a
+   *  follow-up message was involved. A request for a card that another
+   *  request is still answering is refused 409 (thrown as `ApiError`). */
   skipAskQuestions: (id: string, reason?: string) =>
     j<{ ok: boolean; error?: string }>(`/ask-questions/${id}/answer`, {
       method: "POST",
@@ -2254,12 +2736,8 @@ export const api = {
   answerAskQuestions: (id: string, body: { answers: Array<{ selected: string[]; selectedOptionIds?: string[]; custom?: string }> }) =>
     j<{
       ok: boolean;
-      withheld?: boolean;
-      savedToBacklog?: boolean;
-      reason?: string;
-      /** Which path delivered (or attempted) the answer: `"drive"` typed it into
-       *  the live modal, `"message"` dismissed the modal and sent a follow-up. */
-      delivery?: "drive" | "message";
+      /** `"message"`: the answer went to a card with no live child as a follow-up message. */
+      delivery?: "message";
     }>(
       `/ask-questions/${id}/answer`,
       {
@@ -2267,14 +2745,14 @@ export const api = {
         body: JSON.stringify(body),
       },
     ),
-  /** Answer a tmux-pane-scraped REPL prompt. `key` must be one of the
-   *  keys advertised on the request — the server validates against the
-   *  recorded set before injecting keystrokes via `tmux send-keys`. */
-  answerTmuxPrompt: (id: string, body: { key: string } | { reject: true }) =>
-    j<{ ok: boolean }>(`/tmux-prompts/${id}/answer`, {
+  /** Answer a Claude host card (a `tmux_prompt`, the kept card name): `key` must be one of the keys advertised on the
+   *  request, or `reject`. The server validates against the recorded set before the answer goes to the agent host. */
+  answerTmuxPrompt: (id: string, body: TmuxPromptAnswerBody) =>
+    // `retry: false`: a replayed answer is a second answer to the same card.
+    j<{ ok: boolean; error?: string }>(`/tmux-prompts/${id}/answer`, {
       method: "POST",
       body: JSON.stringify(body),
-    }),
+    }, { retry: false }),
   /** Answer an fx ACP permission request. `{ optionId }` must be one of the
    *  option ids the request advertised — the server validates against the
    *  recorded set before echoing it back into the ACP RPC reply.
@@ -2302,49 +2780,50 @@ export const api = {
    *  (the manual "Rebuild from session JSONL" button's case), the server
    *  returns the legacy full array with no `hasMore` field. */
   rebuildRunEvents: (runId: string, limit?: number) =>
-    j<{ events: RunEvent[]; hasMore?: boolean; source?: string; reason?: string }>(
+    j<{ events: RunEvent[]; hasMore?: boolean; source?: string; reason?: string; throughEventId?: number }>(
       `/runs/${runId}/rebuild-events${limit ? `?limit=${limit}` : ""}`,
     ),
 
-  /** Fire a native macOS notification via the Bun process. Fire-and-forget
-   *  — the OS handles display. When `taskId` is provided, the Bun side
-   *  encodes it into an `agetor://task/<id>` deep-link so clicking the
-   *  notification opens straight to that task, not just app focus. */
-  notifyOS: (input: {
-    title: string;
-    body?: string;
-    subtitle?: string;
-    silent?: boolean;
-    taskId?: string;
-    /** The event kind; the core uses it for the entry's urgency (sound) and
-     *  for the reason-scoped removals. */
-    kind?: NotificationKind;
-  }) =>
-    j<{ ok: boolean }>("/notifications", {
-      method: "POST",
+  /** Tell the core what the window shows (focus, the open task, its view). The core decides every OS notification from it
+   *  (src/bun/notification-policy.ts); the webview no longer posts or clears one. Fire-and-forget: `lib/presence-report.ts`
+   *  debounces, dedupes and backs off. */
+  reportPresence: (input: { focused: boolean; selectedTaskId: string | null; view: "run-panel" | "pipeline" | null }) =>
+    j<{ ok: boolean }>("/app/presence", {
+      method: "PUT",
       body: JSON.stringify(input),
-    }),
-
-  /** Remove a task's Notification Center entry (the focused-window update
-   *  path: the in-app toast carries the news, so the older entry goes).
-   *  Fire-and-forget like `notifyOS`; callers `.catch(() => {})`. */
-  clearTaskNotification: (taskId: string) =>
-    j<{ ok: boolean }>(`/notifications/${encodeURIComponent(taskId)}`, {
-      method: "DELETE",
     }),
 
   /** App-wide lifecycle event stream. Live-only (no replay) — subscribers
    *  see events from the moment they connect. Used by the toast hook in
    *  App.tsx to surface success / error / pending-input across every task
    *  without subscribing per-task. */
-  subscribeGlobalEvents(onEvent: (e: GlobalEvent) => void): () => void {
-    return openEventStream(
-      `${BASE}/events`,
+  subscribeGlobalEvents(
+    onEvent: (e: GlobalEvent) => void,
+    /** Connection state of this one stream (the board's poll cadence follows it). */
+    onConnection?: (connected: boolean) => void,
+  ): () => void {
+    // `beat=1`: a heartbeat every second, which the busy banner reads instead
+    // of probing `/health` over a connection it may not get (lib/core-busy.ts).
+    const close = openEventStream(
+      `${BASE}/events?${CORE_HEARTBEAT_PARAM}=1`,
       {
+        onOpen: () => {
+          setCoreHeartbeatConnected(true);
+          onConnection?.(true);
+        },
+        onClose: () => {
+          setCoreHeartbeatConnected(false);
+          onConnection?.(false);
+        },
         onMessage: (data) => {
           try {
-            const parsed = JSON.parse(data);
-            if (parsed.type === "ping") return;
+            const parsed: unknown = JSON.parse(data);
+            if (isCoreHeartbeatFrame(parsed)) {
+              noteCoreHeartbeat({ dbOldestMs: parsed.db.oldestMs });
+              return;
+            }
+            noteCoreFrame();
+            if ((parsed as { type?: unknown }).type === "ping") return;
             onEvent(parsed as GlobalEvent);
           } catch { /* ignore */ }
         },
@@ -2356,6 +2835,13 @@ export const api = {
       },
       { headers: authHeaders() },
     );
+    // Closing the stream ourselves never calls `onClose`, and beats stop
+    // either way: without this the banner would call a stream nobody reads a
+    // stalled core.
+    return () => {
+      close();
+      setCoreHeartbeatConnected(false);
+    };
   },
 
   /** App-level event stream — carries `quit_request` (the main process
@@ -2367,11 +2853,24 @@ export const api = {
    *  least one catalog changed — refetch `listAgentModels`/
    *  `listHarnessModels`). No type whitelist here: every `AppEvent` variant
    *  is forwarded to `onEvent` as-is, so a new variant needs no change in
-   *  this function. Live-only (no replay). */
-  subscribeAppEvents(onEvent: (e: AppEvent) => void): () => void {
-    return openEventStream(
+   *  this function. Live-only (no replay), so a consumer that keeps state fed
+   *  by these events reads it again when `onConnection(true)` fires. */
+  subscribeAppEvents(
+    onEvent: (e: AppEvent) => void,
+    /** Connection state of this one stream, each change once, `false` on unsubscribing too (`setClaudeExtStreamReady` follows it). */
+    onConnection?: (connected: boolean) => void,
+  ): () => void {
+    let connected = false;
+    const tell = (now: boolean): void => {
+      if (now === connected) return;
+      connected = now;
+      onConnection?.(now);
+    };
+    const stop = openEventStream(
       `${BASE}/app/events`,
       {
+        onOpen: () => tell(true),
+        onClose: () => tell(false),
         onMessage: (data) => {
           try {
             const parsed = JSON.parse(data);
@@ -2383,19 +2882,26 @@ export const api = {
       },
       { headers: authHeaders() },
     );
+    return () => {
+      stop();
+      // A stream that is stopped tells nobody itself, and the next one's `true` has to count as a change.
+      tell(false);
+    };
   },
 
-  /** Tell the main process to quit despite running tasks. Used by the
-   *  QuitConfirmDialog after the user picks "Quit anyway". Fire-and-forget
-   *  — the response races process exit. `completely` also stops the
-   *  background core ("Quit Agetor Completely", plan §3.6). `retry: false`:
-   *  the process is going away, a replay would only chase a dead socket. */
-  forceQuit: (opts?: { completely?: boolean }) =>
+  /** Tell the main process to quit, with the choice the user made in the
+   *  QuitConfirmDialog: `tasks: "keep"` ("Quit and keep tasks running") leaves
+   *  every agent host working; `"stop"` ("Stop all tasks and quit") stops
+   *  them. Fire-and-forget: the response races process exit. `completely`
+   *  repeats the "Quit Agetor Completely" intent of the `quit_request` that
+   *  raised the dialog (the background core stops too). `retry: false`: the
+   *  process is going away, a replay would only chase a dead socket. */
+  forceQuit: (opts: { tasks: ForceQuitTasks; completely?: boolean }) =>
     j<{ ok: boolean }>(
       "/app/force-quit",
       {
         method: "POST",
-        ...(opts?.completely ? { body: JSON.stringify({ completely: true }) } : {}),
+        body: JSON.stringify({ tasks: opts.tasks, ...(opts.completely ? { completely: true } : {}) }),
       },
       { retry: false },
     ),
@@ -2421,6 +2927,21 @@ export const api = {
    *  webview can only turn it off. */
   turnOffRemoteAccess: () =>
     j<RemoteAccessStatus>("/remote-access", { method: "DELETE" }, { retry: false }),
+  /** The paired phones and why a row is not trusted. There is no route that pairs a phone or changes its level: only the app's native window does. */
+  getRemoteDevices: () => j<RemoteDevicesResult>("/remote-access/devices"),
+  revokeRemoteDevice: (id: string) =>
+    j<{ ok: true }>(`/remote-access/devices/${encodeURIComponent(id)}`, { method: "DELETE" }, { retry: false }),
+  revokeAllRemoteDevices: () => j<{ ok: true }>("/remote-access/devices", { method: "DELETE" }, { retry: false }),
+  getRemoteLog: (opts: { limit?: number; beforeSeq?: number } = {}) => {
+    const q = new URLSearchParams();
+    if (opts.limit !== undefined) q.set("limit", String(opts.limit));
+    if (opts.beforeSeq !== undefined) q.set("beforeSeq", String(opts.beforeSeq));
+    const qs = q.size > 0 ? `?${q.toString()}` : "";
+    return j<RemoteLogResult>(`/remote-access/log${qs}`);
+  },
+  /** The name phones show for this Mac (at most 40 characters). */
+  setMacName: (name: string) =>
+    j<void>("/preferences/remoteMacName", { method: "PUT", body: JSON.stringify({ value: name }) }),
 
   subscribeRun(runId: string, onEvent: (e: RunEvent) => void): () => void {
     return openEventStream(

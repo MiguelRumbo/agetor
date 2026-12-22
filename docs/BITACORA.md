@@ -165,3 +165,87 @@ Cuando supere ~2000 líneas, archivar en `bitacora/<año>-Q<n>.md` y dejar aquí
 **Verificado:** `bun run typecheck`; tests nuevos y afectados en `src/bun/usage/linux-keyring.test.ts`, `src/bun/usage/copilot-antigravity-usage.test.ts`, `src/bun/usage/poller.test.ts`, `src/bun/orchestrator-antigravity-quota.test.ts`, `src/bun/linux-terminal.test.ts`, `src/bun/terminal-launch.test.ts`, `src/bun/core-spawn-allowlist.test.ts`, `src/bun/claudemd-citations.test.ts` y `src/bun/route-policy.test.ts`.
 
 **No verificado:** recompilación (`scripts/linux.sh build`) y prueba interactiva contra el core en ejecución (pendiente de prueba manual por Miguel antes de aprobar el PR).
+
+## 2026-12-11 — Sincronización con el upstream (alamops/agetor, diciembre)
+
+**Contexto:** el fork iba 146 commits detrás de `alamops/agetor` (base común `baaf699c`). El upstream movió SQLite a un worker, añadió revisiones de tareas y deltas, reescribió Antigravity sobre ACP y trajo Windows, dictado, Companion y una barra superior nueva. Se pidió traerlo todo en una rama aparte sin quitar nada del fork.
+
+**Hecho:**
+- merge de `upstream/main` en `chore/sync-upstream-2026-12` (sin PR), con 60 archivos en conflicto resueltos.
+- telemetría de tokens llevada a la arquitectura nueva: `db-core/run-usage.ts`, columnas `usage_*` en `db-core/runs.ts`, `usage` en tareas y deltas, aviso de fin de ejecución en `db-async.ts`.
+- migraciones del fork renumeradas a `100_run_usage` y `101_retain_run_usage`, con los ids viejos como alias.
+- `i18n.ts` del core ya no abre `db.ts`: idioma en memoria, actualizado desde la ruta de preferencias.
+- traducciones de la UI reaplicadas sobre los componentes rediseñados del upstream.
+- build: `typecheck`, `vite build` y `build:cli` compilan en Linux.
+- tests: los fallos que dejó el merge están corregidos; los demás coinciden con el upstream en este entorno, salvo 10 ligados a la decisión pendiente sobre el uso de Antigravity.
+- docs: `docs/sync-upstream-pendientes.md` con 12 puntos por decidir.
+
+**Decisiones:**
+- [MiguelRumbo] Conservar la versión del fork en cada choque y no combinar funciones parecidas: quedan en `docs/sync-upstream-pendientes.md`.
+- [Claude] Mantener activo el proveedor de uso de Antigravity del fork (endpoint de Google) hasta que decidas; el lector `agy` del upstream queda en `antigravity-usage-cli.ts`, sin conectar.
+- [Claude] Aceptar el borrado de `UsagePopover`, `UsageMeter` y `PipelineBadge`: el upstream los reemplazó y ya no tienen dónde montarse.
+
+**Descartado:**
+- Rebase sobre el upstream: reescribiría la historia del fork; se siguió el merge de la sincronización anterior (`d9394e57`).
+
+## 2026-12-11 — Propuestas de la sincronización aplicadas
+
+**Contexto:** tras revisar `docs/sync-upstream-pendientes.md`, se pidió implementar sus propuestas en la misma rama (`chore/sync-upstream-2026-12`), sin PR.
+
+**Hecho:**
+- uso de Antigravity solo por `agy usage --json`, bajo demanda; fuera el proveedor que llamaba al endpoint de Google (puntos 1 y 2).
+- tokens de Antigravity desde el `usage` de ACP (`antigravity-turn-usage.ts`) (punto 3).
+- `busy_timeout`: se queda el del upstream; fuera la constante del fork y su prueba (punto 4).
+- vista por pools de Antigravity en `AccountUsageRow` (punto 10).
+- 144 textos nuevos traducidos y 18 claves sin uso quitadas de `es.ts` (punto 11).
+- docs: `harness-antigravity.md`, `run-usage.md`, `persistence.md`, `linux-port.md` y el documento de pendientes.
+
+**Decisiones:**
+- [MiguelRumbo] Implementar las propuestas del documento de pendientes en la misma rama.
+- [Claude] Los tokens de Antigravity se suman en memoria por ejecución, sin tabla nueva: un reinicio del core a mitad de una ejecución pierde los de esa ejecución.
+- [Claude] Dejar en inglés los textos que arman funciones de `lib/` (acceso remoto, desvío de rama); la pasada fue sobre componentes.
+
+**Descartado:**
+- Guardar el `usage` de cada turno en `run_events`: cambiaría el contrato de eventos persistidos para un dato que ya llega al cerrar la ejecución.
+
+## 2026-12-22 — Segunda sincronización con el upstream (v1.3.0)
+
+**Contexto:** se pidió traer lo nuevo de `alamops/agetor` sobre la misma rama (`chore/sync-upstream-2026-12`), conservando los cambios del fork y sin PR.
+
+**Hecho:**
+- merge de 82 commits del upstream (`946b2e59` a `5fe63727`): agent hosts en lugar de tmux, gestor de extensiones de Claude, panel de tarea y diálogo de Git nuevos, app de Linux nativa.
+- migraciones del fork renumeradas a `900_run_usage` y `901_retain_run_usage`, con alias de los ids viejos.
+- bloqueo de Antigravity por cuota llevado a la cola de mensajes nueva.
+- `scripts/linux.sh` ajustado a `artifacts-linux/` y probado de principio a fin con un codex de mentira.
+- unos 640 textos nuevos traducidos y 42 claves sin uso quitadas.
+- detalle, conflictos y pendientes (puntos 13 a 16) en `docs/sync-upstream-pendientes.md`.
+
+**Decisiones:**
+- [MiguelRumbo] Trabajar sobre la rama anterior, conservando sus funciones, sin PR.
+- [Claude] Numerar las migraciones del fork desde 900, para que el upstream no vuelva a chocar con ellas.
+- [Claude] Conservar el medidor de Copilot con una excepción acotada en la prueba del upstream que prohíbe leer credenciales (punto 13).
+- [Claude] Aceptar la salida de `agetor attach` y de los arreglos ligados a tmux: su código ya no existe.
+
+**Descartado:**
+- Mantener tmux en el fork: obligaría a llevar aparte todo el arranque de agentes del upstream.
+
+## 2026-12-21 — Adaptar la sincronización del upstream (v1.3.0)
+
+**Contexto:** se pidió comparar la rama de sincronización con `main`, adaptarla y comprobar que todo siga funcionando. Plan: `docs/plans/2026-12-21-adaptar-sincronizacion-upstream.md`.
+
+**Hecho:**
+- `scripts/linux.sh`: reinstala dependencias, recompila al cambiar de commit y espera 15 s al parar.
+- enlaces externos en pestaña del navegador; textos del tablero, panel de tarea e inicio en español.
+- workflows de GitHub quitados.
+- prueba con Claude Code real y datos desechables (ver `docs/linux-port.md`).
+
+**Decisiones:**
+- [MiguelRumbo] Arreglar, probar, copiar la base de datos y abrir PR a `main`.
+- [MiguelRumbo] Perfiles de Antigravity en `yolo` tras migrar; `revisor-agy` se queda en Gemini.
+- [MiguelRumbo] Quitar los workflows del upstream.
+- [Claude] Cerrar los pendientes 13 y 15 dejando lo que había.
+- [Claude] El 501 de enlaces se resuelve en un solo punto (`api.openExternal`).
+
+**Pendientes:** textos en inglés restantes (punto 16), app nativa de Linux sin probar (punto 14), turno real de Antigravity y Codex.
+
+**Aprendizaje:** antes de adoptar una sincronización, aplicar las migraciones a una copia de la base de datos real y comparar los datos: las pruebas no muestran que una migración cambie tus perfiles.

@@ -124,7 +124,7 @@ function TerminalPane({
     const term = new Terminal({
       fontFamily: TERMINAL_FONT_FAMILY,
       fontSize: terminalFontSize(fontSizePercentRef.current),
-      cursorBlink: true,
+      cursorBlink: visible,
       theme: resolvedRef.current === "light" ? XTERM_THEME_LIGHT : XTERM_THEME_DARK,
       scrollback: 5000,
       // Treat the macOS Option key as Meta so Alt-prefixed bindings work
@@ -229,15 +229,21 @@ function TerminalPane({
       return false; // handled — don't let xterm emit its own variant
     });
 
+    let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     const ro = new ResizeObserver(() => {
-      try { fit.fit(); } catch { /* not visible yet */ }
-      sendResize();
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        resizeTimer = null;
+        try { fit.fit(); } catch { /* not visible yet */ }
+        sendResize();
+      }, 80);
     });
     ro.observe(host);
 
     return () => {
       disposed = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (resizeTimer) clearTimeout(resizeTimer);
       dataSub.dispose();
       ro.disconnect();
       if (ws) {
@@ -292,10 +298,11 @@ function TerminalPane({
     return () => cancelAnimationFrame(id);
   }, [fontSizePercent]);
 
-  // Refit + focus when this pane becomes the active one (its size is stable
-  // because the host is absolutely positioned, but the fit on a freshly-shown
-  // pane keeps cols/rows exact).
+  // Toggle cursor blink with visibility (so hidden tabs don't run continuous
+  // blink timers/repaints) and refit + focus when becoming active.
   useEffect(() => {
+    const term = termRef.current;
+    if (term) term.options.cursorBlink = visible;
     if (!visible) return;
     const id = requestAnimationFrame(() => {
       try { fitRef.current?.fit(); } catch { /* ignore */ }
@@ -318,7 +325,7 @@ function TerminalPane({
   );
 }
 
-const ARCHIVED_HINT = "Unarchive this task to open a terminal";
+const ARCHIVED_HINT = tr("Unarchive this task to open a terminal");
 
 /**
  * Terminal tab strip + the active terminal, for the task details sidebar.
@@ -390,7 +397,7 @@ export function TerminalView({
       setTabs((cur) => [...cur, tab]);
       setActiveId(tab.id);
     } catch (e) {
-      toast.error(e instanceof ApiError ? e.message : "Could not open terminal");
+      toast.error(e instanceof ApiError ? e.message : tr("Could not open terminal"));
     } finally {
       setBusy(false);
     }
@@ -441,13 +448,13 @@ export function TerminalView({
         {multiRepo && (
           <select
             data-testid="terminal-repo-select"
-            aria-label="Working directory for new terminals"
-            title="Where the next terminal starts"
+            aria-label={tr("Working directory for new terminals")}
+            title={tr("Where the next terminal starts")}
             value={repo ?? ""}
             onChange={(e) => setRepo(e.target.value || null)}
             className="h-6 max-w-[9rem] shrink-0 appearance-none rounded border border-border/60 bg-transparent px-1 text-[11px] text-muted-foreground hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
-            <option value="">Workspace</option>
+            <option value="">{tr("Workspace")}</option>
             {repositories!.map((name) => (
               <option key={name} value={name}>{name}</option>
             ))}
@@ -456,7 +463,7 @@ export function TerminalView({
         <button
           type="button"
           className="shrink-0 rounded-md p-1 text-muted-foreground hover:bg-accent/40 disabled:opacity-50"
-          title={archived ? ARCHIVED_HINT : "New terminal"}
+          title={archived ? ARCHIVED_HINT : tr("New terminal")}
           data-testid="terminal-open"
           disabled={busy || archived}
           onClick={() => void openTerminal()}
@@ -475,7 +482,7 @@ export function TerminalView({
             onClick={() => void openTerminal()}
           >
             <TerminalSquare className="size-6" />
-            <span>{archived ? ARCHIVED_HINT : "Open a terminal in this task's worktree"}</span>
+            <span>{archived ? ARCHIVED_HINT : tr("Open a terminal in this task's worktree")}</span>
           </button>
         ) : (
           tabs.map((t) => (

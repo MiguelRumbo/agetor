@@ -1,5 +1,9 @@
 import { timingSafeEqual } from "node:crypto";
+import { levelAtLeast, levelRank, type RemoteLevel } from "@agetor/remote-protocol/levels";
 import { API_TOKEN, CLI_TOKEN } from "./api-config.ts";
+import { isDbWorkerError } from "./db-core/errors.ts";
+import { withGitHelperAuthority } from "./core-spawn.ts";
+import type { DevicePrincipal } from "./remote/types.ts";
 
 /**
  * Who may call which HTTP route, and the walker that enforces it
@@ -20,6 +24,13 @@ import { API_TOKEN, CLI_TOKEN } from "./api-config.ts";
  * route-policy test scans `server.ts` for the same facts, so a gap also fails
  * in CI before it can fail a boot.
  *
+ * A third credential, the per-step token (`pipeline-mcp.ts`), is good for one
+ * thing: the `callers: "step"` MCP route of the pipeline step it was minted for
+ * ({@link PIPELINE_MCP_ROUTE}, the only key that may declare it). That branch of
+ * `wrapHandler` never consults `resolveCaller`: it refuses the master and CLI
+ * tokens, and no other route accepts a step token because `resolveCaller` only
+ * knows the other two.
+ *
  * Out of the table by design (P11): the terminal WebSocket upgrade, which lives
  * in `fetch()` and accepts only a single-use ticket minted by
  * `POST /terminals/:id/ws-ticket` (P7).
@@ -28,10 +39,28 @@ import { API_TOKEN, CLI_TOKEN } from "./api-config.ts";
  * device's permissions — those are native-only (docs/plans/
  * companion-pairing-requirements.md); `route-policy.test.ts` fails on route
  * names that look like it.
+ *
+ * Remote levels (docs/specs/remote-readiness-spec.md "Remote router and route
+ * policy", docs/architecture/security.md "Remote levels and the device caller"):
+ * a route's `remote` field is `"none"` (never reachable from a phone) or a
+ * `RemotePolicy` (a level, a step-up, a rate class, the protocol version that
+ * opened it). A phone reaches a handler only through `remote/router.ts`, which
+ * builds a request, marks it with `markDeviceRequest` (module-private mark,
+ * importable only by the router, pinned by a test) and calls the very wrapped
+ * handler Bun serves. `wrapHandler` then runs the DEVICE branch: no remote
+ * policy, an `app`, `public` or `step` route, or a level above the device's → 403; a
+ * `pathParams` route → the same path gate the CLI token passes; else the
+ * handler runs with `callerOf(req) === "device"`. No header, query string or
+ * token ever yields `device` (invariant 7).
  */
 
-/** The identity behind a request, as decided by `resolveCaller`. */
-export type ApiCaller = "app" | "cli";
+/** The identity behind a request, as decided by `wrapHandler`: `app` and `cli`
+ *  by `resolveCaller`, `device` by the router's mark, `step` by a step token. */
+export type ApiCaller = "app" | "cli" | "device" | "step";
+
+/** The one route a `callers: "step"` policy may sit on; its `:stepTaskId`
+ *  segment names the step the presented token must belong to. */
+export const PIPELINE_MCP_ROUTE = "/mcp/pipeline/:stepTaskId";
 
 /** Methods a `Bun.serve` route object can key on. */
 export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS";
@@ -56,15 +85,34 @@ export interface PathParam {
   itemField?: string;
 }
 
+/** How hard a remote route is limited (docs/specs/remote-readiness-spec.md "Rate limits"). `stop` is never limited. */
+export type RemoteRate = "normal" | "heavy" | "stop";
+/** The proof a remote call needs beyond the session: nothing, the unlock window (only while the task runs without asking), or a signed decision. */
+export type RemoteStepUp = "none" | "unlock" | "signed";
+
+export interface RemotePolicy {
+  /** The lowest device level that may call the route. A class rule (remote/route-classes.ts) may raise it for a call, never lower it. */
+  level: RemoteLevel;
+  /** The step-up for the route's content, consent and action calls. The router relaxes it only to `none` for a call classified as removal. */
+  stepUp: RemoteStepUp;
+  rate: RemoteRate;
+  /** The protocol version that opened the route to phones. */
+  since: 1;
+}
+
 export interface RoutePolicy {
   /**
    * `public`: no token needed. `app`: desktop-only — the master token only, the
-   * CLI token is refused. `app+cli`: either token. (The master is accepted on
-   * every non-public route.)
+   * CLI token is refused. `app+cli`: either token. `step`: only the step token
+   * of the `:stepTaskId` in the path; the master and the CLI token are refused.
+   * (The master is accepted on every other non-public route.)
    */
-  callers: "public" | "app" | "app+cli";
-  /** Companion remote levels are added later; today nothing is reachable remotely. */
-  remote: "none";
+  callers: "public" | "app" | "app+cli" | "step";
+  /**
+   * Whether a phone may call this route, and at what level: `"none"` (never), or a {@link RemotePolicy}. Only `app+cli`
+   * routes may carry one; startup refuses it on an `app` or `public` route.
+   */
+  remote: "none" | RemotePolicy;
   /**
    * Desktop-only routes whose handler answers 501 first when the core runs
    * headless (no `native`): the CLI token keeps getting that 501 instead of a
@@ -107,12 +155,18 @@ const APP: RoutePolicy = { callers: "app", remote: "none" };
 const CLI: RoutePolicy = { callers: "app+cli", remote: "none" };
 /** Either token; the CLI one also accepted as `?token=` for old CLIs (P6). */
 const SSE_LEGACY: RoutePolicy = { callers: "app+cli", remote: "none", legacyQueryToken: true };
+/** Only the step token of the path's `:stepTaskId`; see {@link PIPELINE_MCP_ROUTE}. */
+const STEP: RoutePolicy = { callers: "step", remote: "none" };
 
 function app(extra: Pick<RoutePolicy, "headless501" | "conditional">): RoutePolicy {
   return { ...APP, ...extra };
 }
 function cli(extra: Pick<RoutePolicy, "pathParams" | "pathParamsExempt">): RoutePolicy {
   return { ...CLI, ...extra };
+}
+/** Either token, and a phone at `level` or above (protocol version 1). */
+function remote(level: RemoteLevel, stepUp: RemoteStepUp = "none", rate: RemoteRate = "normal", extra: Partial<RoutePolicy> = {}): RoutePolicy {
+  return { ...CLI, ...extra, remote: { level, stepUp, rate, since: 1 } };
 }
 
 const QUERY_PATH: readonly PathParam[] = [{ in: "query", name: "path", mode: "exists" }];
@@ -142,11 +196,15 @@ const GH_BODY = cli({ pathParams: BODY_PATH });
 
 const EXEMPT_DB = "DB only: reads or writes the project row keyed by the path string, touches no file";
 const EXEMPT_REFS_RESOLVE =
-  "the route's own answer comes from probePaths(paths, callerOf(req)): for the CLI token every stat runs in a disclaimed child";
+  "the route's own answer comes from probePaths(paths, callerOf(req)): for the CLI token every stat runs in a disclaimed child; an app caller with previewTwins: true (the user's own drop or paste, sent only by capture-refs) also gets in-process preview twins of the resolved images (docs/architecture/security.md, Preview twins), never the CLI token";
 const EXEMPT_SESSION_IMPORT =
   "no path in the request: the cwd comes from the transcript and is gated in the handler via the importer's gateCwd option";
 const EXEMPT_OPENCODE_SESSION_IMPORT =
   "no path in the request: the cwd comes from the listed OpenCode session and is gated in the handler via the importer's gateCwd option";
+/** The entry it names is looked up in the `.mcp.json` files on the task's own path. */
+const EXEMPT_EXT_DECISION = "compared with the chain as text, never opened";
+const EXEMPT_EXT_MARKETPLACE = "read only by the `claude` child";
+const EXEMPT_EXT_FOLDER = "stored as text in a settings file, never opened";
 
 // ── the table ───────────────────────────────────────────────────────────────
 
@@ -229,6 +287,7 @@ export const ROUTE_POLICY: Record<string, PolicyEntry> = {
   },
   "/github/pull-line-comment": { POST: GH_BODY },
   "/github/pull-review-comments": { GET: GH_QUERY },
+  "/github/pull-reviews": { GET: GH_QUERY },
   "/github/pull-review-threads": { GET: GH_QUERY },
   "/github/review-thread-resolve": { POST: GH_BODY },
   "/github/pull-line-comment-reply": { POST: GH_BODY },
@@ -297,14 +356,12 @@ export const ROUTE_POLICY: Record<string, PolicyEntry> = {
   "/test/drop-task-streams": { POST: app({ conditional: true }) },
   "/info": { GET: CLI },
   "/window/toggle-zoom": { POST: APP },
+  "/window/minimize": { POST: APP },
+  "/window/close": { POST: APP },
   "/window/focus": { POST: app({ headless501: true }) },
   "/updates/status": { GET: app({ headless501: true }) },
   "/updates/check": { POST: app({ headless501: true }) },
   "/updates/apply": { POST: app({ headless501: true }) },
-  "/tmux-source": {
-    GET: CLI,
-    POST: APP,
-  },
 
   // Harnesses, agents, saved prompts, pipelines and bundles.
   "/usage": { GET: CLI },
@@ -334,7 +391,7 @@ export const ROUTE_POLICY: Record<string, PolicyEntry> = {
   "/harness-stacks/mirror-preview": { POST: CLI },
   "/harnesses/:id/limit-state": { DELETE: CLI },
   "/harnesses/:id/mirror-restore": { POST: CLI },
-  "/tasks/:id/switch-account": { POST: CLI, DELETE: CLI },
+  "/tasks/:id/switch-account": { POST: remote("operate"), DELETE: CLI },
   "/harnesses/:id": {
     GET: CLI,
     PATCH: cli({ pathParams: BODY_HOME_BIN }),
@@ -374,10 +431,11 @@ export const ROUTE_POLICY: Record<string, PolicyEntry> = {
   "/bundle/import": { POST: CLI },
   "/harnesses/:id/usage": { GET: CLI },
   "/harnesses/:id/account-usage": { GET: CLI },
-  // Desktop-only: a forced refresh grants the usage poller's cross-app read
-  // (Cursor's IDE database, opened in-process), which would prompt under
-  // Agetor's name — and the stored ok/error snapshot keeps it on for every
-  // later background sweep. No CLI command calls it.
+  // Desktop-only: a forced refresh starts the agent's own CLI or SDK to read
+  // its usage (Claude's through the host, Codex's `app-server`, Antigravity's
+  // `agy usage`), the one on-demand read the user asks for from the window.
+  // Usage comes only from those; Agetor reads no login token, cookie or IDE
+  // database for it. No CLI command calls it.
   "/harnesses/:id/usage/refresh": { POST: APP },
   "/harnesses/:id/shell-env": { GET: CLI },
   "/harnesses/:id/open-terminal": { POST: APP },
@@ -392,11 +450,11 @@ export const ROUTE_POLICY: Record<string, PolicyEntry> = {
   // Tasks, runs and worktrees.
   "/run-usage": CLI,
   "/tasks": {
-    GET: CLI,
+    GET: remote("observe"),
     POST: cli({ pathParams: [...BODY_WORKDIR, ...BODY_REPOSITORY_PATHS] }),
   },
   "/tasks/:id": {
-    GET: CLI,
+    GET: remote("observe"),
     PATCH: cli({ pathParams: BODY_WORKDIR }),
     DELETE: CLI,
   },
@@ -414,23 +472,28 @@ export const ROUTE_POLICY: Record<string, PolicyEntry> = {
   "/tasks/:id/unarchive": { POST: CLI },
   // `:name` is a repository's workspace name, never a path: no pathParams.
   "/tasks/:id/repositories/:name": { DELETE: CLI },
-  "/tasks/:id/pipeline": { GET: CLI },
+  "/tasks/:id/pipeline": { GET: remote("observe") },
   "/tasks/:id/pipeline/advance": { POST: CLI },
-  "/tasks/:id/pipeline/review": { POST: CLI },
+  "/tasks/:id/pipeline/review": { POST: remote("respond", "signed") },
   "/tasks/:id/pipeline/retry": { POST: CLI },
-  "/tasks/:id/pipeline/cancel": { POST: CLI },
+  "/tasks/:id/pipeline/cancel": { POST: remote("respond", "none", "stop") },
   "/tasks/:id/pipeline/restart": { POST: CLI },
+  // A pipeline step's own agent asking for helpers (MCP). GET and DELETE only
+  // answer 405, behind the same token.
+  "/mcp/pipeline/:stepTaskId": { POST: STEP, GET: STEP, DELETE: STEP },
   "/worktrees": { GET: CLI },
   "/worktrees/:id": { DELETE: CLI },
   "/worktrees/:id/git-status": { GET: CLI },
-  "/tasks/:id/runs": { GET: CLI },
-  "/tasks/:id/subagents": { GET: CLI },
+  "/tasks/:id/runs": { GET: remote("observe") },
+  "/tasks/:id/subagents": { GET: remote("observe") },
+  "/tasks/:id/background-tasks": { GET: CLI },
+  "/tasks/:id/background-tasks/:bgId/stop": { POST: CLI },
+  "/tasks/:id/subagents/:subId/stop": { POST: CLI },
   "/tasks/:id/diff": { GET: CLI },
   "/tasks/:id/diff/blob": { GET: APP },
-  "/tasks/:id/open-tmux": { POST: APP },
-  "/tasks/:id/git-status": { GET: CLI },
+  "/tasks/:id/git-status": { GET: remote("observe", "none", "heavy") },
   "/tasks/:id/teardown-preview": { GET: CLI },
-  "/runs/:id/cancel": { POST: CLI },
+  "/runs/:id/cancel": { POST: remote("respond", "none", "stop") },
 
   // Native file/URL helpers and attachments: desktop-only, except `/refs/resolve` and
   // `/files/index`, which the CLI uses.
@@ -444,34 +507,107 @@ export const ROUTE_POLICY: Record<string, PolicyEntry> = {
   "/screenshots": { POST: APP },
   "/attachments": { POST: APP },
   "/files/preview": { GET: APP },
+  // A phone's (and the CLI's) image preview scoped to a task: observe inside the task's folders, operate anywhere else (D15, the router's
+  // class rule), through the no-follow reader. The path goes through the same gate the CLI token passes.
+  "/tasks/:id/files/preview": { GET: remote("observe", "none", "heavy", { pathParams: QUERY_PATH }) },
 
   // Interaction answers, backlog, plans, drafts and run input.
-  "/ask-questions/:id/answer": { POST: CLI },
-  "/tmux-prompts/:id/answer": { POST: CLI },
-  "/fx-permissions/:id/answer": { POST: CLI },
-  "/tasks/:id/interactions/pending": { GET: CLI },
+  "/ask-questions/:id/answer": { POST: remote("respond", "unlock") },
+  "/tmux-prompts/:id/answer": { POST: remote("respond", "signed") },
+  "/fx-permissions/:id/answer": { POST: remote("respond", "signed") },
+  "/tasks/:id/interactions/pending": { GET: remote("observe") },
+  "/interactions/pending": { GET: remote("observe") },
+  "/app/presence": { PUT: APP },
   "/tasks/:id/backlog": {
-    POST: CLI,
-    PUT: CLI,
+    POST: remote("respond", "unlock"),
+    PUT: remote("respond", "unlock"),
   },
   "/tasks/:id/backlog/:itemId": {
-    PATCH: CLI,
-    DELETE: CLI,
+    PATCH: remote("respond", "unlock"),
+    // Deleting a draft only removes: no unlock needed.
+    DELETE: remote("respond"),
   },
+  // The task's message queue (T61): app and CLI. The plan opens no phone route for it.
+  "/tasks/:id/queue": { GET: CLI, PUT: CLI },
+  "/tasks/:id/queue/:messageId": { DELETE: CLI },
+  "/tasks/:id/queue/:messageId/send-again": { POST: CLI },
   "/tasks/:id/agent-profile": { DELETE: CLI },
   "/tasks/:id/seen": {
-    POST: CLI,
-    DELETE: CLI,
+    POST: remote("respond"),
+    DELETE: remote("respond"),
   },
-  "/tasks/:id/plans/:planId": { PATCH: CLI },
-  "/tasks/:id/plans/:planId/approve": { POST: CLI },
-  "/tasks/:id/fx-resume": { POST: CLI },
+  "/tasks/:id/plans/:planId": { PATCH: remote("respond", "signed") },
+  "/tasks/:id/plans/:planId/approve": { POST: remote("respond", "signed") },
+  "/tasks/:id/fx-resume": { POST: remote("respond", "signed") },
   "/tasks/:id/fx-auto-resume": { DELETE: CLI },
+  // Desktop-only: the message box sends the draft as text the person typed (docs/architecture/agent-host.md, "Who typed a
+  // message"), so a program holding the CLI token must not be able to write it.
   "/tasks/:id/draft": {
-    PUT: CLI,
-    DELETE: CLI,
+    PUT: APP,
+    DELETE: APP,
   },
-  "/runs/:id/input": { POST: CLI },
+  // Claude's MCP servers, plugins, skills, rules, hooks and account (docs/plans/claude-mcp-plugins-parity.md §3.13): the app and
+  // the CLI, never a phone. They name a task or an account, not a path: for the CLI token `claude-ext/routes.ts` probes the folders
+  // of every account a change can write to (`gateStackMemberRoots` in server.ts).
+  "/claude-ext/overview": { GET: CLI },
+  "/claude-ext/servers": { GET: CLI, POST: CLI },
+  "/claude-ext/servers/:name": { PUT: CLI, DELETE: CLI },
+  "/claude-ext/servers/:name/toggle": { POST: CLI },
+  "/claude-ext/servers/:name/reconnect": { POST: CLI },
+  "/claude-ext/servers/:name/sign-in": { POST: CLI },
+  "/claude-ext/servers/:name/sign-in/callback": { POST: CLI },
+  "/claude-ext/servers/:name/sign-in/cancel": { POST: CLI },
+  "/claude-ext/servers/:name/sign-out": { POST: CLI },
+  "/claude-ext/connectors": { POST: CLI },
+  "/claude-ext/census": { GET: CLI, POST: CLI, PUT: CLI },
+  "/claude-ext/project-servers/:name/approve": { POST: cli({ pathParamsExempt: EXEMPT_EXT_DECISION }) },
+  "/claude-ext/project-servers/:name/reject": { POST: cli({ pathParamsExempt: EXEMPT_EXT_DECISION }) },
+  "/claude-ext/asks/:id/answer": { POST: CLI },
+  "/claude-ext/plugins": { GET: CLI },
+  "/claude-ext/plugins/install": { POST: CLI },
+  "/claude-ext/plugins/:id": { GET: CLI },
+  "/claude-ext/plugins/:id/update": { POST: CLI },
+  "/claude-ext/plugins/:id/turn-on": { POST: CLI },
+  "/claude-ext/plugins/:id/turn-off": { POST: CLI },
+  "/claude-ext/plugins/:id/uninstall": { POST: CLI },
+  "/claude-ext/plugins/:id/options": { GET: CLI, PUT: CLI },
+  "/claude-ext/marketplaces": { POST: cli({ pathParamsExempt: EXEMPT_EXT_MARKETPLACE }) },
+  "/claude-ext/marketplaces/:name": { DELETE: CLI },
+  "/claude-ext/marketplaces/:name/update": { POST: CLI },
+  "/claude-ext/skills": { GET: CLI, POST: CLI },
+  "/claude-ext/skills/reload": { POST: CLI },
+  "/claude-ext/skills/:name/state": { PUT: CLI },
+  "/claude-ext/skills/import/preview": { POST: cli({ pathParams: BODY_PATH }) },
+  "/claude-ext/skills/import": { POST: CLI },
+  "/claude-ext/rules": { GET: CLI, POST: CLI },
+  "/claude-ext/rules/remove": { POST: CLI },
+  "/claude-ext/folders": { POST: cli({ pathParamsExempt: EXEMPT_EXT_FOLDER }) },
+  "/claude-ext/folders/remove": { POST: cli({ pathParamsExempt: EXEMPT_EXT_FOLDER }) },
+  "/claude-ext/hooks": { GET: CLI, POST: CLI },
+  "/claude-ext/hooks/update": { POST: CLI },
+  "/claude-ext/hooks/remove": { POST: CLI },
+  "/claude-ext/settings/undo": { POST: CLI },
+  "/claude-ext/account": { GET: CLI },
+  "/claude-ext/account/sign-in": { POST: CLI },
+  "/claude-ext/account/sign-in/code": { POST: CLI },
+  "/claude-ext/reload": { POST: CLI },
+  "/claude-ext/session/apply": { POST: CLI },
+  "/claude-ext/session/restart": { POST: CLI },
+  "/claude-ext/jobs/:id": { GET: CLI },
+
+  // Voice dictation (docs/plans/agetor-whisper.md §3.11): every route is desktop-only, and none has a `remote` entry, so a phone
+  // gets 403 too. The settings write is `PUT /dictation/settings` alone; `PUT /preferences/dictation.*` is refused for everyone.
+  "/tasks/:id/draft/append": { POST: APP },
+  "/dictation": { GET: APP },
+  "/dictation/settings": { PUT: APP },
+  "/dictation/models/:id/download": { POST: APP, DELETE: APP },
+  "/dictation/models/:id": { DELETE: APP },
+  "/dictation/warm": { POST: APP },
+  "/dictation/detect": { POST: APP },
+  "/dictation/transcribe": { POST: APP },
+  "/dictation/transcribe/:requestId": { DELETE: APP },
+  "/dictation/open-mic-settings": { POST: app({ headless501: true }) },
+  "/runs/:id/input": { POST: remote("respond", "unlock") },
   "/runs/:id/rebuild-events": { GET: CLI },
 
   // Event streams: function-valued routes, so one flat policy covers every method.
@@ -482,7 +618,6 @@ export const ROUTE_POLICY: Record<string, PolicyEntry> = {
   // Notifications, app lifecycle, daemon control and terminals. The terminal WebSocket
   // upgrade is NOT here (it lives in `fetch()`, P11); `ws-ticket` mints its ticket.
   "/notifications": { POST: CLI },
-  "/notifications/:taskId": { DELETE: app({ headless501: true }) },
   "/app/events": SSE_LEGACY,
   "/app/force-quit": { POST: app({ headless501: true }) },
   "/daemon/shutdown": { POST: CLI },
@@ -497,15 +632,21 @@ export const ROUTE_POLICY: Record<string, PolicyEntry> = {
   "/background": { GET: CLI, POST: app({ headless501: true }), DELETE: CLI },
   "/background/start": { POST: CLI },
   "/background/open-settings": { POST: app({ headless501: true }) },
+  // Read the switch and the gateway's state, turn the switch OFF, list or revoke devices, read the audit log. Never on, never pair, never a
+  // level change: only GET (read) and DELETE (revoke, off) exist under /remote-access (route-policy.test.ts TT3(c)).
   "/remote-access": { GET: CLI, DELETE: CLI },
+  "/remote-access/devices": { GET: CLI, DELETE: CLI },
+  "/remote-access/devices/:id": { DELETE: CLI },
+  "/remote-access/log": { GET: CLI },
   "/tasks/:id/terminals": {
     GET: APP,
     POST: APP,
   },
   "/terminals/:id": { DELETE: APP },
   "/terminals/:id/ws-ticket": { POST: APP },
-  "/tasks/:id/events/page": { GET: CLI },
-  "/tasks/:id/messages/history": { GET: CLI },
+  "/tasks/:id/events/page": { GET: remote("observe", "none", "heavy") },
+  "/tasks/:id/events/:eventId": { GET: remote("observe", "none", "heavy") },
+  "/tasks/:id/messages/history": { GET: remote("observe") },
   "/tasks/:id/events": SSE_LEGACY,
 };
 
@@ -517,10 +658,31 @@ const CLI_BYTES = Buffer.from(CLI_TOKEN);
 // Constant-time compare: the headless core can be bound beyond loopback
 // (AGETOR_API_HOST), so don't let response timing leak how much of a guess
 // matched. The length check only reveals the tokens' (public) lengths.
-function tokenMatches(candidate: string | null | undefined, expected: Buffer): boolean {
+export function tokenMatches(candidate: string | null | undefined, expected: Buffer): boolean {
   if (candidate == null) return false;
   const bytes = Buffer.from(candidate);
   return bytes.length === expected.length && timingSafeEqual(bytes, expected);
+}
+
+/** The token of an `Authorization: Bearer …` header, or `null`. */
+function bearerOf(req: Request): string | null {
+  const header = req.headers.get("authorization");
+  return header?.startsWith("Bearer ") ? header.slice("Bearer ".length) : null;
+}
+
+/**
+ * True when `req` carries the step token of the step its own path names. The
+ * master and CLI tokens are refused before the verifier is asked, and there is
+ * no fallback to `resolveCaller` or to `?token=`. `params` is the object Bun
+ * fills from the route pattern — the same one the handler reads, so the id that
+ * was verified is the id that is acted on.
+ */
+function stepAuthorized(req: Request, verify: RoutePolicyOptions["verifyStepToken"]): boolean {
+  const presented = bearerOf(req);
+  const stepTaskId = (req as Request & { params?: Record<string, string> }).params?.stepTaskId;
+  if (!presented || !stepTaskId || !verify) return false;
+  if (tokenMatches(presented, MASTER_BYTES) || tokenMatches(presented, CLI_BYTES)) return false;
+  return verify(stepTaskId, presented);
 }
 
 /**
@@ -531,9 +693,8 @@ function tokenMatches(candidate: string | null | undefined, expected: Buffer): b
  * (D13): a URL lands in logs, history and proxies' request lines.
  */
 export function resolveCaller(req: Request, policy: RoutePolicy): ApiCaller | null {
-  const header = req.headers.get("authorization");
-  if (header?.startsWith("Bearer ")) {
-    const presented = header.slice("Bearer ".length);
+  const presented = bearerOf(req);
+  if (presented !== null) {
     if (tokenMatches(presented, MASTER_BYTES)) return "app";
     if (tokenMatches(presented, CLI_BYTES)) return "cli";
   }
@@ -545,6 +706,23 @@ export function resolveCaller(req: Request, policy: RoutePolicy): ApiCaller | nu
 }
 
 const callers = new WeakMap<Request, ApiCaller>();
+
+/**
+ * Device marks (invariant 7). The ONLY way a request becomes a `device` request: `markDeviceRequest`, called by
+ * `remote/router.ts` after a session authenticated the phone. Module-private WeakMap, so no header, query string, token or
+ * clone can produce one (`req.clone()` drops the mark). `route-policy-remote.test.ts` scans `src/` and fails if any file
+ * other than the router (and that test) imports `markDeviceRequest`.
+ */
+const devices = new WeakMap<Request, DevicePrincipal>();
+
+export function markDeviceRequest(req: Request, principal: DevicePrincipal): void {
+  devices.set(req, principal);
+}
+
+/** The device principal a request was marked with, or `null` (every ordinary request). */
+export function deviceOf(req: Request): DevicePrincipal | null {
+  return devices.get(req) ?? null;
+}
 
 /**
  * The caller `applyRoutePolicy` authorized for this request, or `null` when the
@@ -590,6 +768,10 @@ export interface RoutePolicyOptions {
   ) => Promise<null | { status: 403; error: string; code: string }>;
   /** The 501 a desktop-only route answers headless (`headless501`). */
   notAvailableHeadless: (req: Request) => Response;
+  /** `verifyStepToken` of `pipeline-mcp.ts`, injected (that module imports
+   *  {@link tokenMatches} from here). A table with a `step` route and no
+   *  verifier refuses to start. */
+  verifyStepToken?: (stepTaskId: string, presented: string) => boolean;
   /** Test seam: classify against another table than `ROUTE_POLICY`. */
   policy?: Record<string, PolicyEntry>;
 }
@@ -701,6 +883,43 @@ async function gatePaths(
   return jsonResponse(body, status, opts.cors(req));
 }
 
+/** A handler that catches every error to answer its own 500 rethrows these, so
+ *  the routes layer answers them (see {@link applyRoutePolicy}). */
+export { isDbWorkerError };
+
+/** The 503 a route answers when its database call hit a worker crash, or the
+ *  database is unavailable. `Retry-After: 1` goes only on a safe method (GET,
+ *  HEAD): the outcome of a write that was in flight is unknown, so the answer
+ *  to any other method must not invite a third-party retry. */
+function dbWorkerErrorResponse(err: Error, req: Request, opts: RoutePolicyOptions): Response {
+  if (err.name === "DbRestartingError") {
+    const safe = req.method === "GET" || req.method === "HEAD";
+    return jsonResponse(
+      { error: "database restarting", code: "db-restarting" },
+      503,
+      safe ? { ...opts.cors(req), "retry-after": "1" } : opts.cors(req),
+    );
+  }
+  return jsonResponse({ error: "database unavailable", code: "db-unavailable" }, 503, opts.cors(req));
+}
+
+/** Run a route handler, answering a database worker failure (thrown or
+ *  rejected) with its 503. Any other error propagates unchanged. Never
+ *  retries: the failed call's outcome is unknown (db-rpc.ts, OUTCOME UNKNOWN). */
+async function runHandler(
+  handler: Handler,
+  req: Request,
+  rest: unknown[],
+  opts: RoutePolicyOptions,
+): Promise<Response> {
+  try {
+    return await handler(req, ...rest);
+  } catch (err) {
+    if (isDbWorkerError(err)) return dbWorkerErrorResponse(err, req, opts);
+    throw err;
+  }
+}
+
 function wrapHandler(
   handler: Handler,
   policy: RoutePolicy,
@@ -718,9 +937,50 @@ function wrapHandler(
     if (req.method === "OPTIONS") {
       return functionValued
         ? new Response(null, { headers: opts.cors(req) })
-        : handler(req, ...rest);
+        : withGitHelperAuthority(false, () => runHandler(handler, req, rest, opts));
     }
-    if (policy.callers === "public") return handler(req, ...rest);
+    // A request the remote router marked: a phone's call, authenticated by a Noise session (invariant 7). It never carries
+    // a token, so `resolveCaller` is not consulted. The order is the contract (docs/plans/remote-readiness.md §3.3).
+    const device = deviceOf(req);
+    if (device) {
+      // 1 and 2: only an `app+cli` route with a remote policy is reachable; `app`, `public`, `step` and `remote: "none"` are never.
+      if (policy.callers !== "app+cli" || policy.remote === "none") {
+        return jsonResponse({ error: "not available from a phone", code: "not-remote" }, 403, opts.cors(req));
+      }
+      // 3: the level ceiling.
+      if (!levelAtLeast(device.level, policy.remote.level)) {
+        return jsonResponse(
+          { error: "this device's level is too low for this route", code: "level", required: policy.remote.level, level: device.level },
+          403,
+          opts.cors(req),
+        );
+      }
+      // 4: the same path gate the CLI token passes.
+      if (policy.pathParams?.length) {
+        let refused: Response | null;
+        try {
+          refused = await gatePaths(req, "device", policy.pathParams, opts);
+        } catch {
+          return jsonResponse({ error: "path check failed", code: "path-check-failed" }, 500, opts.cors(req));
+        }
+        if (refused) return refused;
+      }
+      // 5: the handler, with the caller readable through `callerOf(req)`.
+      callers.set(req, "device");
+      return withGitHelperAuthority(false, () => runHandler(handler, req, rest, opts));
+    }
+
+    if (policy.callers === "public") {
+      return withGitHelperAuthority(false, () => runHandler(handler, req, rest, opts));
+    }
+
+    if (policy.callers === "step") {
+      if (!stepAuthorized(req, opts.verifyStepToken)) {
+        return jsonResponse({ error: "unauthorized" }, 401, opts.cors(req));
+      }
+      callers.set(req, "step");
+      return withGitHelperAuthority(false, () => runHandler(handler, req, rest, opts));
+    }
 
     const caller = resolveCaller(req, policy);
     if (caller === null) {
@@ -742,7 +1002,7 @@ function wrapHandler(
       if (refused) return refused;
     }
     callers.set(req, caller);
-    return handler(req, ...rest);
+    return withGitHelperAuthority(caller === "app", () => runHandler(handler, req, rest, opts));
   };
 }
 
@@ -752,15 +1012,22 @@ function wrapHandler(
  * Bun's `req.params` keeps working). Per request, in order: `OPTIONS` is answered
  * with the CORS headers on function-valued routes (200, no token, handler never
  * called) and passes through on per-method objects →
- * `public` passes → no valid credential → 401 → CLI token on a desktop-only
+ * `public` passes → `step` takes only the step token of its `:stepTaskId` (else
+ * 401, the master and CLI tokens included) → no valid credential → 401 → CLI token on a desktop-only
  * route → 501 (`headless501` on a headless core) or 403 `desktop-only` → CLI
  * token with `pathParams` → the path gate (403 `path-not-accessible`) → the
- * handler, with the caller readable through `callerOf(req)`.
+ * handler, with the caller readable through `callerOf(req)`. A handler whose
+ * database call failed on a worker crash answers 503: `DbRestartingError` →
+ * `{error: "database restarting", code: "db-restarting"}` (with `Retry-After: 1` on GET and HEAD only),
+ * `DbUnavailableError` → `{error: "database unavailable", code: "db-unavailable"}`
+ * ({@link isDbWorkerError}); every other error propagates.
  *
  * Throws, so the server refuses to start, when a route key has no policy
  * entry, a (non-`conditional`) entry has no route, a function-valued route has
- * a per-method entry, a method-object route has a flat one, or a per-method
- * entry's methods differ from the route's.
+ * a per-method entry, a method-object route has a flat one, a per-method
+ * entry's methods differ from the route's, or a `step` policy is anywhere but
+ * {@link PIPELINE_MCP_ROUTE}, has no verifier, or sets a field the `step` branch
+ * would ignore.
  */
 export function applyRoutePolicy<T>(routes: T, opts: RoutePolicyOptions): T {
   const table = opts.policy ?? ROUTE_POLICY;
@@ -797,6 +1064,26 @@ export function applyRoutePolicy<T>(routes: T, opts: RoutePolicyOptions): T {
     if (entries.every((e) => e?.conditional)) continue;
     problems.push(`policy entry ${key} has no route`);
   }
+  for (const [key, entry] of Object.entries(table)) {
+    const each: Array<[string, RoutePolicy | undefined]> = isRoutePolicy(entry)
+      ? [["", entry]]
+      : (Object.entries(entry) as Array<[string, RoutePolicy | undefined]>);
+    for (const [method, p] of each) {
+      const label = `${method ? `${method} ` : ""}${key}`;
+      if (p?.callers === "step") {
+        if (key !== PIPELINE_MCP_ROUTE) problems.push(`${label}: only ${PIPELINE_MCP_ROUTE} may take a step token`);
+        if (!opts.verifyStepToken) problems.push(`${label} takes a step token but no verifyStepToken was given`);
+        const ignored = (["headless501", "legacyQueryToken", "pathParams", "pathParamsExempt"] as const)
+          .filter((field) => p[field] !== undefined);
+        if (ignored.length) problems.push(`${label}: a step route can't set ${ignored.join(", ")}`);
+      }
+      if (p && p.remote !== "none") {
+        if (p.callers !== "app+cli") problems.push(`${label} has a remote policy but is not an app+cli route`);
+        const problem = remotePolicyProblem(p.remote);
+        if (problem) problems.push(`${label}: ${problem}`);
+      }
+    }
+  }
   if (problems.length) {
     throw new Error(`route policy does not match the routes:\n  - ${problems.join("\n  - ")}`);
   }
@@ -820,4 +1107,68 @@ export function applyRoutePolicy<T>(routes: T, opts: RoutePolicyOptions): T {
     }
   }
   return wrapped as T;
+}
+
+// ── remote policies ─────────────────────────────────────────────────────────
+
+const REMOTE_STEP_UPS: ReadonlySet<string> = new Set<RemoteStepUp>(["none", "unlock", "signed"]);
+const REMOTE_RATES: ReadonlySet<string> = new Set<RemoteRate>(["normal", "heavy", "stop"]);
+
+/** What is wrong with a remote policy, or null: a missing or unknown level, step-up, rate, or the `since` version. */
+export function remotePolicyProblem(r: unknown): string | null {
+  if (typeof r !== "object" || r === null) return "remote must be \"none\" or a policy object";
+  const p = r as Record<string, unknown>;
+  if (typeof p.level !== "string" || levelRank(p.level as RemoteLevel) < 0) return "remote.level is missing or unknown";
+  if (typeof p.stepUp !== "string" || !REMOTE_STEP_UPS.has(p.stepUp)) return "remote.stepUp is missing or unknown";
+  if (typeof p.rate !== "string" || !REMOTE_RATES.has(p.rate)) return "remote.rate is missing or unknown";
+  if (p.since !== 1) return "remote.since must be 1";
+  return null;
+}
+
+/** The remote policy of one route and method in the real table, or `"none"` (also for an unknown route). */
+export function remotePolicyFor(method: HttpMethod, routeKey: string): RemotePolicy | "none" {
+  const entry = ROUTE_POLICY[routeKey];
+  if (!entry) return "none";
+  const policy = isRoutePolicy(entry) ? entry : entry[method];
+  return policy?.callers === "app+cli" ? policy.remote : "none";
+}
+
+/** Every route a device at `level` may call, in a stable order (route key, then method). */
+export function remoteRoutesFor(level: RemoteLevel): Array<{ method: HttpMethod; route: string; policy: RemotePolicy }> {
+  const out: Array<{ method: HttpMethod; route: string; policy: RemotePolicy }> = [];
+  for (const route of Object.keys(ROUTE_POLICY).sort()) {
+    const entry = ROUTE_POLICY[route]!;
+    const each: Array<[HttpMethod, RoutePolicy | undefined]> = isRoutePolicy(entry)
+      ? [["GET", entry]]
+      : (Object.entries(entry) as Array<[HttpMethod, RoutePolicy | undefined]>);
+    for (const [method, policy] of each.sort((a, b) => a[0].localeCompare(b[0]))) {
+      if (!policy || policy.callers !== "app+cli" || policy.remote === "none") continue;
+      if (levelAtLeast(level, policy.remote.level)) out.push({ method, route, policy: policy.remote });
+    }
+  }
+  return out;
+}
+
+/**
+ * EVERY route and method of the table, with its remote policy or `"none"`. The router matches a phone's path against all of them, not only
+ * the remote ones: a path that Bun.serve would hand to a route a phone may not call must answer `not-remote`, never fall through to a
+ * different remote route that merely matches the same path shape. A function-valued route answers every method; only its GET can be remote.
+ */
+export function everyRoute(): Array<{ method: HttpMethod; route: string; policy: RemotePolicy | "none" }> {
+  const out: Array<{ method: HttpMethod; route: string; policy: RemotePolicy | "none" }> = [];
+  for (const route of Object.keys(ROUTE_POLICY).sort()) {
+    const entry = ROUTE_POLICY[route]!;
+    const pick = (p: RoutePolicy | undefined): RemotePolicy | "none" => (p && p.callers === "app+cli" ? p.remote : "none");
+    if (isRoutePolicy(entry)) {
+      for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"] as const) out.push({ method, route, policy: method === "GET" ? pick(entry) : "none" });
+    } else {
+      for (const [method, policy] of Object.entries(entry) as Array<[HttpMethod, RoutePolicy | undefined]>) out.push({ method, route, policy: pick(policy) });
+    }
+  }
+  return out;
+}
+
+/** Every route with a remote policy at any level, with its method: the router matches against this to answer 403 `level` rather than 404. */
+export function allRemoteRoutes(): Array<{ method: HttpMethod; route: string; policy: RemotePolicy }> {
+  return remoteRoutesFor("configure");
 }

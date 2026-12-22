@@ -1,4 +1,5 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { isImeKey } from "@/lib/ime-key";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { toast } from "sonner";
 import {
   AlertCircle, BookmarkPlus, ChevronDown, ChevronRight, FileMinus, FilePen, FilePlus,
@@ -19,6 +20,9 @@ import {
 } from "@/lib/diff-selection";
 import { BinaryFilePreview, binaryFileBasename, binaryPreviewSides } from "./BinaryFilePreview";
 import { binaryPreviewKind } from "../../../shared/attachments.ts";
+import { registerSink } from "../../lib/dictation/controller.ts";
+import { trackSubmit } from "../../lib/dictation/submit-scope.ts";
+import { formatTranscript } from "../../../shared/dictation.ts";
 import { multiRepoFileScopes } from "../../../shared/file-scope.ts";
 import { isMultiRepoTask } from "../../../shared/multi-repo.ts";
 import { selectedRepositoryName } from "@/lib/multi-repo-ui";
@@ -28,6 +32,9 @@ import { t } from "@/lib/i18n";
 interface Props {
   open: boolean;
   task: Task | null;
+  /** The repository tab to open on, for a multi-repository task; validated
+   *  like any selection, so a name the task no longer has falls back. */
+  initialRepo?: string | null;
   onClose: () => void;
 }
 
@@ -89,7 +96,7 @@ function lastSelectableIndex(rows: DiffRow[]): number {
  * (or nothing changed) the server returns a friendly `note` which we show in
  * place of the file list.
  */
-export function DiffDialog({ open, task, onClose }: Props) {
+export function DiffDialog({ open, task, initialRepo = null, onClose }: Props) {
   const taskId = task?.id ?? null;
   // The fetched diff is stamped with both the task and the repository it
   // belongs to, so neither a tab switch nor opening another task can paint the
@@ -103,7 +110,7 @@ export function DiffDialog({ open, task, onClose }: Props) {
     { taskId: string; repo: string | null; data: TaskDiff } | null
   >(null);
   // Selected repository tab for a multi-repository task (issue #291).
-  const [repo, setRepo] = useState<string | null>(null);
+  const [repo, setRepo] = useState<string | null>(initialRepo);
   const diff = diffState && diffState.taskId === taskId && diffState.repo === repo ? diffState.data : null;
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -116,6 +123,15 @@ export function DiffDialog({ open, task, onClose }: Props) {
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [hint, setHint] = useState<string | null>(null);
+
+  // The compose box is mounted only while lines are selected (`composerVisible`).
+  // The id is per instance (the board and a human pipeline step each mount a
+  // DiffDialog), per task and per repository tab. The task and the tab are part
+  // of it because the reset effect below empties the draft when either changes:
+  // words still being transcribed for the old selection must not land in the new
+  // one's message (R-S1's sibling). The sink itself is registered further down,
+  // next to `composerVisible`.
+  const composeSinkId = `diff-dialog-compose:${useId()}:${taskId ?? ""}:${repo ?? ""}`;
 
   // Click-and-drag multi-line selection. `dragRange` is the *pending* drag's
   // React-visible state — it stays null while a drag is armed-but-not-yet-
@@ -533,6 +549,23 @@ export function DiffDialog({ open, task, onClose }: Props) {
   }, [selected]);
   const composerVisible = totalSelected > 0;
 
+  // The compose sink takes words only while the box they would go into is on
+  // screen (R4-M1). Send, Save and a withheld send end in `clearSelection()`,
+  // which empties the draft too. The user clearing the last selected line only
+  // takes the box away (`composerVisible` goes false): the typed draft stays for
+  // the next selection. Either way the box goes, so the sink goes with it, in
+  // the same commit. A transcript that arrives (or was held for the
+  // submit) after that finds no field and no sink, and lands behind a Copy
+  // button; a recording still running is cancelled with the "closed" notice.
+  // Nothing is placed in a draft that nobody can see, which would be lost on
+  // close or prefill a message about other lines.
+  useEffect(() => {
+    if (!open || !composerVisible) return;
+    return registerSink(composeSinkId, (spoken) =>
+      setDraft((prev) => prev + formatTranscript(spoken, "prose", prev)),
+    );
+  }, [open, composerVisible, composeSinkId]);
+
   // `@` popover + highlight for the compose-from-diff box — the same scope
   // table as RunPanel's composer (docs/architecture/at-file-references.md).
   // A multi-repository task lists every repository's worktree (entries
@@ -654,13 +687,20 @@ export function DiffDialog({ open, task, onClose }: Props) {
     setHint(null);
   };
 
-  const doSend = async () => {
+  // Send and Save finish by clearing the selection and the draft after an
+  // await. A transcript that lands meanwhile waits for them (R-M2), then goes
+  // into the box if it is still on screen (the send failed) or behind a Copy
+  // button if it is not (the box and its sink are gone, R4-M1).
+  const doSend = (): Promise<void> => trackSubmit([composeSinkId, composerRef.current], doSendNow);
+  const doSave = (): Promise<void> => trackSubmit([composeSinkId, composerRef.current], doSaveNow);
+
+  const doSendNow = async () => {
     if (!task || !resumableRunId || modalPending || busy) return;
     setBusy(true);
     setHint(null);
     try {
-      // Re-check right before delivering — load-bearing: a message reaching a
-      // live tmux native prompt pastes into the modal instead of the agent.
+      // Re-check right before delivering — load-bearing: a prompt
+      // waiting for a response has to be answered first (see the hint below).
       const pending = await api.listPendingInteractions(task.id);
       if (pending.length > 0) {
         setInteractions(pending);
@@ -669,19 +709,6 @@ export function DiffDialog({ open, task, onClose }: Props) {
       }
       const composed = composeDiffMessage(draft.trim(), messageBlocks);
       const res = await api.sendRunInput(resumableRunId, composed);
-      if (!res.delivered && res.withheld && res.savedToBacklog) {
-        // Claude is showing a modal — the paste was withheld and the server
-        // already re-stashed this exact message into the task's backlog tray
-        // (orchestrator's `sendInput` / `handlePasteWithheld`) rather than
-        // lose it. Nothing failed, so clear the composer + selection exactly
-        // like the delivered branch above (the text now lives in the tray —
-        // leaving it here too would duplicate it on next send/save), and
-        // toast the outcome instead of treating it as an error. Don't also
-        // call addBacklogItem: that would double-stash the server's copy.
-        clearSelection();
-        toast(res.reason);
-        return;
-      }
       if (!res.delivered) {
         setHint(res.reason);
         return;
@@ -695,7 +722,7 @@ export function DiffDialog({ open, task, onClose }: Props) {
     }
   };
 
-  const doSave = async () => {
+  const doSaveNow = async () => {
     if (!task || archived || busy) return;
     setBusy(true);
     setHint(null);
@@ -828,7 +855,7 @@ export function DiffDialog({ open, task, onClose }: Props) {
                   {selected.size} {selected.size === 1 ? "file" : "files"}
                 </span>
                 <Button size="sm" variant="ghost" onClick={clearSelection} disabled={busy}>
-                  <X className="mr-1 size-3" /> Clear
+                  <X className="mr-1 size-3" />{" "}{t("Clear")}
                 </Button>
               </div>
               <div className="relative">
@@ -845,7 +872,8 @@ export function DiffDialog({ open, task, onClose }: Props) {
                   // keystroke would ALSO send/save (RunPanel's composer has
                   // the identical guard).
                   if (e.defaultPrevented) return;
-                  if (e.key === "Enter" && !e.shiftKey) {
+                  // The Enter that confirms an input-method word is the method's, not a send (R7-S4).
+                  if (e.key === "Enter" && !e.shiftKey && !isImeKey(e)) {
                     e.preventDefault();
                     if (canSend) {
                       void doSend();
@@ -858,6 +886,7 @@ export function DiffDialog({ open, task, onClose }: Props) {
                 rows={2}
                 disabled={busy}
                 className="relative h-16 min-h-0 w-full resize-none text-xs"
+                dictate={{ kind: "prose", sinkId: composeSinkId }}
               />
               {hasFileScope && (
                 <AtFileAutocomplete
@@ -1020,6 +1049,9 @@ function BinaryDiffPreview({ taskId, repo, file }: { taskId: string | null; repo
         fileName={binaryFileBasename(file.path)}
         oldUrl={oldUrl}
         newUrl={newUrl}
+        // The task's own diff reads files from this machine's disk, so a 403
+        // is the core being blocked by macOS privacy, not a git-host refusal.
+        localFiles
       />
     </div>
   );

@@ -1,6 +1,4 @@
-import { mkdirSync } from "node:fs";
-import path from "node:path";
-import { dataDir, harnesses, preferences } from "./db.ts";
+import { harnesses, preferences } from "./db-async.ts";
 import { harnessEnv, resolveBin } from "./agents.ts";
 import { cachedCliVersion, checkHarness, peekCachedCliVersion } from "./agent-status.ts";
 import { copilotHome } from "./copilot-home.ts";
@@ -20,7 +18,9 @@ import {
   type HarnessTarget,
   type KindProbeTarget,
 } from "./agent-discovery.ts";
+import { extProbeCwd } from "./discovery/probe-cwd.ts";
 import { broadcastAppEvent } from "./quit-guard.ts";
+import { normalizeAntigravityDiscovered } from "../shared/antigravity-catalog.ts";
 import { sanitizeCliDescription, sanitizeCliLabel } from "../shared/model-display.ts";
 import type { AgentKind, Harness, HarnessStatus } from "../shared/types.ts";
 
@@ -60,7 +60,10 @@ const PER_HARNESS_KINDS: ReadonlySet<AgentKind> = new Set<PerHarnessKind>(["fx",
 function isPerHarnessKind(kind: AgentKind): kind is PerHarnessKind {
   return PER_HARNESS_KINDS.has(kind);
 }
-const DEFAULT_PERIODIC_MS = 15 * 60_000;
+/** Periodic background model-discovery interval (60 min). Catalogs also
+ *  refresh immediately at boot, on harness enable/edit, on CLI version/status
+ *  transitions (`noteHarnessStatuses`), and on manual Refresh. */
+const DEFAULT_PERIODIC_MS = 60 * 60_000;
 
 /**
  * Every *enabled* fx, codex or opencode harness, as a `HarnessTarget` (its own
@@ -79,9 +82,8 @@ const DEFAULT_PERIODIC_MS = 15 * 60_000;
  * app-server discovery landing (codex's catalog is account-scoped exactly
  * like fx's — see `discoverCodex`'s doc comment in agent-discovery.ts).
  */
-function discoveryTargets(): HarnessTarget[] {
-  return harnesses
-    .list()
+async function discoveryTargets(): Promise<HarnessTarget[]> {
+  return (await harnesses.list())
     .filter((h) => h.enabled !== false && isPerHarnessKind(h.kind))
     .map((h) => ({ harnessId: h.id, kind: h.kind as PerHarnessKind, env: harnessEnv(h), bin: resolveBin(h) }));
 }
@@ -118,12 +120,13 @@ function modelsForHarness(harnessId: string, kind: AgentKind): DiscoveredModel[]
  * ids that changed — never throws (a broadcast failure or a DB hiccup here
  * must never fail the refresh call that triggered it).
  */
-function publishIfChanged(): void {
+async function publishIfChanged(): Promise<void> {
   try {
+    const rows = await harnesses.list();
     const isFirstPublish = previousSnapshot === null;
     const current = new Map<string, string>();
     const changed: string[] = [];
-    for (const h of harnesses.list()) {
+    for (const h of rows) {
       if (h.enabled === false) continue;
       const key = snapshotKey(modelsForHarness(h.id, h.kind));
       current.set(h.id, key);
@@ -169,7 +172,7 @@ interface StoredCatalog {
 }
 
 const ALL_KINDS: ReadonlySet<string> = new Set<AgentKind>([
-  "claude-code", "codex", "cursor", "gemini", "fx", "antigravity", "opencode", "copilot",
+  "claude-code", "codex", "cursor", "gemini", "fx", "antigravity", "opencode", "copilot", "rovo",
 ]);
 
 function storageKey(key: DiscoveryCacheKey): string | null {
@@ -239,6 +242,18 @@ function cleanModel(raw: unknown): DiscoveredModel | null {
       };
     }
   }
+  if (r.antigravity && typeof r.antigravity === "object") {
+    const a = r.antigravity as Record<string, unknown>;
+    const effortIds: Record<string, string> = {};
+    if (a.effortIds && typeof a.effortIds === "object") {
+      for (const [k, v] of Object.entries(a.effortIds as Record<string, unknown>).slice(0, 64)) {
+        if (typeof v === "string" && v) effortIds[k.slice(0, 64)] = v.slice(0, 256);
+      }
+    }
+    if (Object.keys(effortIds).length > 0) {
+      m.antigravity = { effortIds };
+    }
+  }
   return m;
 }
 
@@ -279,10 +294,18 @@ let hydrated = false;
 /** Latest `{available, version, loggedIn}` per harness id, from `noteHarnessStatuses`. */
 const knownStatus = new Map<string, { available: boolean; version: string | null; loggedIn: boolean | null }>();
 
-/** The harness whose state a cache slot reflects. */
+/** Harness rows by id, for the synchronous settle hook (`settleCatalog` is called
+ *  from inside a probe's settle and cannot await). Reloaded at the start of every
+ *  refresh and status note, so it is as fresh as the sweep that uses it. */
+let harnessCache = new Map<string, Harness>();
+
+async function refreshHarnessCache(): Promise<void> {
+  harnessCache = new Map((await harnesses.list()).map((h) => [h.id, h]));
+}
+
+/** The harness whose state a cache slot reflects (a kind's built-in row has the kind as its id). */
 function harnessForKey(key: DiscoveryCacheKey): Harness | null {
-  if (key.scope === "harness") return harnesses.get(key.harnessId);
-  return harnesses.get(key.kind);
+  return harnessCache.get(key.scope === "harness" ? key.harnessId : key.kind) ?? null;
 }
 
 function currentCliVersion(harness: Harness | null): string | null {
@@ -301,8 +324,14 @@ function persistCatalog(prefKey: string, models: DiscoveredModel[], cliVersion: 
   if (have && have.fingerprint === fingerprint && have.cliVersion === cliVersion) return;
   try {
     const value: StoredCatalog = { v: 1, cliVersion, savedAt: Date.now(), models: clean };
-    preferences.set(prefKey, JSON.stringify(value));
+    // `persisted` moves now so an identical settle right behind this one writes
+    // nothing; the write itself is posted (the settle hook is synchronous) and
+    // the worker applies it in call order, ahead of any later drop of this key.
     persisted.set(prefKey, { cliVersion, fingerprint });
+    void preferences.set(prefKey, JSON.stringify(value)).catch((err) => {
+      persisted.delete(prefKey);
+      console.error("[agetor] could not persist the model catalog:", err instanceof Error ? err.message : err);
+    });
   } catch (err) {
     console.error("[agetor] could not persist the model catalog:", err instanceof Error ? err.message : err);
   }
@@ -310,9 +339,8 @@ function persistCatalog(prefKey: string, models: DiscoveredModel[], cliVersion: 
 
 function dropPersisted(prefKey: string): void {
   persisted.delete(prefKey);
-  try {
-    preferences.delete(prefKey);
-  } catch { /* nothing to drop */ }
+  // Posted, not awaited (called from the synchronous settle hook).
+  void preferences.delete(prefKey).catch(() => { /* nothing to drop */ });
 }
 
 /**
@@ -364,17 +392,25 @@ function settleCatalog(
 }
 
 /**
- * Seed the in-memory caches from the persisted catalogs, once, synchronously
- * (before the first sweep's first `await`) so a `GET /agent-models` right
- * after boot already has rows. Rows that fail validation are ignored; harness
+ * Seed the in-memory caches from the persisted catalogs, once, before the first
+ * probe, so a `GET /agent-models` right after boot has rows as soon as the read
+ * lands. Concurrent callers share the one read. Rows that fail validation are ignored; harness
  * keys are honored only for an existing, enabled harness. A built-in
  * per-harness kind's harness row also seeds its kind-level slot.
  */
-function hydrateFromStore(): void {
-  if (hydrated) return;
+let hydrating: Promise<void> | null = null;
+
+function hydrateFromStore(): Promise<void> {
+  if (hydrated) return hydrating ?? Promise.resolve();
   hydrated = true;
+  hydrating = hydrateNow().finally(() => { hydrating = null; });
+  return hydrating;
+}
+
+async function hydrateNow(): Promise<void> {
   try {
-    for (const [prefKey, value] of Object.entries(preferences.list())) {
+    await refreshHarnessCache();
+    for (const [prefKey, value] of Object.entries(await preferences.list())) {
       if (!prefKey.startsWith(MODEL_CATALOG_PREF_PREFIX)) continue;
       const rest = prefKey.slice(MODEL_CATALOG_PREF_PREFIX.length);
       const stored = parseStored(value);
@@ -382,11 +418,15 @@ function hydrateFromStore(): void {
       if (rest.startsWith("kind:")) {
         const kind = rest.slice("kind:".length);
         if (!ALL_KINDS.has(kind) || isPerHarnessKind(kind as AgentKind)) continue;
-        persisted.set(prefKey, { cliVersion: stored.cliVersion, fingerprint: JSON.stringify(stored.models) });
-        if (stored.models.length > 0) seedDiscoveryCache({ scope: "kind", kind: kind as AgentKind }, stored.models);
+        // Older persisted antigravity catalogs stored flat `<base>-<effort>` rows;
+        // normalize on hydration so pickers and spawn see grouped bases + efforts
+        // immediately on restart without requiring a manual refresh.
+        const models = kind === "antigravity" ? normalizeAntigravityDiscovered(stored.models) : stored.models;
+        persisted.set(prefKey, { cliVersion: stored.cliVersion, fingerprint: JSON.stringify(models) });
+        if (models.length > 0) seedDiscoveryCache({ scope: "kind", kind: kind as AgentKind }, models);
       } else if (rest.startsWith("harness:")) {
         const harnessId = rest.slice("harness:".length);
-        const harness = harnesses.get(harnessId);
+        const harness = harnessCache.get(harnessId);
         if (!harness || harness.enabled === false || !isPerHarnessKind(harness.kind)) continue;
         persisted.set(prefKey, { cliVersion: stored.cliVersion, fingerprint: JSON.stringify(stored.models) });
         if (stored.models.length === 0) continue;
@@ -401,30 +441,21 @@ function hydrateFromStore(): void {
 
 // ───────────────────────── kind-level probe targets ──────────────────────────
 
-/** An empty directory for probes that open a session-like context (claude's
- *  `initialize`, copilot's ACP `session/new`): nothing of the user's project
- *  can be read, and no session lands in a real project's history. */
-function probeCwd(): string | undefined {
-  try {
-    const dir = path.join(dataDir, "discovery", "probe-cwd");
-    mkdirSync(dir, { recursive: true });
-    return dir;
-  } catch {
-    return undefined;
-  }
-}
-
 /**
- * The claude-code and copilot kind-level probe targets: the built-in
+ * The kind-level probe targets. claude-code and copilot: the built-in
  * harness's own env and binary. A disabled harness gets no target (nothing
  * is probed); a missing CLI or a logged-out claude is `skip` (no spawn).
+ * antigravity: the env and binary of an account that is On (the built-in row
+ * first), or `skip` when none is.
  * Resolved inside the enqueued sweep so it reflects the harness rows at run
  * time.
  */
-async function kindTargets(opts: { sweep?: boolean } = {}): Promise<Partial<Record<AgentKind, KindProbeTarget>>> {
+async function kindTargets(opts: { sweep?: boolean; background?: boolean } = {}): Promise<Partial<Record<AgentKind, KindProbeTarget>>> {
   const out: Partial<Record<AgentKind, KindProbeTarget>> = {};
-  const cwd = probeCwd();
-  const claude = harnesses.get("claude-code");
+  const cwd = extProbeCwd();
+  const allHarnesses = await harnesses.list();
+  const enabledKinds = new Set(allHarnesses.filter((h) => h.enabled !== false).map((h) => h.kind));
+  const claude = allHarnesses.find((h) => h.id === "claude-code") ?? (await harnesses.get("claude-code"));
   if (claude && claude.enabled !== false) {
     let skip = false;
     try {
@@ -433,9 +464,9 @@ async function kindTargets(opts: { sweep?: boolean } = {}): Promise<Partial<Reco
     } catch {
       skip = true;
     }
-    out["claude-code"] = { env: harnessEnv(claude), bin: resolveBin(claude), ...(cwd ? { cwd } : {}), skip };
+    out["claude-code"] = { env: harnessEnv(claude), bin: resolveBin(claude), cwd, skip };
   }
-  const copilot = harnesses.get("copilot");
+  const copilot = allHarnesses.find((h) => h.id === "copilot") ?? (await harnesses.get("copilot"));
   if (copilot && copilot.enabled !== false) {
     // A boot or periodic sweep never re-opens an ACP session for a catalog
     // it already holds: `session/new` can leave a record under the user's
@@ -461,9 +492,25 @@ async function kindTargets(opts: { sweep?: boolean } = {}): Promise<Partial<Reco
     out.copilot = {
       env: { ...harnessEnv(copilot), COPILOT_HOME: copilotHome({ harnessHome: copilot.home, harnessEnv: copilot.env }) },
       bin: resolveBin(copilot),
-      ...(cwd ? { cwd } : {}),
+      cwd,
       ...(skip ? { skip: true } : {}),
     };
+  }
+  // `agy models` runs signed in as an account: only as one the user has On, and
+  // not at all while every antigravity harness is Off.
+  const antigravityOn = allHarnesses.filter((h) => h.kind === "antigravity" && h.enabled !== false);
+  const probeAs = antigravityOn.find((h) => h.id === "antigravity") ?? antigravityOn[0];
+  out.antigravity = probeAs ? { env: harnessEnv(probeAs), bin: resolveBin(probeAs) } : { env: {}, skip: true };
+  // During background boot/periodic sweeps, skip probing kinds that have zero
+  // enabled harnesses (e.g. a user who never enabled cursor/gemini/fx/opencode
+  // shouldn't pay Node/CLI spawns for them). Enabling a harness triggers its
+  // own targeted `refreshHarnessModels` immediately.
+  if (opts.sweep && opts.background) {
+    for (const kind of ["codex", "cursor", "gemini", "fx", "opencode"] as const) {
+      if (!enabledKinds.has(kind)) {
+        out[kind] = { env: {}, bin: "", skip: true };
+      }
+    }
   }
   return out;
 }
@@ -476,12 +523,12 @@ function installSettleHook(): void {
 
 /**
  * Full sweep: every kind's built-in discoverer plus every enabled fx,
- * codex or opencode harness's own catalog (`PER_HARNESS_KINDS`). Broadcasts `agent_models_changed`
- * for whichever harnesses' lists changed. Never throws — this is called
- * fire-and-forget (`void refreshAllModels()`) from index.ts/headless.ts at
- * boot and from the periodic timer, with no caller left to observe a
- * rejection, so a failure here must degrade to a logged no-op rather than an
- * unhandled-rejection crash risk.
+ * codex or opencode harness's own catalog (`PER_HARNESS_KINDS`). Broadcasts
+ * `agent_models_changed` for whichever harnesses' lists changed. Never
+ * throws — this is called fire-and-forget (`void refreshAllModels()`) from
+ * index.ts/headless.ts at boot and from the periodic timer, with no caller
+ * left to observe a rejection, so a failure here must degrade to a logged
+ * no-op rather than an unhandled-rejection crash risk.
  *
  * `discoveryTargets` is passed as a thunk, not its already-called result —
  * `refreshDiscoveredModels` resolves it only once this call's turn in the
@@ -490,14 +537,17 @@ function installSettleHook(): void {
  * meantime, rather than pruning it from a stale snapshot taken at enqueue
  * time.
  */
-export async function refreshAllModels(): Promise<void> {
+export async function refreshAllModels(opts: { manual?: boolean } = {}): Promise<void> {
   try {
     installSettleHook();
-    // Synchronous, before the first await: the persisted catalog is served
-    // from the moment the sweep starts, not after its probes finish.
-    hydrateFromStore();
-    await refreshDiscoveredModels({ fxHarnesses: discoveryTargets, kindTargets: () => kindTargets({ sweep: true }) });
-    publishIfChanged();
+    // The persisted catalog is served as soon as it is read, before the probes run.
+    await hydrateFromStore();
+    await refreshHarnessCache();
+    await refreshDiscoveredModels({
+      fxHarnesses: discoveryTargets,
+      kindTargets: () => kindTargets({ sweep: true, background: !opts.manual }),
+    });
+    await publishIfChanged();
   } catch (err) {
     console.error("[agetor] model discovery failed:", err);
   }
@@ -519,11 +569,12 @@ export async function refreshAllModels(): Promise<void> {
  * a logged no-op.
  */
 export async function refreshHarnessModels(harnessId: string): Promise<void> {
-  const harness = harnesses.get(harnessId);
+  const harness = await harnesses.get(harnessId);
   if (!harness) return;
   try {
     installSettleHook();
-    hydrateFromStore();
+    await hydrateFromStore();
+    await refreshHarnessCache();
     if (isPerHarnessKind(harness.kind)) {
       await refreshHarnessTarget({
         harnessId: harness.id,
@@ -531,14 +582,15 @@ export async function refreshHarnessModels(harnessId: string): Promise<void> {
         env: harnessEnv(harness),
         bin: resolveBin(harness),
       });
-    } else if (harness.kind === "claude-code" || harness.kind === "copilot") {
+    } else if (harness.kind === "claude-code" || harness.kind === "copilot" || harness.kind === "antigravity") {
       // Probed with the built-in harness's own env/binary (one kind-level
-      // list), whichever claude/copilot harness changed.
+      // list), whichever claude/copilot harness changed. Antigravity's is an
+      // account that is On.
       await refreshKindModels(harness.kind, (await kindTargets())[harness.kind]);
     } else {
       await refreshKindModels(harness.kind);
     }
-    publishIfChanged();
+    await publishIfChanged();
   } catch (err) {
     console.error("[agetor] model discovery failed:", err);
   }
@@ -555,7 +607,7 @@ export async function refreshHarnessModels(harnessId: string): Promise<void> {
  * route used to call just to exercise its own pruning-by-absence logic.
  * Never throws, matching every other scheduler entry point.
  */
-export function noteHarnessRemoved(harnessId: string): void {
+export async function noteHarnessRemoved(harnessId: string): Promise<void> {
   try {
     pruneHarnessDiscovery(harnessId);
     dropPersisted(`${MODEL_CATALOG_PREF_PREFIX}harness:${harnessId}`);
@@ -567,7 +619,7 @@ export function noteHarnessRemoved(harnessId: string): void {
       clearTimeout(timer);
       pendingDebounce.delete(harnessId);
     }
-    publishIfChanged();
+    await publishIfChanged();
   } catch (err) {
     console.error("[agetor] model discovery failed:", err);
   }
@@ -581,9 +633,9 @@ export function noteHarnessRemoved(harnessId: string): void {
  * false until the first full sweep has settled, so the webview's boot-race
  * retry can tell "hasn't run yet" apart from "ran and found nothing".
  */
-export function getHarnessModelMap(): { ready: boolean; byHarness: Record<string, DiscoveredModel[]> } {
+export async function getHarnessModelMap(): Promise<{ ready: boolean; byHarness: Record<string, DiscoveredModel[]> }> {
   const byHarness: Record<string, DiscoveredModel[]> = {};
-  for (const h of harnesses.list()) {
+  for (const h of await harnesses.list()) {
     if (h.enabled === false) continue;
     byHarness[h.id] = modelsForHarness(h.id, h.kind);
   }
@@ -607,7 +659,7 @@ const pendingDebounce = new Map<string, ReturnType<typeof setTimeout>>();
  *  different (non-null) CLI version than the one just observed. */
 function storedVersionDiffers(s: HarnessStatus): boolean {
   if (!s.version) return false;
-  const harness = harnesses.get(s.harnessId);
+  const harness = harnessCache.get(s.harnessId);
   if (!harness) return false;
   const prefKey = isPerHarnessKind(harness.kind)
     ? `${MODEL_CATALOG_PREF_PREFIX}harness:${harness.id}`
@@ -658,8 +710,10 @@ function scheduleDebouncedRefresh(harnessId: string): void {
  * for the next poll — this is the backstop for any harness removal that
  * doesn't route through it.) Never throws.
  */
-export function noteHarnessStatuses(statuses: HarnessStatus[]): void {
+export async function noteHarnessStatuses(statuses: HarnessStatus[]): Promise<void> {
   try {
+    // One harness read up front: `storedVersionDiffers` below is synchronous.
+    await refreshHarnessCache();
     const seen = new Set<string>();
     for (const s of statuses) {
       seen.add(s.harnessId);
@@ -726,6 +780,8 @@ export function stopPeriodicDiscovery(): void {
 
 function resetForTests(): void {
   hydrated = false;
+  hydrating = null;
+  harnessCache = new Map();
   persisted.clear();
   knownStatus.clear();
   setDiscoverySettleHook(null);

@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 // `agetor daemon` and the background (login-item) state it reports
 // (docs/plans/always-on-host.md §3.8, task I3).
 //
@@ -52,7 +57,6 @@ const ENV_KEYS = [
   "AGETOR_FAKE_LOGIN_ITEM",
   "AGETOR_CLAUDE_BIN",
   "AGETOR_CODEX_BIN",
-  "AGETOR_TMUX_BIN",
 ] as const;
 const savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
 process.env.AGETOR_DATA_DIR = LIVE_DIR;
@@ -61,7 +65,6 @@ process.env.AGETOR_FAKE_LOGIN_ITEM = "1";
 // Harness probes stay local and instant; nothing here starts a task.
 process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
 process.env.AGETOR_CODEX_BIN = "/bin/echo";
-process.env.AGETOR_TMUX_BIN = "/bin/echo";
 
 import type { BackgroundRegistration } from "../shared/types.ts";
 import { REMOTE_ACCESS_PREF_KEY } from "../shared/types.ts";
@@ -76,8 +79,10 @@ let preferences: typeof import("../bun/db.ts").preferences;
 let getBackgroundStatus: typeof import("../bun/background.ts").getBackgroundStatus;
 let CLI_TOKEN = "";
 const shutdownRequests: string[] = [];
+/** The `stopTasks` flag of each shutdown request, in the same order. */
+const shutdownStopTasks: boolean[] = [];
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   const db = await import("../bun/db.ts");
   SERVER_DIR = db.dataDir;
   preferences = db.preferences;
@@ -87,13 +92,14 @@ beforeAll(async () => {
   // `onShutdownRequest` is the seam the headless core uses; recording it keeps
   // `POST /daemon/shutdown` from calling process.exit inside the test runner.
   server = startApiServer({
-    onShutdownRequest: (mode) => {
+    onShutdownRequest: (mode, opts) => {
       shutdownRequests.push(mode);
+      shutdownStopTasks.push(opts?.stopTasks === true);
     },
   }) as unknown as { stop: () => void };
 });
 
-afterAll(() => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
   server?.stop?.();
   clearDir(SERVER_DIR);
   clearDir(OFFLINE_DIR);
@@ -254,13 +260,14 @@ async function waitFor(cond: () => boolean, ms = 5000): Promise<boolean> {
   return cond();
 }
 
-beforeEach(() => {
+if (!AGETOR_WINDOWS_SKIP) beforeEach(() => {
   shutdownRequests.length = 0;
+  shutdownStopTasks.length = 0;
   clearDir(SERVER_DIR);
   clearDir(OFFLINE_DIR);
 });
 
-afterEach(() => {
+if (!AGETOR_WINDOWS_SKIP) afterEach(() => {
   clearDir(SERVER_DIR);
   clearDir(OFFLINE_DIR);
 });
@@ -272,7 +279,7 @@ const macTest = process.platform === "darwin" ? test : test.skip;
 // ---------------------------------------------------------------------------
 // With a live core (read through GET /background)
 
-test("daemon status asks the live core for its background state", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("daemon status asks the live core for its background state", async () => {
   await seedLive("enabled", { supervisor: "running" });
   writeCreds(SERVER_DIR);
   const res = await agetor(["daemon", "status"], SERVER_DIR);
@@ -290,7 +297,7 @@ test("daemon status asks the live core for its background state", async () => {
   expect(res.stdout).not.toContain("unavailable");
 });
 
-test("daemon status --json adds launchedBy and the background object", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("daemon status --json adds launchedBy and the background object", async () => {
   await seedLive("enabled", { supervisor: "running" });
   writeCreds(SERVER_DIR, "login-item");
   const res = await agetor(["daemon", "status", "--json"], SERVER_DIR);
@@ -317,7 +324,7 @@ test("daemon status --json adds launchedBy and the background object", async () 
   expect(plain.launchedBy).toBeNull();
 });
 
-test("daemon status shows a login-item core's origin on its first line", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("daemon status shows a login-item core's origin on its first line", async () => {
   await seedLive("enabled", { supervisor: "running" });
   writeCreds(SERVER_DIR, "login-item");
   const res = await agetor(["daemon", "status"], SERVER_DIR);
@@ -325,7 +332,7 @@ test("daemon status shows a login-item core's origin on its first line", async (
   expect(res.stdout.split("\n")[0]).toContain("launchedBy login-item");
 });
 
-test("daemon background status reads the live core and --json prints the object", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("daemon background status reads the live core and --json prints the object", async () => {
   await seedLive("requiresApproval");
   writeCreds(SERVER_DIR);
   const res = await agetor(["daemon", "background", "status"], SERVER_DIR);
@@ -341,7 +348,7 @@ test("daemon background status reads the live core and --json prints the object"
   expect(bare.stdout).toContain("background: needs approval");
 });
 
-test("daemon background off unregisters the login item and turns remote access off", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("daemon background off unregisters the login item and turns remote access off", async () => {
   await seedLive("enabled", { supervisor: "running" });
   writeCreds(SERVER_DIR);
   preferences.set(REMOTE_ACCESS_PREF_KEY, "on");
@@ -357,7 +364,7 @@ test("daemon background off unregisters the login item and turns remote access o
   expect(preferences.get(REMOTE_ACCESS_PREF_KEY)).toBe("off");
 });
 
-test("daemon background off --json prints the resulting status", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("daemon background off --json prints the resulting status", async () => {
   await seedLive("enabled");
   writeCreds(SERVER_DIR);
   const res = await agetor(["daemon", "background", "off", "--json"], SERVER_DIR);
@@ -367,7 +374,7 @@ test("daemon background off --json prints the resulting status", async () => {
   expect(readFake(SERVER_DIR).calls).toContain("unregister");
 });
 
-test("daemon background off with no core fails instead of starting a daemon", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("daemon background off with no core fails instead of starting a daemon", async () => {
   seedFake(OFFLINE_DIR, { registration: "enabled" });
   const res = await agetor(["daemon", "background", "off"], OFFLINE_DIR);
   expect(res.code).toBe(1);
@@ -383,7 +390,7 @@ test("daemon background off with no core fails instead of starting a daemon", as
 const LOGIN_ITEM_STOP_LINE =
   "○ stopped — the background core starts again at next login (turn it off with `agetor daemon background off`)";
 
-test("daemon stop on a login-item core asks for 'stop' and says it returns at next login", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("daemon stop on a login-item core asks for 'stop' and says it returns at next login", async () => {
   await seedLive("enabled", { supervisor: "running" });
   writeCreds(SERVER_DIR, "login-item");
   const res = await agetor(["daemon", "stop"], SERVER_DIR);
@@ -394,7 +401,7 @@ test("daemon stop on a login-item core asks for 'stop' and says it returns at ne
   expect(shutdownRequests).toEqual(["stop"]);
 });
 
-test("daemon stop --json reports the login-item origin", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("daemon stop --json reports the login-item origin", async () => {
   await seedLive("enabled", { supervisor: "running" });
   writeCreds(SERVER_DIR, "login-item");
   const res = await agetor(["daemon", "stop", "--json"], SERVER_DIR);
@@ -403,7 +410,7 @@ test("daemon stop --json reports the login-item origin", async () => {
   expect(await waitFor(() => shutdownRequests.length > 0)).toBe(true);
 });
 
-test("daemon stop on an ordinary daemon keeps the plain wording", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("daemon stop on an ordinary daemon keeps the plain wording", async () => {
   await seedLive("notRegistered");
   writeCreds(SERVER_DIR);
   const res = await agetor(["daemon", "stop"], SERVER_DIR);
@@ -412,9 +419,100 @@ test("daemon stop on an ordinary daemon keeps the plain wording", async () => {
   expect(res.stdout).not.toContain("next login");
   expect(await waitFor(() => shutdownRequests.length > 0)).toBe(true);
   expect(shutdownRequests).toEqual(["stop"]);
+  expect(shutdownStopTasks).toEqual([false]); // tasks keep running unless --stop-tasks says otherwise
 });
 
-test("daemon stop with no core but a waiting supervisor asks it to stand down", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("daemon stop --stop-tasks asks the core to stop the tasks too, and says so", async () => {
+  await seedLive("notRegistered");
+  writeCreds(SERVER_DIR);
+  const res = await agetor(["daemon", "stop", "--stop-tasks"], SERVER_DIR);
+  expect(res.code).toBe(0);
+  expect(res.stdout).toContain("shutdown requested");
+  // The core answered that it took the request: that, and no more, is what is said (the tasks stop as the core exits).
+  expect(res.stdout).toContain("the core took the request to stop the tasks too");
+  expect(res.stdout).not.toContain("were stopped");
+  expect(await waitFor(() => shutdownRequests.length > 0)).toBe(true);
+  expect(shutdownRequests).toEqual(["stop"]);
+  expect(shutdownStopTasks).toEqual([true]);
+  const json = await agetor(["daemon", "stop", "--stop-tasks", "--json"], SERVER_DIR);
+  expect(JSON.parse(json.stdout)).toMatchObject({ stopped: true, stopTasks: true, stopTasksConfirmed: true });
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("daemon stop --stop-tasks against a core that does not confirm it (an older core ignores the field) says it was only requested", async () => {
+  const OLD_PORT = 4490;
+  const oldDir = mkdtempSync(path.join(tmpdir(), "agetor-cli-old-core-"));
+  const bodies: string[] = [];
+  const old = Bun.serve({
+    port: OLD_PORT,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      const { pathname } = new URL(req.url);
+      if (pathname === "/health") return Response.json({ app: "agetor" });
+      if (pathname === "/info") return Response.json({ version: "0.0.0-old" });
+      if (pathname === "/daemon/shutdown") {
+        bodies.push(await req.text());
+        return Response.json({ ok: true }); // what a core that predates `stopTasks` answers
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  try {
+    writeCoreCreds({ port: OLD_PORT, token: CLI_TOKEN, pid: process.pid, kind: "cli-daemon", version: "0.0.0-old", startedAt: Date.now() }, oldDir);
+    const res = await agetor(["daemon", "stop", "--stop-tasks"], oldDir, { AGETOR_API_PORT: String(OLD_PORT) });
+    expect(res.code).toBe(0);
+    expect(bodies).toEqual(['{"mode":"stop","stopTasks":true}']);
+    expect(res.stdout).toContain("shutdown requested");
+    expect(res.stdout).toContain("requested but the core did not confirm it");
+    expect(res.stdout).not.toContain("were stopped");
+    expect(res.stdout).not.toContain("took the request");
+    const json = await agetor(["daemon", "stop", "--stop-tasks", "--json"], oldDir, { AGETOR_API_PORT: String(OLD_PORT) });
+    expect(JSON.parse(json.stdout)).toMatchObject({ stopped: true, stopTasks: true, stopTasksConfirmed: false });
+  } finally {
+    void old.stop(true);
+    rmTestDataDir(oldDir);
+  }
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("daemon stop --stop-tasks against the app says its quit dialog decides, not that the tasks are stopping (S44)", async () => {
+  const APP_PORT = 4491;
+  const appDir = mkdtempSync(path.join(tmpdir(), "agetor-cli-app-core-"));
+  const app = Bun.serve({
+    port: APP_PORT,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      const { pathname } = new URL(req.url);
+      if (pathname === "/health") return Response.json({ app: "agetor" });
+      if (pathname === "/info") return Response.json({ version: "0.0.0-app" });
+      if (pathname === "/daemon/shutdown") return Response.json({ ok: true, tasksDecidedBy: "app" }); // what the app answers
+      return new Response("not found", { status: 404 });
+    },
+  });
+  try {
+    writeCoreCreds({ port: APP_PORT, token: CLI_TOKEN, pid: process.pid, kind: "app", version: "0.0.0-app", startedAt: Date.now() }, appDir);
+    const res = await agetor(["daemon", "stop", "--stop-tasks"], appDir, { AGETOR_API_PORT: String(APP_PORT) });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("shutdown requested");
+    expect(res.stdout).toContain("the app is quitting and --stop-tasks does not stop tasks there");
+    expect(res.stdout).toContain("its own window");
+    expect(res.stdout).not.toContain("took the request");
+    expect(res.stdout).not.toContain("did not confirm");
+    const json = await agetor(["daemon", "stop", "--stop-tasks", "--json"], appDir, { AGETOR_API_PORT: String(APP_PORT) });
+    expect(JSON.parse(json.stdout)).toMatchObject({ stopped: true, stopTasks: true, stopTasksConfirmed: false, tasksDecidedBy: "app" });
+  } finally {
+    void app.stop(true);
+    rmTestDataDir(appDir);
+  }
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("--stop-tasks belongs to `daemon stop` only; any other extra argument is still refused", async () => {
+  const onStart = await agetor(["daemon", "status", "--stop-tasks"], SERVER_DIR);
+  expect(onStart.code).not.toBe(0);
+  const extra = await agetor(["daemon", "stop", "--nonsense"], SERVER_DIR);
+  expect(extra.code).not.toBe(0);
+  expect(shutdownRequests).toEqual([]);
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("daemon stop with no core but a waiting supervisor asks it to stand down", async () => {
   writeSupervisor(OFFLINE_DIR, "waiting", null);
   const res = await agetor(["daemon", "stop"], OFFLINE_DIR);
   expect(res.code).toBe(0);
@@ -426,7 +524,7 @@ test("daemon stop with no core but a waiting supervisor asks it to stand down", 
   expect(takeSupervisorStop(OFFLINE_DIR)).toBe(true);
 });
 
-test("daemon stop with nothing running says so and writes no stop request", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("daemon stop with nothing running says so and writes no stop request", async () => {
   const res = await agetor(["daemon", "stop"], OFFLINE_DIR);
   expect(res.code).toBe(0);
   expect(res.stdout.trim()).toBe("○ no core was running");
@@ -560,7 +658,7 @@ macTest("daemon start does not re-register unless the login item is stopped", as
   expect(readFake(OFFLINE_DIR).calls).not.toContain("reregister");
 });
 
-test("daemon start with a live core reports it and touches nothing", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("daemon start with a live core reports it and touches nothing", async () => {
   await seedLive("enabled", { supervisor: "running" });
   writeCreds(SERVER_DIR, "login-item");
   const res = await agetor(["daemon", "start"], SERVER_DIR);
@@ -572,7 +670,7 @@ test("daemon start with a live core reports it and touches nothing", async () =>
 // ---------------------------------------------------------------------------
 // Usage errors
 
-test("unknown subcommands and stray flags are refused the way the house commands refuse them", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("unknown subcommands and stray flags are refused the way the house commands refuse them", async () => {
   const unknown = await agetor(["daemon", "bogus"], OFFLINE_DIR);
   expect(unknown.code).toBe(1);
   expect(unknown.stderr).toContain("unknown daemon subcommand: bogus");

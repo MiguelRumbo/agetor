@@ -7,15 +7,15 @@
 # the same one the desktop app shows, talking to the core over HTTP + SSE.
 #
 # Usage: scripts/linux.sh [build|start|stop|restart|status|open]
-#   build    vite build (UI → dist/) + bun build --compile (core+CLI → artifacts/)
-#   start    build if needed, start core + UI, print the URL (default)
-#   stop     stop both
+#   build    bun install + vite build (UI → dist/) + bun build --compile (core+CLI → artifacts-linux/)
+#   start    build if missing or the checked-out commit changed, start core + UI, print the URL (default)
+#   stop     stop both (waits up to 15 s for each before killing it)
 #   restart  stop then start
 #   status   report whether they're running, with the URL
 #   open     open the URL with xdg-open
 #
 # Env overrides: AGETOR_DATA_DIR (default ~/.agetor), AGETOR_API_PORT (4317).
-# Agents run in tmux and keep running when you stop the core; the next start
+# Each agent runs in its own host process and keeps running when you stop the core; the next start
 # reattaches them.
 set -euo pipefail
 
@@ -36,7 +36,9 @@ case "$(uname -m)" in
   aarch64|arm64) ARCH=arm64 ;;
   *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
-BIN="$REPO_ROOT/artifacts/agetor-linux-$ARCH"
+BIN="$REPO_ROOT/artifacts-linux/agetor-linux-$ARCH"
+# Commit of the last successful build, so `start` can tell the build is stale.
+BUILD_STAMP="$REPO_ROOT/artifacts-linux/.built-commit"
 
 red() { printf '\033[31m%s\033[0m\n' "$1"; }
 grn() { printf '\033[32m%s\033[0m\n' "$1"; }
@@ -46,14 +48,19 @@ ACTION="${1:-start}"
 
 pid_alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
 read_pid() { [ -f "$1" ] && cat "$1" || true; }
+head_commit() { git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true; }
 
 do_build() {
   cd "$REPO_ROOT"
-  [ -d node_modules ] || { dim "bun install…"; bun install; }
+  rm -f "$BUILD_STAMP" # a failed build must not look current
+  # Always: an existing node_modules may predate the checked-out lockfile.
+  dim "bun install…"
+  bun install
   dim "building UI (vite build)…"
   bunx vite build
   dim "compiling core + CLI (bun build --compile)…"
   AGETOR_CLI_TARGET="bun-linux-$ARCH" bun run build:cli
+  head_commit > "$BUILD_STAMP"
   grn "built: $BIN and dist/"
 }
 
@@ -79,7 +86,9 @@ stop_one() {
   if pid_alive "$pid"; then
     dim "stopping $name (pid $pid)…"
     kill "$pid" 2>/dev/null || true
-    for _ in $(seq 1 25); do pid_alive "$pid" || break; sleep 0.2; done
+    # 15 s: shutdown waits up to 3 s for the freeze, 5 s for extensions and
+    # 5 s for the DB close (src/bun/quit-budget.ts).
+    for _ in $(seq 1 75); do pid_alive "$pid" || break; sleep 0.2; done
     pid_alive "$pid" && kill -9 "$pid" 2>/dev/null || true
   fi
   rm -f "$pidfile"
@@ -88,7 +97,7 @@ stop_one() {
 do_stop() {
   stop_one "core" "$CORE_PID_FILE"
   stop_one "ui" "$UI_PID_FILE"
-  grn "stopped (agents in tmux keep running; the next start reattaches them)"
+  grn "stopped (agents keep running in their own process; the next start reconnects to them)"
 }
 
 do_status() {
@@ -110,7 +119,9 @@ do_start() {
   stop_one "core" "$CORE_PID_FILE"
   stop_one "ui" "$UI_PID_FILE"
 
-  if [ ! -x "$BIN" ] || [ ! -f "$REPO_ROOT/dist/index.html" ]; then
+  # Only commits are compared: after uncommitted edits, run `build` yourself.
+  if [ ! -x "$BIN" ] || [ ! -f "$REPO_ROOT/dist/index.html" ] ||
+    [ "$(cat "$BUILD_STAMP" 2>/dev/null)" != "$(head_commit)" ]; then
     do_build
   fi
 

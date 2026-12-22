@@ -1,9 +1,14 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 // Route-level tests for the harness-stack API (T07): CRUD, validation,
 // payloads, and the same-stack live-switch guard. A unique port; the data dir
 // is set before db/server import.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Task } from "../shared/types.ts";
@@ -28,7 +33,6 @@ const PINNED_BIN_ENVS = [
   "AGETOR_ANTIGRAVITY_BIN",
   "AGETOR_OPENCODE_BIN",
   "AGETOR_COPILOT_BIN",
-  "AGETOR_TMUX_BIN",
 ] as const;
 let restoreBins = (): void => {};
 
@@ -40,7 +44,7 @@ let restore: () => void;
 /** Every `server.timeout(req, sec)` call the routes made (finding 19 seam). */
 const timeoutCalls: { method: string; path: string; sec: number }[] = [];
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   const saved = new Map(PINNED_BIN_ENVS.map((key) => [key, process.env[key]] as const));
   for (const key of PINNED_BIN_ENVS) process.env[key] = "/bin/echo";
   restoreBins = () => {
@@ -79,7 +83,7 @@ beforeAll(async () => {
   }
 });
 
-afterAll(() => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
   server?.stop();
   restore();
   restoreBins();
@@ -134,8 +138,8 @@ function seedTaskRow(patch: Partial<Task> = {}): string {
   return id;
 }
 
-describe("harness-stacks routes", () => {
-  test("create → get → patch → delete", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("harness-stacks routes", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("create → get → patch → delete", async () => {
     const created = await call("POST", "/harness-stacks", {
       label: "API train",
       kind: "claude-code",
@@ -167,7 +171,51 @@ describe("harness-stacks routes", () => {
     // about behavior, not latency.
   }, 60_000);
 
-  test("validation returns 400 with blockers", async () => {
+  // The mirror's own result also holds a plain hash of each account's value it replaced, and any holder of the answer could guess
+  // a short one from it: the routes answer the two fields the window and the CLI show, and nothing else.
+  for (const bearer of ["the app", "the CLI"] as const) {
+    test.skipIf(AGETOR_WINDOWS_SKIP)(`what the copy did is answered as "copied" and "warnings" only, also when it replaced an account's own values (${bearer})`, async () => {
+      const { createHash } = await import("node:crypto");
+      const { CLI_TOKEN } = await import("./api-config.ts");
+      const ids = ["a", "b", "c"].map((x) => `api-s15-${x}-${randomUUID().slice(0, 6)}`);
+      const file = (id: string) => path.join(DATA_DIR, "homes", id, "settings.json");
+      const env = (id: string, pin: string) => writeFileSync(file(id), JSON.stringify({ env: { DB_PIN: pin } }));
+      for (const id of ids) {
+        const home = path.join(DATA_DIR, "homes", id);
+        mkdirSync(home, { recursive: true });
+        writeFileSync(path.join(home, ".credentials.json"), "{}");
+        db.harnesses.insert({ id, kind: "claude-code", label: id, home, env: {} } as never);
+      }
+      env(ids[0]!, "9999");
+      env(ids[1]!, "4821");
+      env(ids[2]!, "4821");
+      const ask = (method: string, p: string, body: unknown) => call(method, p, body, bearer === "the app" ? token : CLI_TOKEN);
+      const hashes = ['"4821"', "4821"].map((v) => createHash("sha256").update(v).digest("hex"));
+      let stackId = "";
+      try {
+        const made = await ask("POST", "/harness-stacks", { label: "s15", kind: "claude-code", members: ids.slice(0, 2), mirrorMode: "full" });
+        expect(made.status).toBe(201);
+        stackId = made.body.stack.id as string;
+        const changed = await ask("PATCH", `/harness-stacks/${stackId}`, { members: ids });
+        expect(changed.status).toBe(200);
+        for (const [i, answer] of [made, changed].entries()) {
+          // The copy did replace that account's own value, so there was something to leave out.
+          expect(JSON.parse(readFileSync(file(ids[i + 1]!), "utf8")).env.DB_PIN).toBe("9999");
+          expect(Object.keys(answer.body).sort()).toEqual(["mirror", "stack", "warnings"]);
+          expect(Object.keys(answer.body.mirror).sort()).toEqual(["copied", "warnings"]);
+          expect(answer.body.mirror.copied).toContain(`${ids[i + 1]}:settings.json`);
+          for (const hash of hashes) expect(JSON.stringify(answer.body)).not.toContain(hash);
+        }
+        const renamed = await ask("PATCH", `/harness-stacks/${stackId}`, { label: "s15 renamed" });
+        expect(renamed.body.mirror).toEqual({ copied: [], warnings: [] });
+      } finally {
+        if (stackId) await call("DELETE", `/harness-stacks/${stackId}`);
+        for (const id of ids) db.harnesses.delete(id);
+      }
+    }, 60_000);
+  }
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("validation returns 400 with blockers", async () => {
     const mixed = await call("POST", "/harness-stacks", {
       label: "bad",
       kind: "claude-code",
@@ -180,7 +228,7 @@ describe("harness-stacks routes", () => {
     expect(missing.status).toBe(400);
   }, 60_000);
 
-  test("/harnesses carries stacks and limitStates", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("/harnesses carries stacks and limitStates", async () => {
     const created = await call("POST", "/harness-stacks", { label: "payload", kind: "claude-code", members: ["api-a"] });
     const id = created.body.stack.id as string;
     // `/harnesses` is the probe fan-out route: give it room under load.
@@ -191,7 +239,7 @@ describe("harness-stacks routes", () => {
     await call("DELETE", `/harness-stacks/${id}`);
   }, 60_000);
 
-  test("a live run refuses a manual switch between accounts of the same stack", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a live run refuses a manual switch between accounts of the same stack", async () => {
     const created = await call("POST", "/harness-stacks", {
       label: "switch guard",
       kind: "claude-code",
@@ -263,7 +311,7 @@ describe("harness-stacks routes", () => {
       // manual-switch marker are already persisted — not still in flight.
       const sessionId = randomUUID();
       db.runs.update(runId, { status: "succeeded", endedAt: Date.now(), exitCode: 0, claudeSessionId: sessionId });
-      const { encodeProjectPath } = await import("./claude-tmux.ts");
+      const { encodeProjectPath } = await import("./claude-session-path.ts");
       const projectDir = path.join(DATA_DIR, "homes", "api-a", "projects", encodeProjectPath(DATA_DIR));
       mkdirSync(projectDir, { recursive: true, mode: 0o700 });
       writeFileSync(
@@ -292,9 +340,9 @@ describe("harness-stacks routes", () => {
     }
   }, 60_000);
 
-  test("a crash mid-manual-switch is completed at boot (R15-S3)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a crash mid-manual-switch is completed at boot (R15-S3)", async () => {
     const { reconcileHarnessFailover } = await import("./orchestrator.ts");
-    const { encodeProjectPath } = await import("./claude-tmux.ts");
+    const { encodeProjectPath } = await import("./claude-session-path.ts");
     const created = await call("POST", "/harness-stacks", {
       label: "manual crash",
       kind: "claude-code",
@@ -424,7 +472,7 @@ describe("harness-stacks routes", () => {
     }
   }, 60_000);
 
-  test("a refused harness delete keeps the copied handoff session files (R7-M1)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a refused harness delete keeps the copied handoff session files (R7-M1)", async () => {
     // A live stacked task's transcript is a copied handoff file owned by the
     // destination account. DELETE used to unlink it (and drop the handoff row)
     // BEFORE the in-use guard refused the request — destroying the live task's
@@ -502,7 +550,7 @@ describe("harness-stacks routes", () => {
     }
   }, 60_000);
 
-  test("an account edit that brings an orphaned handoff copy back into its root sweeps it (migration 088)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("an account edit that brings an orphaned handoff copy back into its root sweeps it (migration 088)", async () => {
     const { mkdirSync, writeFileSync, existsSync } = await import("node:fs");
     const harnessId = `api-orph-${randomUUID().slice(0, 8)}`;
     const home = path.join(db.dataDir, "homes", harnessId);
@@ -542,7 +590,7 @@ describe("harness-stacks routes", () => {
 // ignores permission bits, so these cases are skipped when run as root.
 const IS_ROOT = typeof process.getuid === "function" && process.getuid() === 0;
 
-describe("harness account roots and the CLI path gate", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("harness account roots and the CLI path gate", () => {
   let lockedParent = "";
   let locked = "";
   let cliToken = "";
@@ -555,10 +603,34 @@ describe("harness account roots and the CLI path gate", () => {
   });
   afterAll(() => {
     chmodSync(locked, 0o700);
-    rmSync(lockedParent, { recursive: true, force: true });
+    if (lockedParent) rmSync(lockedParent, { recursive: true, force: true });
   });
 
-  test("POST/PATCH /harnesses refuse a `..` segment in home, bin and a config-root env value, and store paths exactly as given", async () => {
+  test("Rovo CLI inherits HOME and rejects either spelling of an account home", async () => {
+    const id = `rovo-${randomUUID().slice(0, 8)}`;
+    const home = path.join(DATA_DIR, "homes", id);
+    const row = { id, kind: "rovo", label: id };
+    const overrides = [{ home }, { env: { HOME: home } }];
+    try {
+      for (const patch of overrides) {
+        const add = await call("POST", "/harnesses", { ...row, ...patch });
+        expect(add.status).toBe(400);
+        expect(add.body.error).toContain("custom home");
+      }
+      const created = await call("POST", "/harnesses", { ...row, env: { OTHER: "kept" } });
+      expect(created.body.kind).toBe("rovo");
+      for (const patch of overrides) {
+        const edit = await call("PATCH", `/harnesses/${id}`, patch);
+        expect(edit.status).toBe(400);
+        expect(edit.body.error).toContain("custom home");
+      }
+      expect(db.harnesses.get(id)?.env).toEqual({ OTHER: "kept" });
+    } finally {
+      db.harnesses.delete(id);
+    }
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("POST/PATCH /harnesses refuse a `..` segment in home, bin and a config-root env value, and store paths exactly as given", async () => {
     const id = `api-norm-${randomUUID().slice(0, 8)}`;
     const home = path.join(DATA_DIR, "homes", id);
     const dotted = await call("POST", "/harnesses", { id, kind: "claude-code", label: id, home: `${home}/zz/..` });
@@ -615,7 +687,7 @@ describe("harness account roots and the CLI path gate", () => {
     }
   }, 60_000);
 
-  test("POST/PATCH /harnesses refuse a relative or `~` config-root env value for every caller; a blank one stays allowed (R-M2)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("POST/PATCH /harnesses refuse a relative or `~` config-root env value for every caller; a blank one stays allowed (R-M2)", async () => {
     const id = `api-relenv-${randomUUID().slice(0, 8)}`;
     const bad = ["relative/acct", "./acct", "~", "~/acct", " /leading/space"];
     for (const key of ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME"]) {
@@ -640,7 +712,9 @@ describe("harness account roots and the CLI path gate", () => {
     );
     expect(created.status).toBe(200);
     try {
-      expect(created.body.env).toEqual({ CODEX_HOME: "  ", OTHER: "relative/ok" });
+      // The CLI token reads every env value redacted (keys kept); the stored value is as given.
+      expect(created.body.env).toEqual({ CODEX_HOME: "••••", OTHER: "••••" });
+      expect(db.harnesses.get(id)?.env).toEqual({ CODEX_HOME: "  ", OTHER: "relative/ok" });
       for (const key of ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME"]) {
         for (const value of bad) {
           for (const bearer of [token, cliToken]) {
@@ -656,7 +730,7 @@ describe("harness account roots and the CLI path gate", () => {
     }
   }, 60_000);
 
-  test.skipIf(IS_ROOT)("a CLI-token relative env root under a protected folder no longer slips past the gate (R-M2 repro)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP || IS_ROOT)("a CLI-token relative env root under a protected folder no longer slips past the gate (R-M2 repro)", async () => {
     const id = `api-relgate-${randomUUID().slice(0, 8)}`;
     db.harnesses.insert({ id, kind: "claude-code", label: id, home: path.join(DATA_DIR, "homes", id), env: {} } as never);
     const prevCwd = process.cwd();
@@ -677,7 +751,7 @@ describe("harness account roots and the CLI path gate", () => {
     }
   }, 60_000);
 
-  test.skipIf(IS_ROOT)("a missing home or env root under a protected folder is gated by its nearest ancestor for the CLI token; the app is not gated", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP || IS_ROOT)("a missing home or env root under a protected folder is gated by its nearest ancestor for the CLI token; the app is not gated", async () => {
     const id = `api-gate-${randomUUID().slice(0, 8)}`;
     const missingHome = path.join(locked, "missing", "deeper");
     const viaHome = await call("POST", "/harnesses", { id, kind: "claude-code", label: id, home: missingHome }, cliToken);
@@ -714,7 +788,7 @@ describe("harness account roots and the CLI path gate", () => {
     }
   }, 60_000);
 
-  test.skipIf(IS_ROOT)("a CLI-token stack save over a member root it cannot reach is refused with 403; the app caller is unaffected", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP || IS_ROOT)("a CLI-token stack save over a member root it cannot reach is refused with 403; the app caller is unaffected", async () => {
     const id = `api-denied-${randomUUID().slice(0, 8)}`;
     // Stored directly (as the desktop UI may have): the stack route is what
     // must refuse to mirror into it for the CLI token.
@@ -760,8 +834,51 @@ describe("harness account roots and the CLI path gate", () => {
 // S5 (contract C9): PATCH /harnesses/:id re-validates a stack member's root.
 // ---------------------------------------------------------------------------
 
-describe("PATCH /harnesses/:id on a stack member", () => {
-  test("refuses re-pointing a member at another member's config root (also via a symlink), allows its own new root", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("PATCH /harnesses/:id on a stack member", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("enabling a stack member re-arms a blocked task that was waiting for it", async () => {
+    const ids = ["en-a", "en-b"].map((x) => `api-${x}-${randomUUID().slice(0, 6)}`);
+    for (const id of ids) {
+      const home = path.join(DATA_DIR, "homes", id);
+      mkdirSync(home, { recursive: true });
+      writeFileSync(path.join(home, ".credentials.json"), "{}");
+      db.harnesses.insert({ id, kind: "claude-code", label: id, home, env: {} } as never);
+    }
+    db.harnesses.setEnabled(ids[0]!, false);
+    const created = await call("POST", "/harness-stacks", {
+      label: "enable-rearm", kind: "claude-code", members: ids, mirrorMode: "safe",
+    });
+    expect(created.status).toBe(201);
+    const stackId = created.body.stack.id as string;
+    const taskId = seedTaskRow({ agent: ids[1]!, column: "blocked" });
+    const now = Date.now();
+    db.tasks.setHarnessState(taskId, {
+      stackId, position: 1, count: 2, tried: [], pendingSwap: null, lastMove: null,
+      // The primary was disabled, so nothing could reset by itself: no timer.
+      allExhausted: {
+        at: now, attempts: 3, max: 3, nextAttemptAt: 0, earliestResetAtMs: null,
+        reason: "no-usable-member",
+      },
+    });
+    try {
+      const res = await call("PATCH", `/harnesses/${ids[0]}`, { enabled: true });
+      expect(res.status).toBe(200);
+      const failover = await import("./harness-failover.ts");
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && (db.tasks.get(taskId)?.harnessState?.allExhausted?.nextAttemptAt ?? 0) <= 0) {
+        await Bun.sleep(20);
+      }
+      const ex = db.tasks.get(taskId)!.harnessState!.allExhausted!;
+      expect(ex.nextAttemptAt).toBeGreaterThan(0);
+      expect(failover.hasArmedAutoRetry(taskId)).toBe(true);
+      failover.cancelAutoRetry(taskId);
+    } finally {
+      await call("DELETE", `/harness-stacks/${stackId}`);
+      db.tasks.delete(taskId);
+      for (const id of ids) db.harnesses.delete(id);
+    }
+  }, 60_000);
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("refuses re-pointing a member at another member's config root (also via a symlink), allows its own new root", async () => {
     const ids = ["a", "b"].map((x) => `api-s5-${x}-${randomUUID().slice(0, 6)}`);
     for (const id of ids) {
       const home = path.join(DATA_DIR, "homes", id);
@@ -802,8 +919,8 @@ describe("PATCH /harnesses/:id on a stack member", () => {
 // keeps records and saved originals for is refused until confirmed.
 // ---------------------------------------------------------------------------
 
-describe("PATCH /harnesses/:id that would drop the account's mirror records", () => {
-  test("refused 409 mirror-records without confirmMirrorDrop (nothing applied); saved with it; never asked when nothing would drop", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("PATCH /harnesses/:id that would drop the account's mirror records", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("refused 409 mirror-records without confirmMirrorDrop (nothing applied); saved with it; never asked when nothing would drop", async () => {
     const ids = ["p", "b", "fresh"].map((x) => `api-md-${x}-${randomUUID().slice(0, 6)}`);
     const homes = ids.map((id) => path.join(DATA_DIR, "homes", id));
     ids.forEach((id, i) => {
@@ -855,8 +972,8 @@ describe("PATCH /harnesses/:id that would drop the account's mirror records", ()
 // armed all-exhausted retry.
 // ---------------------------------------------------------------------------
 
-describe("PATCH /tasks/:id column move off blocked", () => {
-  test("cancels the armed retry timer, clears allExhausted, and the timer never fires", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("PATCH /tasks/:id column move off blocked", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cancels the armed retry timer, clears allExhausted, and the timer never fires", async () => {
     const failover = await import("./harness-failover.ts");
     const fired: string[] = [];
     const prev = failover.setHarnessFailoverHooks({
@@ -890,7 +1007,7 @@ describe("PATCH /tasks/:id column move off blocked", () => {
     }
   }, 30_000);
 
-  test("a PATCH that keeps the card in blocked leaves the armed retry alone", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a PATCH that keeps the card in blocked leaves the armed retry alone", async () => {
     const taskId = seedTaskRow({ column: "blocked" });
     const exhausted = { at: Date.now(), attempts: 1, max: 3, nextAttemptAt: Date.now() + 60_000, earliestResetAtMs: null, reason: "quota" as const };
     db.tasks.setHarnessState(taskId, { stackId: "s-none", position: 0, tried: [], pendingSwap: null, allExhausted: exhausted, lastMove: null });
@@ -904,8 +1021,8 @@ describe("PATCH /tasks/:id column move off blocked", () => {
   }, 30_000);
 });
 
-describe("review S1 / S10 route guards", () => {
-  test("PATCH /tasks/:id refuses a prompt that is exactly the hidden continuation wrapper", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("review S1 / S10 route guards", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("PATCH /tasks/:id refuses a prompt that is exactly the hidden continuation wrapper", async () => {
     const { wrapHarnessStackContinuation, isHarnessStackContinuation } = await import("../shared/harness-stack.ts");
     const taskId = seedTaskRow();
     try {
@@ -925,7 +1042,7 @@ describe("review S1 / S10 route guards", () => {
     }
   }, 30_000);
 
-  test("DELETE /harness-stacks/:id clears a task whose account resolves to the stack even when its state names another stack id", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("DELETE /harness-stacks/:id clears a task whose account resolves to the stack even when its state names another stack id", async () => {
     const failover = await import("./harness-failover.ts");
     const fired: string[] = [];
     const prev = failover.setHarnessFailoverHooks({
@@ -968,9 +1085,9 @@ describe("review S1 / S10 route guards", () => {
 // continuation agetor sends after a swap.
 // ---------------------------------------------------------------------------
 
-describe("rebuild-events anchor", () => {
-  test("anchors on the user's last real message, not a hidden harness-stack continuation", async () => {
-    const { encodeProjectPath } = await import("./claude-tmux.ts");
+describe.skipIf(AGETOR_WINDOWS_SKIP)("rebuild-events anchor", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("anchors on the user's last real message, not a hidden harness-stack continuation", async () => {
+    const { encodeProjectPath } = await import("./claude-session-path.ts");
     const cwd = path.join(DATA_DIR, `anchor-cwd-${randomUUID().slice(0, 8)}`);
     const sessionId = randomUUID();
     const taskId = seedTaskRow({ workdir: cwd });
@@ -1012,8 +1129,8 @@ describe("rebuild-events anchor", () => {
 // (a root re-pointed into a protected folder after the stack save).
 // ---------------------------------------------------------------------------
 
-describe("same-stack switch guards on PATCH /tasks/:id", () => {
-  test("a task held by running background agents refuses the switch (N3)", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("same-stack switch guards on PATCH /tasks/:id", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a task held by running background agents refuses the switch (N3)", async () => {
     const created = await call("POST", "/harness-stacks", { label: "held", kind: "claude-code", members: ["api-a", "api-b"] });
     expect(created.status).toBe(201);
     const stackId = created.body.stack.id as string;
@@ -1043,7 +1160,7 @@ describe("same-stack switch guards on PATCH /tasks/:id", () => {
     }
   }, 60_000);
 
-  test("a FAILED turn whose background agents are still running refuses the switch exactly like a held one (Q1)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a FAILED turn whose background agents are still running refuses the switch exactly like a held one (Q1)", async () => {
     const created = await call("POST", "/harness-stacks", { label: "failed-held", kind: "claude-code", members: ["api-a", "api-b"] });
     expect(created.status).toBe(201);
     const stackId = created.body.stack.id as string;
@@ -1075,7 +1192,7 @@ describe("same-stack switch guards on PATCH /tasks/:id", () => {
     }
   }, 60_000);
 
-  test("a running agent row on a card whose turn was STOPPED (or that moved on) does not refuse the switch (A1)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a running agent row on a card whose turn was STOPPED (or that moved on) does not refuse the switch (A1)", async () => {
     const created = await call("POST", "/harness-stacks", { label: "stopped-row", kind: "claude-code", members: ["api-a", "api-b"] });
     expect(created.status).toBe(201);
     const stackId = created.body.stack.id as string;
@@ -1116,7 +1233,7 @@ describe("same-stack switch guards on PATCH /tasks/:id", () => {
     }
   }, 60_000);
 
-  test.skipIf(IS_ROOT)("a CLI-token switch re-gates both members' roots: a root re-pointed into a protected folder after the save is refused (CR5)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP || IS_ROOT)("a CLI-token switch re-gates both members' roots: a root re-pointed into a protected folder after the save is refused (CR5)", async () => {
     const cliToken = (await import("./api-config.ts")).CLI_TOKEN;
     const ids = ["a", "b"].map((x) => `api-cr5-${x}-${randomUUID().slice(0, 6)}`);
     const homes = ids.map((id) => path.join(DATA_DIR, "homes", id));
@@ -1166,7 +1283,7 @@ describe("same-stack switch guards on PATCH /tasks/:id", () => {
       db.tasks.delete(taskId);
       await call("DELETE", `/harness-stacks/${stackId}`);
       for (const id of ids) db.harnesses.delete(id);
-      rmSync(lockedParent, { recursive: true, force: true });
+      if (lockedParent) rmSync(lockedParent, { recursive: true, force: true });
     }
   }, 60_000);
 });
@@ -1177,15 +1294,15 @@ describe("same-stack switch guards on PATCH /tasks/:id", () => {
 // root setting is an env-map HOME is `<HOME>/.claude`, not the spawn pin.
 // ---------------------------------------------------------------------------
 
-describe("claude file readers follow claudeConfigDirFor", () => {
-  test("account-usage and rebuild-events read `<HOME>/.claude` for an env-map-HOME-only account", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("claude file readers follow claudeConfigDirFor", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("account-usage and rebuild-events read `<HOME>/.claude` for an env-map-HOME-only account", async () => {
     const prevConfigDir = process.env.CLAUDE_CONFIG_DIR;
     delete process.env.CLAUDE_CONFIG_DIR;
     const id = `api-envhome-${randomUUID().slice(0, 8)}`;
     const envHome = path.join(DATA_DIR, "envhomes", id);
     mkdirSync(envHome, { recursive: true });
     db.harnesses.insert({ id, kind: "claude-code", label: id, home: null, env: { HOME: envHome } } as never);
-    const { encodeProjectPath } = await import("./claude-tmux.ts");
+    const { encodeProjectPath } = await import("./claude-session-path.ts");
     const cwd = path.join(DATA_DIR, `envhome-cwd-${randomUUID().slice(0, 8)}`);
     const sessionId = randomUUID();
     const taskId = seedTaskRow({ workdir: cwd, agent: id });
@@ -1222,13 +1339,13 @@ describe("claude file readers follow claudeConfigDirFor", () => {
   }, 30_000);
 });
 
-describe("fix-round routes: cooldown clear, history, preview, restore, switch, concurrency", () => {
-  test("DELETE /harnesses/:id/limit-state: 404 for an unknown account; clears all rows or one model's", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("fix-round routes: cooldown clear, history, preview, restore, switch, concurrency", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("DELETE /harnesses/:id/limit-state: 404 for an unknown account; clears all rows or one model's", async () => {
     expect((await call("DELETE", "/harnesses/nope-acct/limit-state")).status).toBe(404);
     const { harnessStacks } = await import("./harness-stacks.ts");
     const base = { reason: "quota" as const, source: "claude-api-error" as const, message: "limit", resetAtMs: Date.now() + 3_600_000 };
-    harnessStacks.setLimitState("api-x", base);
-    harnessStacks.setLimitState("api-x", { ...base, model: "gpt-x" });
+    await harnessStacks.setLimitState("api-x", base);
+    await harnessStacks.setLimitState("api-x", { ...base, model: "gpt-x" });
     const rows = (await call("GET", "/harnesses")).body.limitStates as { harnessId: string; model: string | null }[];
     expect(rows.filter((r) => r.harnessId === "api-x").map((r) => r.model).sort()).toEqual([null, "gpt-x"].sort());
 
@@ -1242,11 +1359,11 @@ describe("fix-round routes: cooldown clear, history, preview, restore, switch, c
     expect((all.body.limitStates as { harnessId: string }[]).some((r) => r.harnessId === "api-x")).toBe(false);
   });
 
-  test("DELETE /harnesses/:id/limit-state?scope=account clears only the account-wide row; the response carries rearmed", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("DELETE /harnesses/:id/limit-state?scope=account clears only the account-wide row; the response carries rearmed", async () => {
     const { harnessStacks } = await import("./harness-stacks.ts");
     const base = { reason: "quota" as const, source: "claude-api-error" as const, message: "limit", resetAtMs: Date.now() + 3_600_000 };
-    harnessStacks.setLimitState("api-x", base);
-    harnessStacks.setLimitState("api-x", { ...base, model: "gpt-x" });
+    await harnessStacks.setLimitState("api-x", base);
+    await harnessStacks.setLimitState("api-x", { ...base, model: "gpt-x" });
     const res = await call("DELETE", "/harnesses/api-x/limit-state?scope=account");
     expect(res.status).toBe(200);
     expect(typeof res.body.rearmed).toBe("number");
@@ -1255,7 +1372,7 @@ describe("fix-round routes: cooldown clear, history, preview, restore, switch, c
     await call("DELETE", "/harnesses/api-x/limit-state");
   });
 
-  test("GET /harnesses lists accounts with mirror records; deleting the account drops them", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("GET /harnesses lists accounts with mirror records; deleting the account drops them", async () => {
     const id = `api-mr-${randomUUID().slice(0, 6)}`;
     const home = path.join(DATA_DIR, "homes", id);
     mkdirSync(home, { recursive: true });
@@ -1273,7 +1390,7 @@ describe("fix-round routes: cooldown clear, history, preview, restore, switch, c
     expect((await call("GET", "/harnesses")).body.mirrorRestorable as string[]).not.toContain(id);
   }, 30_000);
 
-  test.skipIf(IS_ROOT)("a CLI-token mirror-preview is path-gated BEFORE validation: a protected root answers 403, not the validator's 400", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP || IS_ROOT)("a CLI-token mirror-preview is path-gated BEFORE validation: a protected root answers 403, not the validator's 400", async () => {
     const cliToken = (await import("./api-config.ts")).CLI_TOKEN;
     const id = `api-mp-${randomUUID().slice(0, 6)}`;
     const home = path.join(DATA_DIR, "homes", id);
@@ -1297,7 +1414,7 @@ describe("fix-round routes: cooldown clear, history, preview, restore, switch, c
     }
   });
 
-  test("GET /harness-stacks/:id/history: 404 unknown, empty page for a fresh stack", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("GET /harness-stacks/:id/history: 404 unknown, empty page for a fresh stack", async () => {
     expect((await call("GET", "/harness-stacks/nope/history")).status).toBe(404);
     const created = await call("POST", "/harness-stacks", { label: "History", kind: "claude-code", members: ["api-a", "api-b"], mirrorMode: "safe" });
     const id = created.body.stack.id as string;
@@ -1307,7 +1424,7 @@ describe("fix-round routes: cooldown clear, history, preview, restore, switch, c
     await call("DELETE", `/harness-stacks/${id}`);
   }, 60_000);
 
-  test("POST /harness-stacks/mirror-preview validates the draft and answers a preview", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("POST /harness-stacks/mirror-preview validates the draft and answers a preview", async () => {
     expect((await call("POST", "/harness-stacks/mirror-preview", { kind: "gemini", members: [] })).status).toBe(400);
     expect((await call("POST", "/harness-stacks/mirror-preview", { kind: "claude-code", members: "x" })).status).toBe(400);
     expect((await call("POST", "/harness-stacks/mirror-preview", { kind: "claude-code", members: ["api-a"], stackId: "nope" })).status).toBe(404);
@@ -1320,14 +1437,14 @@ describe("fix-round routes: cooldown clear, history, preview, restore, switch, c
     expect(typeof ok.body.overwrites).toBe("boolean");
   }, 60_000);
 
-  test("POST /harnesses/:id/mirror-restore: 404 unknown, 200 with a result for a known account", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("POST /harnesses/:id/mirror-restore: 404 unknown, 200 with a result for a known account", async () => {
     expect((await call("POST", "/harnesses/nope-acct/mirror-restore")).status).toBe(404);
     const ok = await call("POST", "/harnesses/api-b/mirror-restore");
     expect(ok.status).toBe(200);
     expect(ok.body.harnessId).toBe("api-b");
   }, 60_000);
 
-  test("POST/DELETE /tasks/:id/switch-account: 404 unknown, 409 archived", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("POST/DELETE /tasks/:id/switch-account: 404 unknown, 409 archived", async () => {
     expect((await call("POST", "/tasks/nope/switch-account")).status).toBe(404);
     expect((await call("DELETE", "/tasks/nope/switch-account")).status).toBe(404);
     const archived = seedTaskRow({ archivedAt: Date.now() });
@@ -1336,7 +1453,7 @@ describe("fix-round routes: cooldown clear, history, preview, restore, switch, c
     expect(refused.body).toEqual({ error: "this task is archived", code: "archived" });
   });
 
-  test("PATCH /harness-stacks/:id with a stale expectedUpdatedAt answers 409 stack-changed with the stored stack", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("PATCH /harness-stacks/:id with a stale expectedUpdatedAt answers 409 stack-changed with the stored stack", async () => {
     const created = await call("POST", "/harness-stacks", { label: "Concurrent", kind: "claude-code", members: ["api-a", "api-b"], mirrorMode: "safe" });
     const stack = created.body.stack as { id: string; updatedAt: number };
     const fresh = await call("PATCH", `/harness-stacks/${stack.id}`, { label: "Concurrent 2", expectedUpdatedAt: stack.updatedAt });
@@ -1356,7 +1473,7 @@ describe("fix-round routes: cooldown clear, history, preview, restore, switch, c
 // harness-delete backups, the cooldown `rearmed` count and the finding-19
 // idle-timeout lift.
 // ---------------------------------------------------------------------------
-describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
   const cleanup: (() => void | Promise<void>)[] = [];
   afterAll(async () => {
     for (const fn of cleanup.reverse()) await fn();
@@ -1427,12 +1544,12 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
 
   // ---- DELETE /harnesses/:id/limit-state ---------------------------------
 
-  test("limit-state: ?model wins over ?scope=account; mixed-case is normalised; an account-wide-only clear keeps the model row", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("limit-state: ?model wins over ?scope=account; mixed-case is normalised; an account-wide-only clear keeps the model row", async () => {
     const id = makeAccount("ls");
     const { harnessStacks } = await import("./harness-stacks.ts");
     const base = { reason: "quota" as const, source: "claude-api-error" as const, message: "m", resetAtMs: Date.now() + 3_600_000 };
-    harnessStacks.setLimitState(id, base);
-    harnessStacks.setLimitState(id, { ...base, model: "sonnet-x" });
+    await harnessStacks.setLimitState(id, base);
+    await harnessStacks.setLimitState(id, { ...base, model: "sonnet-x" });
     const res = await call("DELETE", `/harnesses/${id}/limit-state?scope=account&model=SONNET-X`);
     expect(res.status).toBe(200);
     const left = (res.body.limitStates as { harnessId: string; model: string | null }[]).filter((r) => r.harnessId === id);
@@ -1443,13 +1560,13 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
     expect((await call("DELETE", `/harnesses/${id}/limit-state?model=nope`)).status).toBe(200);
   });
 
-  test("limit-state: `rearmed` counts a blocked task waiting on the cleared account and pulls its retry in; others are untouched", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("limit-state: `rearmed` counts a blocked task waiting on the cleared account and pulls its retry in; others are untouched", async () => {
     const [a, b, c, d] = ["a", "b", "c", "d"].map((x) => makeAccount(`rm${x}`)) as [string, string, string, string];
     const stack = await makeStack([a, b], "rearm");
     const other = await makeStack([c, d], "rearm-other");
     const { harnessStacks } = await import("./harness-stacks.ts");
     const failover = await import("./harness-failover.ts");
-    harnessStacks.setLimitState(b, { reason: "quota", source: "claude-api-error", message: "m", resetAtMs: Date.now() + 36_000_000 });
+    await harnessStacks.setLimitState(b, { reason: "quota", source: "claude-api-error", message: "m", resetAtMs: Date.now() + 36_000_000 });
     const far = Date.now() + 36_000_000;
 
     const waiting = seedTaskRow({ agent: a, column: "blocked" });
@@ -1485,18 +1602,18 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
 
   // ---- GET /harness-stacks/:id/history -----------------------------------
 
-  test("history: pages newest-first by cursor, clamps the limit, treats a bad cursor as the first page", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("history: pages newest-first by cursor, clamps the limit, treats a bad cursor as the first page", async () => {
     const a = makeAccount("ha");
     const b = makeAccount("hb");
     const stack = await makeStack([a, b], "history");
     const { harnessSwapEvents, SWAP_HISTORY_MAX_LIMIT, SWAP_HISTORY_DEFAULT_LIMIT } = await import("./harness-swap-history.ts");
     const t0 = Date.now() - 10_000;
-    const mk = (i: number) => harnessSwapEvents.insert({
+    const mk = async (i: number) => await harnessSwapEvents.insert({
       stackId: stack, taskId: null, taskTitle: `t${i}`, fromHarnessId: a, fromLabel: "A", toHarnessId: b, toLabel: "B",
       trigger: "manual", reason: "user", source: null, message: null, model: null, resetsAtMs: null,
       fromRunId: null, toRunId: null, continuation: null, at: t0 + i,
     });
-    for (let i = 0; i < 5; i++) mk(i);
+    for (let i = 0; i < 5; i++) await mk(i);
 
     const p1 = await call("GET", `/harness-stacks/${stack}/history?limit=2`);
     expect(p1.status).toBe(200);
@@ -1520,7 +1637,7 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
     expect((await call("GET", `/harness-stacks/${stack}/history?limit=abc`)).body.events).toHaveLength(5);
     expect((await call("GET", `/harness-stacks/${stack}/history?limit=`)).body.events).toHaveLength(5);
 
-    for (let i = 5; i < SWAP_HISTORY_MAX_LIMIT + 5; i++) mk(i);
+    for (let i = 5; i < SWAP_HISTORY_MAX_LIMIT + 5; i++) await mk(i);
     const big = await call("GET", `/harness-stacks/${stack}/history?limit=999999`);
     expect(big.body.events).toHaveLength(SWAP_HISTORY_MAX_LIMIT);
     expect(big.body.nextCursor).not.toBeNull();
@@ -1534,7 +1651,7 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
 
   // ---- stack PATCH (finding 21) ------------------------------------------
 
-  test("stack PATCH with a stale expectedUpdatedAt answers 409 {code, stack} and writes nothing (members, label, mirror, updatedAt)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("stack PATCH with a stale expectedUpdatedAt answers 409 {code, stack} and writes nothing (members, label, mirror, updatedAt)", async () => {
     const a = makeAccount("ca");
     const b = makeAccount("cb");
     const stack = await makeStack([a, b], "conc");
@@ -1565,7 +1682,7 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
 
   // ---- stack DELETE (22b) ------------------------------------------------
 
-  test("stack DELETE cancels an armed retry and a scheduled switch with status lines, and its history goes with it", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("stack DELETE cancels an armed retry and a scheduled switch with status lines, and its history goes with it", async () => {
     const a = makeAccount("da");
     const b = makeAccount("db");
     const stack = await makeStack([a, b], "del22b");
@@ -1584,12 +1701,12 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
     db.tasks.update(scheduled, { runId: schedRun });
     db.tasks.setHarnessState(scheduled, { ...baseState(stack), scheduledSwitch: { requestedAt: Date.now() } } as never);
 
-    harnessSwapEvents.insert({
+    await harnessSwapEvents.insert({
       stackId: stack, taskId: retrying, taskTitle: "x", fromHarnessId: a, fromLabel: "A", toHarnessId: b, toLabel: "B",
       trigger: "limit", reason: "quota", source: null, message: null, model: null, resetsAtMs: null,
       fromRunId: null, toRunId: null, continuation: null,
     });
-    expect(harnessSwapEvents.countForStack(stack)).toBe(1);
+    expect(await harnessSwapEvents.countForStack(stack)).toBe(1);
     try {
       expect(failover.hasArmedAutoRetry(retrying)).toBe(true);
       expect((await call("DELETE", `/harness-stacks/${stack}`)).status).toBe(200);
@@ -1599,7 +1716,7 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
       expect(statusLines(retryRun).some((l) => l.includes("automatic account retry cancelled — the stack was deleted"))).toBe(true);
       expect(statusLines(schedRun).some((l) => l.includes("scheduled account switch cancelled — the stack was deleted"))).toBe(true);
       // The history cascades with the stack, and the route is a 404 now.
-      expect(harnessSwapEvents.countForStack(stack)).toBe(0);
+      expect(await harnessSwapEvents.countForStack(stack)).toBe(0);
       expect((await call("GET", `/harness-stacks/${stack}/history`)).status).toBe(404);
     } finally {
       failover.cancelAutoRetry(retrying);
@@ -1608,7 +1725,7 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
     }
   }, 60_000);
 
-  test("stack DELETE leaves a task whose account has since moved into another stack alone (N5)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("stack DELETE leaves a task whose account has since moved into another stack alone (N5)", async () => {
     const a = makeAccount("mva");
     const b = makeAccount("mvb");
     const c = makeAccount("mvc");
@@ -1640,7 +1757,7 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
 
   // ---- harness DELETE removes backups ------------------------------------
 
-  test("harness DELETE removes the account's mirror backups and provenance; `mirrorRestorable` stops listing it", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("harness DELETE removes the account's mirror backups and provenance; `mirrorRestorable` stops listing it", async () => {
     const id = makeAccount("bk");
     // The backup store lives under the db singleton's data dir (the first
     // test file to import db.ts wins in a full `bun test` run), not this
@@ -1667,7 +1784,7 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
 
   // ---- mirror-preview / mirror-restore: scope + gates --------------------
 
-  test.skipIf(IS_ROOT)("mirror-preview: the gate runs before validation and before any stackId lookup that reads a root; the CLI token otherwise reaches the validator and the dry run", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP || IS_ROOT)("mirror-preview: the gate runs before validation and before any stackId lookup that reads a root; the CLI token otherwise reaches the validator and the dry run", async () => {
     const cliToken = (await import("./api-config.ts")).CLI_TOKEN;
     const a = makeAccount("pa");
     const b = makeAccount("pb");
@@ -1694,7 +1811,7 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
     unlock();
   }, 60_000);
 
-  test.skipIf(IS_ROOT)("mirror-restore: 403 path-not-accessible for the CLI token on a protected root, nothing restored; the app is not gated; readable → 200", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP || IS_ROOT)("mirror-restore: 403 path-not-accessible for the CLI token on a protected root, nothing restored; the app is not gated; readable → 200", async () => {
     const cliToken = (await import("./api-config.ts")).CLI_TOKEN;
     const a = makeAccount("ra");
     const unlock = lockHome(a);
@@ -1713,7 +1830,7 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
 
   // ---- switch-account ----------------------------------------------------
 
-  test("switch-account: 409 shapes (not-in-stack, no-usable-member with reasons, background-agents, busy) and no state is written", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("switch-account: 409 shapes (not-in-stack, no-usable-member with reasons, background-agents, busy) and no state is written", async () => {
     const a = makeAccount("sa");
     const b = makeAccount("sb");
     const stack = await makeStack([a, b], "sw409");
@@ -1729,7 +1846,7 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
 
     // Every other member cooling: refused up front with per-member reasons.
     const t = seedTaskRow({ agent: a });
-    harnessStacks.setLimitState(b, { reason: "quota", source: "claude-api-error", message: "m", resetAtMs: Date.now() + 3_600_000 });
+    await harnessStacks.setLimitState(b, { reason: "quota", source: "claude-api-error", message: "m", resetAtMs: Date.now() + 3_600_000 });
     try {
       const cooling = await call("POST", `/tasks/${t}/switch-account`);
       expect(cooling.status).toBe(409);
@@ -1740,7 +1857,7 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
       expect(db.tasks.get(t)!.agent).toBe(a);
       expect(db.tasks.get(t)!.harnessState?.scheduledSwitch ?? null).toBeNull();
     } finally {
-      harnessStacks.clearLimitState(b);
+      await harnessStacks.clearLimitState(b);
     }
 
     // Background agents hold the task.
@@ -1759,19 +1876,19 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
     db.subagents.setStatus(subId, "completed", Date.now());
 
     // Another switch already holds the claim.
-    expect(orch.claimTaskForAccountSwitch(t)).toBe(true);
+    expect(await orch.claimTaskForAccountSwitch(t)).toBe(true);
     try {
       const busy = await call("POST", `/tasks/${t}/switch-account`);
       expect(busy.status).toBe(409);
       expect(busy.body.code).toBe("busy");
     } finally {
-      orch.releaseTaskAccountSwitch(t);
+      await orch.releaseTaskAccountSwitch(t);
     }
     for (const id of [lone, t, held]) db.tasks.delete(id);
     expect(stack).toBeTruthy();
   }, 60_000);
 
-  test("switch-account: a FAILED turn whose background agents still run is refused background-agents, like a held one (Q1)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("switch-account: a FAILED turn whose background agents still run is refused background-agents, like a held one (Q1)", async () => {
     const a = makeAccount("fa");
     const b = makeAccount("fb");
     await makeStack([a, b], "swfail");
@@ -1801,7 +1918,7 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
     }
   }, 60_000);
 
-  test("switch-account: a Cancel while the scheduled switch is being applied answers 409 busy and leaves the request alone (N2)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("switch-account: a Cancel while the scheduled switch is being applied answers 409 busy and leaves the request alone (N2)", async () => {
     const a = makeAccount("ca");
     const b = makeAccount("cb");
     const stackId = await makeStack([a, b], "swbusy");
@@ -1824,12 +1941,12 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
     });
     try {
       // A claim release is one of the edges that applies a waiting request.
-      expect(orch.claimTaskForAccountSwitch(t)).toBe(true);
-      orch.releaseTaskAccountSwitch(t);
+      expect(await orch.claimTaskForAccountSwitch(t)).toBe(true);
+      await orch.releaseTaskAccountSwitch(t);
       const deadline = Date.now() + 8000;
       while (Date.now() < deadline && !reached) await Bun.sleep(10);
       expect(reached).toBe(true);
-      expect(orch.isScheduledSwitchUnderway(t)).toBe(true);
+      expect(await orch.isScheduledSwitchUnderway(t)).toBe(true);
 
       const busy = await call("DELETE", `/tasks/${t}/switch-account`);
       expect(busy.status).toBe(409);
@@ -1850,7 +1967,7 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
     db.tasks.delete(t);
   }, 60_000);
 
-  test("switch-account: a Cancel while another switch holds the claim (a same-stack PATCH) drops the request (A5)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("switch-account: a Cancel while another switch holds the claim (a same-stack PATCH) drops the request (A5)", async () => {
     const a = makeAccount("pa");
     const stackId = await makeStack([a, makeAccount("pb")], "swpatch");
     const orch = await import("./orchestrator.ts");
@@ -1860,17 +1977,17 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
     db.tasks.setHarnessState(t, { ...baseState(stackId), scheduledSwitch: { requestedAt: Date.now() } });
     // The claim the PATCH route takes for a same-stack agent change. That
     // PATCH may still be refused, which would leave the request behind.
-    expect(orch.claimTaskForAccountSwitch(t)).toBe(true);
+    expect(await orch.claimTaskForAccountSwitch(t)).toBe(true);
     try {
       expect(orch.isAccountSwitchUnderway(t)).toBe(true);
-      expect(orch.isScheduledSwitchUnderway(t)).toBe(false);
+      expect(await orch.isScheduledSwitchUnderway(t)).toBe(false);
       const cancel = await call("DELETE", `/tasks/${t}/switch-account`);
       expect(cancel.status).toBe(200);
       expect(cancel.body.cancelled).toBe(true);
       expect(db.tasks.get(t)!.harnessState?.scheduledSwitch ?? null).toBeNull();
       expect(statusLines(runId)).toContain("scheduled account switch cancelled");
     } finally {
-      orch.releaseTaskAccountSwitch(t);
+      await orch.releaseTaskAccountSwitch(t);
     }
     // The claim ends (the PATCH refused) with nothing left to apply.
     await Bun.sleep(50);
@@ -1879,7 +1996,7 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
     db.tasks.delete(t);
   }, 60_000);
 
-  test("switch-account: an idle task moves to the next member now; a live turn schedules it; DELETE cancels with a status line (and is a no-op when nothing is scheduled)", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("switch-account: an idle task moves to the next member now; a live turn schedules it; DELETE cancels with a status line (and is a no-op when nothing is scheduled)", async () => {
     const a = makeAccount("ia");
     const b = makeAccount("ib");
     await makeStack([a, b], "swok");
@@ -1916,7 +2033,7 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
     for (const id of [idle, live]) db.tasks.delete(id);
   }, 60_000);
 
-  test.skipIf(IS_ROOT)("switch-account: the CLI token is path-gated on the task's account AND every other member (403 path-not-accessible, nothing moved); DELETE touches no files and is not gated", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP || IS_ROOT)("switch-account: the CLI token is path-gated on the task's account AND every other member (403 path-not-accessible, nothing moved); DELETE touches no files and is not gated", async () => {
     const cliToken = (await import("./api-config.ts")).CLI_TOKEN;
     const a = makeAccount("ga");
     const b = makeAccount("gb");
@@ -1952,7 +2069,7 @@ describe("TT-E: fix-round routes (shapes, gates, 22b, finding 19)", () => {
 
   // ---- finding 19: the idle timeout is lifted -----------------------------
 
-  test("finding 19: a same-stack PATCH, switch-account, preview and restore lift the idle timeout (timeout(req, 0)); a plain PATCH does not", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("finding 19: a same-stack PATCH, switch-account, preview and restore lift the idle timeout (timeout(req, 0)); a plain PATCH does not", async () => {
     const a = makeAccount("ta");
     const b = makeAccount("tb");
     const stack = await makeStack([a, b], "timeouts");

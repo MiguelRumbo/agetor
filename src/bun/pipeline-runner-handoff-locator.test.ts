@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterEach, afterAll } from "bun:test";
 import { mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,11 +22,10 @@ process.env.AGETOR_DATA_DIR = DATA_DIR;
 process.env.AGETOR_CLAUDE_DRIVER = "fake";
 process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
 process.env.AGETOR_CLAUDE_ARGS = "";
-process.env.AGETOR_TMUX_BIN = "/bin/echo";
 
 // Without the runner subscribed, step settles never propagate and every run
 // hangs in `running` (docs/architecture/pipelines.md).
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   const { initPipelineRunner } = await import("./pipeline-runner.ts");
   initPipelineRunner();
 });
@@ -51,7 +55,7 @@ async function waitUntilIdle(parentId: string, timeoutMs = 5000): Promise<void> 
   }, timeoutMs);
 }
 
-afterEach(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterEach(async () => {
   const ids = liveParentIds;
   liveParentIds = [];
   const { tasks } = await import("./db.ts");
@@ -62,7 +66,7 @@ afterEach(async () => {
   }
 });
 
-afterAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(async () => {
   const { tasks, pipelines, agentProfiles } = await import("./db.ts");
   const { deleteTask } = await import("./orchestrator.ts");
   for (const t of tasks.list()) {
@@ -147,7 +151,7 @@ async function reminderEventsFor(parentId: string): Promise<number> {
     .filter((e) => e.stream === "user" && isHandoffReminderMarker(e.data.split("\n", 1)[0] ?? "")).length;
 }
 
-test(":mention — a `<handoff>` quoted in inline code before the real block advances with no reminder", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)(":mention — a `<handoff>` quoted in inline code before the real block advances with no reminder", async () => {
   const { parentId, steps, run } = await runChain("mention", ["mention"]);
 
   expect(run.blocked.length).toBe(0);
@@ -160,7 +164,7 @@ test(":mention — a `<handoff>` quoted in inline code before the real block adv
   await waitUntilIdle(parentId);
 });
 
-test(":fenced-then-done — a block wrapped in a fence is handoff-missing: one reminder, then done", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)(":fenced-then-done — a block wrapped in a fence is handoff-missing: one reminder, then done", async () => {
   const { parentId, steps, run } = await runChain("fenced", ["fenced-then-done"]);
 
   expect(run.blocked.length).toBe(0);
@@ -173,7 +177,7 @@ test(":fenced-then-done — a block wrapped in a fence is handoff-missing: one r
   await waitUntilIdle(parentId);
 });
 
-test("handoff files written for the next step have names parseHandoffFilePath accepts", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("handoff files written for the next step have names parseHandoffFilePath accepts", async () => {
   const { parseHandoffFilePath } = await import("../shared/pipeline.ts");
   const { pipelineRunsDir } = await import("./pipeline-runner.ts");
   const { parentId, run } = await runChain("filenames", ["mention", "done"]);
@@ -192,7 +196,7 @@ test("handoff files written for the next step have names parseHandoffFilePath ac
   await waitUntilIdle(parentId);
 });
 
-test("the scan mode follows the run's harness: a fence split across two delta events hides the block only for a message-level harness", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("the scan mode follows the run's harness: a fence split across two delta events hides the block only for a message-level harness", async () => {
   const { createTask } = await import("./orchestrator.ts");
   const { runs } = await import("./db.ts");
   const { __forTest } = await import("./pipeline-runner.ts");
@@ -222,7 +226,7 @@ test("the scan mode follows the run's harness: a fence split across two delta ev
   });
   const segments = ["Example:\n```\nnpm test\n", `\`\`\`\nDone.\n<${HANDOFF_TAG}>\n${handoff}\n</${HANDOFF_TAG}>`];
 
-  const kindFor = (agent: string) => {
+  const kindFor = async (agent: string) => {
     const runId = randomUUID();
     const now = Date.now();
     runs.insert({
@@ -241,16 +245,17 @@ test("the scan mode follows the run's harness: a fence split across two delta ev
       fxSessionId: null,
     });
     for (const s of segments) runs.appendEvent(runId, "assistant", s);
-    return __forTest.parsedRunResponse(runId).kind;
+    return (await __forTest.parsedRunResponse(runId)).kind;
   };
 
   try {
-    // gemini/antigravity: legacy scan, no Markdown state per event — advances.
-    expect(kindFor("gemini")).toBe("handoff");
-    expect(kindFor("antigravity")).toBe("handoff");
+    // gemini: legacy scan, no Markdown state per event — advances.
+    expect(await kindFor("gemini")).toBe("handoff");
     // A message-level harness reads each event as Markdown on its own (the
     // documented trade-off): the second event's leading ``` opens a fence.
-    expect(kindFor("claude-code")).toBe("handoff-missing");
+    // antigravity folds its ACP deltas into one row per message, so it is one.
+    expect(await kindFor("claude-code")).toBe("handoff-missing");
+    expect(await kindFor("antigravity")).toBe("handoff-missing");
   } finally {
     const { deleteTask } = await import("./orchestrator.ts");
     await deleteTask(taskId).catch(() => {});
@@ -279,7 +284,7 @@ test("delta-streaming harnesses (antigravity/gemini) parse handoffs split across
     "off>\n",
   ];
 
-  const kindFor = (agent: string) => {
+  const kindFor = async (agent: string) => {
     const runId = randomUUID();
     const now = Date.now();
     runs.insert({
@@ -298,12 +303,14 @@ test("delta-streaming harnesses (antigravity/gemini) parse handoffs split across
       fxSessionId: null,
     });
     for (const s of deltaSegments) runs.appendEvent(runId, "assistant", s);
-    return __forTest.parsedRunResponse(runId).kind;
+    return (await __forTest.parsedRunResponse(runId)).kind;
   };
 
   try {
-    expect(kindFor("gemini")).toBe("handoff");
-    expect(kindFor("antigravity")).toBe("handoff");
+    expect(await kindFor("gemini")).toBe("handoff");
+    // Since the upstream sync Antigravity runs over ACP, which folds each
+    // message into one row, so it is no longer a delta-streaming kind
+    // (`HANDOFF_DELTA_STREAM_KINDS` is gemini only).
   } finally {
     const { deleteTask } = await import("./orchestrator.ts");
     await deleteTask(taskId).catch(() => {});

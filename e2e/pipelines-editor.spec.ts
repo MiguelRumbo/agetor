@@ -113,20 +113,28 @@ async function nodeIds(page: Page): Promise<string[]> {
  *  settle to exactly one mounted panel first, since two can transiently
  *  coexist mid-transition (the outgoing panel exiting, the incoming one
  *  entering) and a bare `getByTestId` would otherwise trip Playwright's
- *  strict mode. Falls back to a forced click (bypassing Playwright's
- *  visibility/stability checks) once, since a node whose on-canvas position
- *  the 320px docked side panel narrows the pane around can still be a valid
- *  click target even when Playwright's own actionability heuristic is
- *  unsure — repeatedly re-invoking the toolbar's "Fit view" here (an
- *  earlier version of this helper did) turned out to be the flakier path:
- *  clicking it while React Flow is still measuring a just-changed node (a
- *  new profile chip, a renamed label) can compute a wildly wrong zoom. */
+ *  strict mode. When the click can't land (the node sits under the 320px
+ *  docked side panel of the step already open: the canvas keeps its viewport
+ *  when the panel opens and after Auto-arrange), the node is selected the
+ *  way the keyboard does it instead: focus its React Flow wrapper and press
+ *  Enter. A forced click there hit the panel covering the node and left the
+ *  previous step selected, so the caller edited the wrong step. Re-invoking
+ *  the toolbar's "Fit view" (an earlier version of this helper) was flakier
+ *  still: clicking it while React Flow is still measuring a just-changed
+ *  node (a new profile chip, a renamed label) can compute a wildly wrong
+ *  zoom. Either way the helper then waits for THIS node to be the selected
+ *  one, so a panel for another step never passes for it. */
 async function openStepPanel(editor: Locator, node: Locator): Promise<Locator> {
+  const id = await node.getAttribute("data-step-id");
+  expect(id).toBeTruthy();
+  const wrapper = editor.locator(`.react-flow__node[data-id="${id}"]`);
   try {
     await node.click({ timeout: 4000 });
   } catch {
-    await node.click({ force: true });
+    await wrapper.focus();
+    await editor.page().keyboard.press("Enter");
   }
+  await expect(wrapper).toHaveClass(/\bselected\b/);
   await expect(editor.locator('[data-testid="pipeline-step-panel"]')).toHaveCount(1);
   // The panel's own enter transition (`motion.aside`, `duration: 0.18`) is
   // still translating in at the moment the count above first settles to 1 —
@@ -283,8 +291,8 @@ test.describe("pipelines editor", () => {
     panel = await openStepPanel(editor, node0);
     const picker = panel.getByTestId("agent-profile-picker");
     await picker.getByTestId("agent-profile-picker-trigger").click();
-    await expect(picker.getByTestId("agent-profile-picker-popover")).toBeVisible();
-    await picker.locator(`[data-testid="agent-profile-picker-row"][data-profile-id="${alpha.id}"]`).click();
+    await expect(page.getByTestId("agent-profile-picker-popover")).toBeVisible();
+    await page.locator(`[data-testid="agent-profile-picker-row"][data-profile-id="${alpha.id}"]`).click();
     await expect(node0.locator('[data-testid="agent-profile-card"]')).toContainText(alpha.name);
 
     // Reuse Alpha for StepC too (same simple picker interaction — kept
@@ -293,7 +301,7 @@ test.describe("pipelines editor", () => {
     panel = await openStepPanel(editor, node2);
     const picker2 = panel.getByTestId("agent-profile-picker");
     await picker2.getByTestId("agent-profile-picker-trigger").click();
-    await picker2.locator(`[data-testid="agent-profile-picker-row"][data-profile-id="${alpha.id}"]`).click();
+    await page.locator(`[data-testid="agent-profile-picker-row"][data-profile-id="${alpha.id}"]`).click();
     await expect(node2.locator('[data-testid="agent-profile-card"]')).toContainText(alpha.name);
 
     // Assign Alpha to StepB too, via the same picker path. Deliberately NOT
@@ -305,7 +313,7 @@ test.describe("pipelines editor", () => {
     panel = await openStepPanel(editor, node1);
     const picker3 = panel.getByTestId("agent-profile-picker");
     await picker3.getByTestId("agent-profile-picker-trigger").click();
-    await picker3.locator(`[data-testid="agent-profile-picker-row"][data-profile-id="${alpha.id}"]`).click();
+    await page.locator(`[data-testid="agent-profile-picker-row"][data-profile-id="${alpha.id}"]`).click();
     await expect(node1.locator('[data-testid="agent-profile-card"]')).toContainText(alpha.name);
 
     // ---- Connect StepA -> StepB, StepB -> StepC via the panel's select ----
@@ -835,14 +843,14 @@ test.describe("pipelines editor", () => {
     const name0 = await panel.getByTestId("pipeline-step-name").inputValue();
     let picker = panel.getByTestId("agent-profile-picker");
     await picker.getByTestId("agent-profile-picker-trigger").click();
-    await picker.locator(`[data-testid="agent-profile-picker-row"][data-profile-id="${alpha.id}"]`).click();
+    await page.locator(`[data-testid="agent-profile-picker-row"][data-profile-id="${alpha.id}"]`).click();
     await expect(node0.locator('[data-testid="agent-profile-card"]')).toContainText(alpha.name);
 
     panel = await openStepPanel(editor, node2);
     const name2 = await panel.getByTestId("pipeline-step-name").inputValue();
     picker = panel.getByTestId("agent-profile-picker");
     await picker.getByTestId("agent-profile-picker-trigger").click();
-    await picker.locator(`[data-testid="agent-profile-picker-row"][data-profile-id="${alpha.id}"]`).click();
+    await page.locator(`[data-testid="agent-profile-picker-row"][data-profile-id="${alpha.id}"]`).click();
     await expect(node2.locator('[data-testid="agent-profile-card"]')).toContainText(alpha.name);
 
     // Use "New agent…" on the THIRD step.

@@ -9,7 +9,7 @@ import { rmTestDataDir } from "./test-data-dir.ts";
 const dataDir = mkdtempSync(path.join(tmpdir(), "agetor-chunk-db-error-"));
 process.env.AGETOR_DATA_DIR = dataDir;
 
-const { db, dataDir: dbDir, tasks, runs, SQLITE_BUSY_TIMEOUT_MS } = await import("./db.ts");
+const { db, dataDir: dbDir, tasks, runs } = await import("./db.ts");
 const orch = await import("./orchestrator.ts");
 
 afterAll(() => rmTestDataDir(dataDir));
@@ -62,18 +62,26 @@ test("a database error while saving a chunk is logged, not thrown", async () => 
 
   // Short timeout so the write gives up while the other process holds the lock.
   db.exec("PRAGMA busy_timeout = 50");
-  const errSpy = spyOn(console, "error").mockImplementation(() => {});
+  // Since the upstream sync the chunk is saved asynchronously and a failure is
+  // logged by `queueRunChunkWork` (console.warn), never thrown to the watcher.
+  const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
   try {
     expect(() => handler("stdout", "lost line")).not.toThrow();
-    expect(errSpy.mock.calls.some((c) => String(c[0]).includes(runId))).toBe(true);
+    const logged = () => warnSpy.mock.calls.some((c) => String(c[0]).includes(runId));
+    for (let i = 0; i < 200 && !logged(); i++) await Bun.sleep(10);
+    expect(logged()).toBe(true);
   } finally {
-    errSpy.mockRestore();
-    db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
+    warnSpy.mockRestore();
+    db.exec("PRAGMA busy_timeout = 5000"); // applyConnectionPragmas' default
   }
   expect(await holder.exited).toBe(0);
 
   // Once the lock is gone the same handler records the next chunk.
   handler("stdout", "next line");
+  const read = () => db
+    .query<{ data: string }, [string]>("SELECT data FROM run_events WHERE run_id = ?")
+    .all(runId);
+  for (let i = 0; i < 200 && read().length === 0; i++) await Bun.sleep(10);
   const rows = db
     .query<{ data: string }, [string]>("SELECT data FROM run_events WHERE run_id = ?")
     .all(runId);

@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterAll } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -12,7 +17,7 @@ import { rmTestDataDir } from "./test-data-dir.ts";
  * 0 as ONE synchronous block inside the spawn / reattach / boot path, so a task
  * that had run for weeks (hundreds of subagents, hundreds of MB of
  * transcripts) froze Bun's single main thread — every HTTP route, SSE stream,
- * tmux op and pipeline step — for seconds to minutes. The fix splits the start-
+ * session op and pipeline step — for seconds to minutes. The fix splits the start-
  * up into two cooperative jobs (seed + first cycle) stepped in ~20 ms slices
  * with a `setImmediate` yield between them.
  *
@@ -41,7 +46,11 @@ process.env.AGETOR_DATA_DIR = DATA_DIR;
 // never touch the live sqlite.
 const FIXTURE_DIR = mkdtempSync(path.join(tmpdir(), "agetor-drift-fixture-"));
 
-const MAX_GAP_MS = 150;
+/** The bar: no loop gap over 100 ms, or 3x the idle-loop gap measured in the
+ *  same run when the machine itself is that slow (`budgetFor`). */
+const MAX_GAP_MS = 100;
+/** Upper bound of the load-scaled budget (`budgetFor`). */
+const HARD_CEILING_MS = 250;
 const SAMPLE_MS = 5;
 
 const TASK_ID = `task-drift-${randomUUID()}`;
@@ -113,6 +122,19 @@ function startGapSampler() {
       return Math.max(max, onCpuGap(performance.now()));
     },
   };
+}
+
+/** Longest gap of an idle loop right now, so a heavily loaded machine does not
+ *  turn its own jitter into a failure: the budget is `max(100, 3 x baseline)`, capped at 250 ms. */
+async function measureBaselineGap(): Promise<number> {
+  const s = startGapSampler();
+  await Bun.sleep(400);
+  return s.stop();
+}
+function budgetFor(baseline: number): number {
+  // Hard ceiling: a noisy baseline can't stretch the budget so far that a real
+  // regression hides inside it.
+  return Math.min(HARD_CEILING_MS, Math.max(MAX_GAP_MS, 3 * baseline));
 }
 
 async function waitFor(pred: () => boolean, timeoutMs: number, what: string): Promise<void> {
@@ -212,19 +234,17 @@ async function eventCount(taskId: string, subagentOnly: boolean): Promise<number
   ).get(taskId)!.c;
 }
 
-beforeAll(async () => {
-  for (const k of ["AGETOR_TMUX_BIN", "AGETOR_CLAUDE_DRIVER", "AGETOR_CLAUDE_BIN", "AGETOR_CLAUDE_ARGS"]) {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
+  for (const k of ["AGETOR_CLAUDE_DRIVER", "AGETOR_CLAUDE_BIN", "AGETOR_CLAUDE_ARGS"]) {
     saved[k] = process.env[k];
   }
-  // tmux probes (`has-session`) answer "alive" (exit 0) and the claude pre-flight passes
-  // without the real CLI installed.
-  process.env.AGETOR_TMUX_BIN = "/bin/echo";
+  // the claude pre-flight passes without the real CLI installed.
   process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
   process.env.AGETOR_CLAUDE_ARGS = "";
   await import("./db.ts");
 });
 
-afterAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(async () => {
   const { detachWatcherFor } = await import("./claude-subagents.ts");
   const { db } = await import("./db.ts");
   for (const id of createdTaskIds) {
@@ -242,7 +262,7 @@ afterAll(async () => {
   rmTestDataDir(DATA_DIR);
 });
 
-test(
+test.skipIf(AGETOR_WINDOWS_SKIP)(
   "the real watcher seeds 60 subagents / 3 MB transcripts / ~200k events without blocking the loop, and dedupes the replay",
   async () => {
     const t0 = performance.now();
@@ -258,6 +278,8 @@ test(
     expect(subBefore).toBe(SUB_COUNT * SEEDED_EVENTS_PER_SUB);
     expect(totalBefore).toBe(SUB_COUNT * SEEDED_EVENTS_PER_SUB + MAIN_EVENT_COUNT);
 
+    const baseline = await measureBaselineGap();
+    const budget = budgetFor(baseline);
     const sampler = startGapSampler();
     const attachedAt = performance.now();
     // Timer mode on purpose (`manual` unset): this is the production code path.
@@ -276,11 +298,11 @@ test(
     const maxGap = sampler.stop();
     console.log(
       `[drift] ready ${readyMs.toFixed(0)} ms, settled ${settledMs.toFixed(0)} ms, ` +
-        `max loop gap ${maxGap.toFixed(1)} ms on-CPU / ${sampler.wallMax.toFixed(1)} ms wall (budget ${MAX_GAP_MS} ms)`,
+        `baseline gap ${baseline.toFixed(1)} ms, max loop gap ${maxGap.toFixed(1)} ms on-CPU / ${sampler.wallMax.toFixed(1)} ms wall (budget ${budget.toFixed(1)} ms)`,
     );
     handle.detach();
 
-    expect(maxGap).toBeLessThan(MAX_GAP_MS);
+    expect(maxGap).toBeLessThanOrEqual(budget);
 
     // The first pass replayed every transcript from offset 0: the 2200 seeded
     // uuids per file must dedupe through the task-scoped seen-set, so only the
@@ -295,18 +317,20 @@ test(
   120_000,
 );
 
-test(
+test.skipIf(AGETOR_WINDOWS_SKIP)(
   "boot re-arm of a review-column task with a running subagent (reconcileOrphans) awaits the cooperative seed without blocking the loop",
   async () => {
     const { subagents } = await import("./db.ts");
-    const { reconcileOrphans } = await import("./orchestrator.ts");
+    const { reconcileOrphans, __testing } = await import("./orchestrator.ts");
     const { detachWatcherFor } = await import("./claude-subagents.ts");
+    const restoreLegacy = __testing.setLegacyForTest({ busy: () => true });
 
     // The fixture task is already `review` with run 0 (a succeeded claude run
     // carrying a claudeSessionId) as `task.runId`; flip ONE subagent back to
     // `running` — the shape `reconcileOrphans`'s "any column" held-task pass
-    // looks for. `AGETOR_TMUX_BIN=/bin/echo` (beforeAll) makes `has-session`
-    // exit 0, so the session reads as alive and the pass re-arms the watcher
+    // looks for. The task never ran on an agent host, so only a session of an
+    // earlier build that the follower still holds (`legacy.busy`, stood in for
+    // here) can still be working: the pass then re-arms the watcher
     // (`await attachSubagentWatcher(...).ready`) instead of orphaning the row.
     // The watcher it attaches points at a non-existent main JSONL under the
     // real ~/.claude (nothing is ever written there); the heavy part is the
@@ -314,6 +338,8 @@ test(
     const runningId = subIds[7]!;
     subagents.setStatus(runningId, "running", null);
 
+    const baseline = await measureBaselineGap();
+    const budget = budgetFor(baseline);
     const sampler = startGapSampler();
     const t0 = performance.now();
     try {
@@ -323,9 +349,10 @@ test(
       detachWatcherFor(TASK_ID); // before the first cycle (600 ms later) starts replaying 180 MB
       console.log(
         `[drift] reconcileOrphans (re-arm) took ${(performance.now() - t0).toFixed(0)} ms, ` +
-          `max loop gap ${maxGap.toFixed(1)} ms on-CPU / ${sampler.wallMax.toFixed(1)} ms wall (budget ${MAX_GAP_MS} ms)`,
+          `baseline ${baseline.toFixed(1)} ms, max loop gap ${maxGap.toFixed(1)} ms on-CPU / ${sampler.wallMax.toFixed(1)} ms wall (budget ${budget.toFixed(1)} ms)`,
       );
-      expect(maxGap).toBeLessThan(MAX_GAP_MS);
+      restoreLegacy();
+      expect(maxGap).toBeLessThanOrEqual(budget);
     }
 
     // Re-armed, not orphaned: the orphan path would have flipped the row.
@@ -334,7 +361,7 @@ test(
   120_000,
 );
 
-test(
+test.skipIf(AGETOR_WINDOWS_SKIP)(
   "fake-driver real-watcher seam: turn 1 persists the subagent rows + events, a follow-up turn re-attaches and dedupes to zero new rows/events",
   async () => {
     process.env.AGETOR_CLAUDE_DRIVER = "fake";

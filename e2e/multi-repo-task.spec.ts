@@ -584,8 +584,7 @@ test("the terminal section defaults to the workspace and follows the repository 
   // root; the run panel's repository tab never reached it.
   await gotoApp(page, backend.bootBase);
   await page.getByText("Multi repository e2e", { exact: true }).first().click();
-  const section = page.getByTestId("terminals-section");
-  await section.locator("summary").click();
+  await page.getByTestId("task-panel-tab-terminal").click();
   const select = page.getByTestId("terminal-repo-select");
   await expect(select).toBeVisible({ timeout: CONVERGE_TIMEOUT });
   await expect(select).toHaveValue("");
@@ -594,6 +593,21 @@ test("the terminal section defaults to the workspace and follows the repository 
   const name = uniqueRepoSlugs([repoA, repoB])[1]!;
   await page.getByTestId(`run-repo-tab-${name}`).click();
   await expect(select).toHaveValue(name);
+});
+
+test("the Details tab (the repository list included) never pushes the send box below the fold", async ({ backend, page }) => {
+  await page.setViewportSize({ width: 1280, height: 640 });
+  await gotoApp(page, backend.bootBase);
+  await page.getByText("Multi repository e2e", { exact: true }).first().click();
+  const send = page.getByTestId("send-textarea");
+  await expect(send).toBeInViewport({ timeout: CONVERGE_TIMEOUT });
+  await page.getByTestId("task-panel-tab-details").click();
+  await expect(page.getByTestId("task-details-repositories")).toBeAttached();
+  // The Details tab scrolls on its own inside the tab body, so the send box
+  // stays fully on screen.
+  await expect(send).toBeInViewport({ ratio: 1 });
+  await page.getByTestId("task-details-repositories").scrollIntoViewIfNeeded();
+  await expect(page.getByTestId("task-details-repositories")).toBeInViewport();
 });
 
 test("the selected repository tab resets on a task switch (sibling of the allPrsBusy reset)", async ({ backend, page }) => {
@@ -1502,35 +1516,31 @@ test("archive detaches every clean worktree (keeping the branches) and unarchive
   }
 });
 
-test("archive leaves a dirty repository's checkout and the workspace in place", async ({ backend, request }) => {
+test("archive of a task with one dirty repository is refused and leaves every checkout and the workspace in place", async ({ backend, request }) => {
+  // Contract (docs/architecture/task-lifecycle.md item 7, multi-repo-tasks.md
+  // Teardown): a dirty checkout makes a plain archive answer 409
+  // `uncommitted-changes` naming that repository, before anything changes.
+  // The confirmed (`forceWorktree`) path is e2e/archive-uncommitted.spec.ts.
   const auth = { authorization: `Bearer ${backend.apiToken}`, "content-type": "application/json" };
   const before = (await (await request.get(`${backend.apiBase}/tasks/${taskId}`, { headers: auth })).json()) as {
     worktreePath: string;
-    repositories: { worktreePath: string }[];
+    repositories: { name: string; worktreePath: string }[];
   };
-  // Only the second repository is dirty; the first must still be detached.
+  // Only the second repository is dirty.
   await writeFile(path.join(before.repositories[1]!.worktreePath, "dirty.txt"), "uncommitted\n");
   const res = await request.post(`${backend.apiBase}/tasks/${taskId}/archive`, {
     headers: auth,
     data: { force: true, awaitTeardown: true, stopRun: true },
   });
-  expect(res.ok()).toBe(true);
-  const body = (await res.json()) as {
-    archivedAt: number | null;
-    teardown?: { removed: boolean; reason?: string; repositories?: { name: string; result: { removed: boolean } }[] };
-  };
-  // Acceptance #5: one dirty repository never blocks the archive itself.
-  expect(body.archivedAt).not.toBeNull();
+  expect(res.status()).toBe(409);
+  expect(await res.json()).toMatchObject({ code: "uncommitted-changes", repositories: [before.repositories[1]!.name] });
   const reread = (await (await request.get(`${backend.apiBase}/tasks/${taskId}`, { headers: auth })).json()) as {
     archivedAt: number | null;
   };
-  expect(reread.archivedAt).not.toBeNull();
-  expect(body.teardown?.removed).toBe(false);
-  expect(body.teardown?.reason).toBe("dirty");
-  expect(body.teardown?.repositories?.map((r) => r.result.removed)).toEqual([true, false]);
-  expect(existsSync(before.repositories[0]!.worktreePath)).toBe(false);
+  expect(reread.archivedAt).toBeNull();
+  // Nothing was detached, and the dirty checkout still holds the work.
+  expect(existsSync(before.repositories[0]!.worktreePath)).toBe(true);
   expect(existsSync(before.repositories[1]!.worktreePath)).toBe(true);
   expect(existsSync(before.worktreePath)).toBe(true);
-  // The kept checkout still holds the uncommitted work.
   expect(git(before.repositories[1]!.worktreePath, ["status", "--porcelain"])).toContain("dirty.txt");
 });

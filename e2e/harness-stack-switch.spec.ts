@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { test, expect, type E2EBackend, type Locator, type Page } from "./fixtures";
 import {
@@ -8,6 +8,7 @@ import {
   createStackViaApi,
   deleteAll,
   gotoApp,
+  headerSettingsButton,
   removeLimitStates,
   seedLimitState,
 } from "./helpers";
@@ -125,6 +126,13 @@ function dbOf(backend: E2EBackend): Database {
   return new Database(path.join(backend.dataDir, "agetor.sqlite"), { readonly: true });
 }
 
+/** Picks an account in the New Task form's Harness picker by its (prefix of its) label. */
+async function pickAccount(form: Locator, label: string): Promise<void> {
+  await form.getByTestId("launch-harness-picker-trigger").click();
+  const popover = form.page().getByTestId("launch-harness-picker-popover");
+  await popover.getByRole("option", { name: new RegExp(`^${label}`) }).click();
+}
+
 test.describe("stack account switching (shared backend)", () => {
   test.afterAll(async ({ backend }) => {
     removeLimitStates(backend, createdHarnessIds);
@@ -150,6 +158,7 @@ test.describe("stack account switching (shared backend)", () => {
 
     await gotoApp(page, backend.bootBase);
     const panel = await openTask(page, stackedTitle);
+    await panel.getByRole("tab", { name: "Details" }).click();
     const options = accountPicker(panel).locator("option");
     await expect(options).toHaveCount(2);
     await expect(options.nth(0)).toHaveAttribute("value", a);
@@ -162,6 +171,7 @@ test.describe("stack account switching (shared backend)", () => {
     // A task outside any stack keeps the full account list.
     await page.getByRole("button", { name: "Close task details" }).click();
     const lonePanel = await openTask(page, loneTitle);
+    await lonePanel.getByRole("tab", { name: "Details" }).click();
     const all = accountPicker(lonePanel).locator("option");
     expect(await all.count()).toBeGreaterThan(2);
     await expect(accountPicker(lonePanel).locator(`option[value="${a}"]`)).toHaveCount(1);
@@ -177,7 +187,9 @@ test.describe("stack account switching (shared backend)", () => {
     await startTaskApi(backend, taskId);
     await waitForTask(backend, taskId, "swapped to the backup", (t) => t.agent === b && t.column === "review");
     const sessionId = `fake-swap-${taskId}`;
-    const slug = backend.dataDir.replace(/[^a-zA-Z0-9]/g, "-");
+    // Claude runs with the resolved directory as its cwd (macOS reaches its temp folder through a symlink), so the
+    // transcript folder is named after the real path.
+    const slug = realpathSync(backend.dataDir).replace(/[^a-zA-Z0-9]/g, "-");
     expect(existsSync(path.join(roots.b, "projects", slug, `${sessionId}.jsonl`))).toBe(true);
 
     // Hold the account PATCH so the pending state is observable, not a flash.
@@ -194,7 +206,7 @@ test.describe("stack account switching (shared backend)", () => {
 
     await gotoApp(page, backend.bootBase);
     const panel = await openTask(page, title);
-    await panel.getByText("Task details", { exact: true }).click();
+    await panel.getByRole("tab", { name: "Details" }).click();
     const picker = accountPicker(panel);
     await expect(picker).toBeVisible();
     await expect(picker).toHaveValue(b);
@@ -231,6 +243,7 @@ test.describe("stack account switching (shared backend)", () => {
 
     await gotoApp(page, backend.bootBase);
     const panel = await openTask(page, title);
+    await panel.getByRole("tab", { name: "Details" }).click();
     await panel.getByTestId("switch-account-button").click();
     await expect(page.getByText(`Switched to ${b}`)).toBeVisible();
     await expect(accountPicker(panel)).toHaveValue(b);
@@ -270,8 +283,7 @@ test.describe("stack account switching (shared backend)", () => {
     const { a } = await trainOn(backend, tag, { shared: true });
     await gotoApp(page, backend.bootBase);
     const form = page.locator("aside").first();
-    const pick = form.getByRole("button", { name: new RegExp(`^${a}`) });
-    await pick.click();
+    await pickAccount(form, a);
     // Healthy primary: no hint.
     await expect(form.getByTestId("launch-stack-fallback-hint")).toHaveCount(0);
 
@@ -285,8 +297,8 @@ test.describe("stack account switching (shared backend)", () => {
     });
     expect(patch.status).toBe(200);
     await page.reload();
-    await expect(page.getByTitle("Settings", { exact: true })).toBeVisible();
-    await form.getByRole("button", { name: new RegExp(`^${a}`) }).click();
+    await expect(headerSettingsButton(page)).toBeVisible();
+    await pickAccount(form, a);
     const hint = form.getByTestId("launch-stack-fallback-hint");
     await expect(hint).toBeVisible();
     await expect(hint).toContainText("the run starts on the next usable account in its stack");

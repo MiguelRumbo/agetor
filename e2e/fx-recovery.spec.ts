@@ -12,7 +12,7 @@ import {
   type Locator,
   type Page,
 } from "./fixtures";
-import { gotoApp, getPreferences, openSettingsGeneral, selectProject } from "./helpers";
+import { gotoApp, getPreferences, openSettingsHarnesses, selectProject } from "./helpers";
 // Pure constants/types only (no bun/node runtime imports — see
 // `src/shared/types.ts`'s own "Keep it free of runtime imports" rule), same
 // established pattern as `e2e/fx-models.spec.ts`'s `AGENT_OPTIONS` import —
@@ -20,6 +20,7 @@ import { gotoApp, getPreferences, openSettingsGeneral, selectProject } from "./h
 // (see the marker-literal comments below for why THOSE stay copied).
 import { FX_AUTO_RESUME_DELAY_PREF, FX_AUTO_RESUME_MAX, FX_AUTO_RESUME_PREF } from "../src/shared/types.ts";
 import { FX_RESUME_UNSUPPORTED_TEXT } from "../src/shared/fx-recovery.ts";
+import { openMore, pickHarness } from "./launch-helpers";
 
 // Wait budget for a fake-driver turn to surface in the panel (the paused
 // notice, the recovered line, a follow-up echo). The fake storm itself is
@@ -45,7 +46,7 @@ const COUNTDOWN_SEEN_BY = STORM_PAUSE_MS + AUTO_RESUME_DELAY_MS - 1_000;
  * (`makeFakeAgent` in `src/bun/agents.ts`, exported there as
  * `FAKE_FX_RECOVERY_PROMPT_MARKER`) — kept as a literal here, not an import,
  * for the same reason `e2e/fx-interactions.spec.ts`'s header comment gives
- * for its own two markers: `src/bun/*.ts` pulls in `bun:sqlite`/tmux-driver
+ * for its own two markers: `src/bun/*.ts` pulls in `bun:sqlite`/driver
  * modules that Node's ESM loader (which runs Playwright's own test process,
  * as opposed to the `bun` runtime the headless backend under test runs on)
  * can't resolve — a `bun:`-scheme specifier 404s the whole test file.
@@ -408,9 +409,7 @@ function newTaskFormPanel(page: Page): Locator {
  *  harness is enabled. Mirrors `e2e/fx-interactions.spec.ts`'s identical
  *  helper. */
 async function selectHarness(page: Page, label: string): Promise<void> {
-  const button = newTaskFormPanel(page).getByRole("button", { name: label, exact: true });
-  await expect(button).toBeVisible({ timeout: 20_000 });
-  await button.click();
+  await pickHarness(newTaskFormPanel(page), label);
 }
 
 /** Registers a fresh directory under `backend.dataDir` as a project under a
@@ -575,18 +574,19 @@ test.describe("fx recovery", () => {
     await expect(panel.getByText("Auto-resume cancelled.", { exact: true })).toBeVisible();
 
     // --- The Gateway URL inside the notice is a real, clickable link that
-    // hands off to the OS default browser (never in-app navigation) via
-    // `POST /open-external` — 501 in this headless harness (no native
-    // bridge), surfaced as an error toast rather than a silent no-op. Safe
+    // hands off to a browser (never in-app navigation) via `POST
+    // /open-external` — 501 in this headless harness (no native bridge), so the
+    // webview opens it in a new tab and this page stays put. Safe
     // to do now (no more race): cancelling only clears the countdown line,
     // the notice (and its link) stays up until Resume or a new message.
     const urlBefore = page.url();
     const openExternalRequested = page.waitForRequest(
       (r) => new URL(r.url()).pathname === "/open-external" && r.method() === "POST",
     );
+    const popup = page.waitForEvent("popup");
     await paused.getByRole("link", { name: GATEWAY_URL }).click();
     await openExternalRequested;
-    await expect(page.getByText("not available in headless mode")).toBeVisible();
+    await popup;
     expect(page.url()).toBe(urlBefore);
   });
 
@@ -899,13 +899,13 @@ test.describe("fx recovery", () => {
     }).toPass({ timeout: 3_000 });
   });
 
-  test("Settings → General: fx auto-resume toggle and delay round-trip through preferences", async ({
+  test("Settings → Harnesses → Behaviour: fx auto-resume toggle and delay round-trip through preferences", async ({
     page,
     request,
     backend,
   }) => {
     await gotoApp(page, backend.bootBase);
-    const dialog = await openSettingsGeneral(page);
+    const dialog = await openSettingsHarnesses(page);
 
     const toggle = dialog.getByTestId("settings-fx-auto-resume");
     await expect(toggle).toBeChecked(); // on by default — no earlier test in this worker wrote either pref key.
@@ -966,7 +966,7 @@ test.describe("fx recovery", () => {
     const panel = await openTask(page, title);
 
     // "Task details" is a native <details>/<summary> — collapsed by default.
-    await panel.getByText("Task details", { exact: true }).click();
+    await panel.getByRole("tab", { name: "Details" }).click();
 
     // "Mode" (exact) is the <dt> label; its value lives in the immediately
     // following <dd>'s <select> — mirrors the New Task form test below's
@@ -999,9 +999,9 @@ test.describe("fx recovery", () => {
     // `yolo` / "Full access" row) is what a fresh fx selection lands on.
     // Locator mirrors `e2e/fx-interactions.spec.ts`'s identical "Mode" row
     // xpath (no dedicated testid exists on the trigger).
-    const modeLabel = form.getByText("Mode", { exact: true });
-    const modeTrigger = modeLabel.locator("xpath=following-sibling::div[2]//button").first();
-    await expect(modeTrigger).toHaveText("Full access");
+    await openMore(form);
+    const modeTrigger = form.getByTestId("launch-mode-variant-picker-trigger");
+    await expect(modeTrigger).toContainText("Full access");
 
     await selectProject(page, form, projectName);
 

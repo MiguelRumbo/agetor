@@ -13,6 +13,12 @@ let server: { stop: () => void } | null = null;
 let token: string;
 const url = (p: string) => `http://127.0.0.1:4491${p}`;
 
+// Only the rows this file adds are dropped at the end: a blanket delete hides what earlier files left, or exposes it, by order (N34).
+let dropNewTasks: (() => void) | undefined;
+beforeAll(async () => {
+  dropNewTasks = (await import("./test-data-dir.ts")).snapshotTestTasks((await import("./db.ts")).db);
+});
+
 beforeAll(async () => {
   const db = await import("./db.ts");
   db.harnesses.setEnabled("cursor", true);
@@ -58,22 +64,22 @@ async function seedCursorTask(taskId: string, runId: string): Promise<void> {
   });
 }
 
-test("scraper answer still plans keystrokes", async () => {
-  const { __testing, registerScrapedAskQuestions, listPendingForTask } = await import("./interactions.ts");
+test("a Claude card is answered by its own branch, not the Cursor one: no turn holds it, so the answer has nowhere to go", async () => {
+  const { __testing, registerAskQuestions, listPendingForTask } = await import("./interactions.ts");
   __testing.reset();
-  const cwd = mkdtempSync(path.join(tmpdir(), "agetor-cursor-ask-scraper-"));
+  const cwd = mkdtempSync(path.join(tmpdir(), "agetor-cursor-ask-claude-"));
   const { tasks } = await import("./db.ts");
   tasks.insert({
-    id: "t-scraper", title: "t-scraper", prompt: "", column: "running",
+    id: "t-claude-card", title: "t-claude-card", prompt: "", column: "running",
     agent: "claude-code", workdir: cwd, isolation: "none", taskType: "task",
     branch: null, branchSource: "created", worktreePath: null, baseRef: null, prUrl: null, mode: null,
     model: "opus-4.7", effort: null, speed: "off", maxMode: false, opencodeServer: "shared",
-    references: [], backlog: [], plans: [], draft: null, runId: "run-scraper",
+    references: [], backlog: [], plans: [], draft: null, runId: "run-claude-card",
     createdAt: Date.now(), updatedAt: Date.now(), hasOpenableRun: false,
     pendingInteractionCount: 0, openTerminalCount: 0, archivedAt: null,
   });
-  const req = registerScrapedAskQuestions({
-    taskId: "t-scraper", runId: "run-scraper", fingerprint: "fp-scraper",
+  const req = registerAskQuestions({
+    taskId: "t-claude-card", runId: "run-claude-card", fingerprint: "fp-claude-card",
     questions: [{ question: "Pick", multiSelect: false, options: [{ label: "Red" }, { label: "Green" }] }],
   });
   const res = await fetch(url(`/ask-questions/${req.id}/answer`), {
@@ -82,8 +88,8 @@ test("scraper answer still plans keystrokes", async () => {
     body: JSON.stringify({ answers: [{ selected: ["Green"] }] }),
   });
   expect(res.status).toBe(200);
-  expect((await res.json()).delivery).toBe("drive");
-  expect(listPendingForTask("t-scraper")).toHaveLength(0);
+  expect(await res.json()).toEqual({ ok: false });
+  expect(listPendingForTask("t-claude-card")).toHaveLength(1);
 });
 
 test("cursor submit maps the label to the option id", async () => {
@@ -110,7 +116,13 @@ test("cursor submit maps the label to the option id", async () => {
   });
   expect(res.status).toBe(200);
   expect((await res.json()).ok).toBe(true);
-  expect(await pending).toEqual({ outcome: "answered", answers: [{ questionId: "q1", selectedOptionIds: ["b"] }] });
+  const reply = await pending;
+  expect(reply).toEqual({ outcome: "answered", answers: [{ questionId: "q1", selectedOptionIds: ["b"] }] });
+  // Byte-identical to the reply a pick alone has always produced: no `text`, no `reason`.
+  expect(JSON.stringify(reply)).toBe('{"outcome":"answered","answers":[{"questionId":"q1","selectedOptionIds":["b"]}]}');
+  const { cursorAskRpcResult } = await import("./cursor-acp.ts");
+  expect(JSON.stringify(cursorAskRpcResult(reply)))
+    .toBe('{"outcome":{"outcome":"answered","answers":[{"questionId":"q1","selectedOptionIds":["b"]}]}}');
 });
 
 test("cursor rejects a partially answered card and leaves it pending", async () => {
@@ -151,10 +163,33 @@ test("cursor skip posts { skip: true }", async () => {
   const body = await res.json() as { ok?: boolean; delivery?: string };
   expect(body.ok).toBe(true);
   expect(body.delivery).toBeUndefined();
-  expect(await registered.answer).toEqual({ outcome: "skipped" });
+  const reply = await registered.answer;
+  expect(reply).toEqual({ outcome: "skipped" });
+  expect(Object.keys(reply)).toEqual(["outcome"]);
+  const { cursorAskRpcResult } = await import("./cursor-acp.ts");
+  expect(JSON.stringify(cursorAskRpcResult(reply))).toBe('{"outcome":{"outcome":"skipped"}}');
 });
 
-test("a custom-only answer is 400 and the card stays up", async () => {
+function cursorBody(answers: unknown[]): string {
+  return JSON.stringify({ answers });
+}
+
+test("an unknown option with text is refused 400 and the card stays open", async () => {
+  const { __testing, registerCursorAskQuestions, answerCursorAsk, listPendingForTask } = await import("./interactions.ts");
+  __testing.reset();
+  const registered = registerCursorAskQuestions({
+    taskId: "t-unknown", runId: "run-unknown", toolCallId: "call-unknown", delivery: "live",
+    questions: [{ id: "q1", prompt: "Which?", options: [{ id: "a", label: "Alpha" }] }],
+  });
+  for (const answer of [{ selected: ["Gone"], custom: "note" }, { selected: [], selectedOptionIds: ["gone"], custom: "note" }]) {
+    const res = await fetch(url(`/ask-questions/${registered.id}/answer`), { method: "POST", headers: authHeaders(), body: cursorBody([answer]) });
+    expect(res.status).toBe(400);
+  }
+  expect(listPendingForTask("t-unknown")).toHaveLength(1);
+  answerCursorAsk(registered.id, { outcome: "cancelled" });
+});
+
+test("a custom-only answer is a skipped reply whose reason is the answer", async () => {
   const { __testing, registerCursorAskQuestions, listPendingForTask } = await import("./interactions.ts");
   __testing.reset();
   const registered = registerCursorAskQuestions({
@@ -167,16 +202,18 @@ test("a custom-only answer is 400 and the card stays up", async () => {
   const res = await fetch(url(`/ask-questions/${registered.id}/answer`), {
     method: "POST",
     headers: authHeaders(),
-    body: JSON.stringify({ answers: [{ selected: [], custom: "something else" }] }),
+    body: cursorBody([{ selected: [], custom: "something else" }]),
   });
-  expect(res.status).toBe(400);
-  expect(listPendingForTask("t-custom")).toHaveLength(1);
-  const { answerCursorAsk } = await import("./interactions.ts");
-  answerCursorAsk(registered.id, { outcome: "cancelled" });
+  expect(res.status).toBe(200);
+  expect(await registered.answer).toEqual({
+    outcome: "skipped",
+    reason: 'Here are my answers: "Which?"="something else".',
+  });
+  expect(listPendingForTask("t-custom")).toHaveLength(0);
 });
 
-test("multi-select custom text is 400 and the card stays up", async () => {
-  const { __testing, registerCursorAskQuestions, listPendingForTask } = await import("./interactions.ts");
+test("multiple-choice picks plus text are a skipped reply that lists both, with no Notes:", async () => {
+  const { __testing, registerCursorAskQuestions } = await import("./interactions.ts");
   __testing.reset();
   const registered = registerCursorAskQuestions({
     taskId: "t-multi-custom",
@@ -193,16 +230,18 @@ test("multi-select custom text is 400 and the card stays up", async () => {
   const res = await fetch(url(`/ask-questions/${registered.id}/answer`), {
     method: "POST",
     headers: authHeaders(),
-    body: JSON.stringify({ answers: [{ selected: ["Alpha", "Beta"], custom: "also typed" }] }),
+    body: cursorBody([{ selected: ["Alpha", "Beta"], custom: "also typed" }]),
   });
-  expect(res.status).toBe(400);
-  expect(listPendingForTask("t-multi-custom")).toHaveLength(1);
-  const { answerCursorAsk } = await import("./interactions.ts");
-  answerCursorAsk(registered.id, { outcome: "cancelled" });
+  expect(res.status).toBe(200);
+  expect(await registered.answer).toEqual({
+    outcome: "skipped",
+    reason: 'Here are my answers: "Which?"="Alpha, Beta, also typed".',
+  });
 });
 
-test("an option plus leftover custom text keeps the option", async () => {
+test("an option plus a note is a skipped reply with `Option. Notes: note`, and the stored outcome is skipped", async () => {
   const { __testing, registerCursorAskQuestions } = await import("./interactions.ts");
+  const { db } = await import("./db.ts");
   __testing.reset();
   const registered = registerCursorAskQuestions({
     taskId: "t-custom-and-option",
@@ -220,13 +259,72 @@ test("an option plus leftover custom text keeps the option", async () => {
   const res = await fetch(url(`/ask-questions/${registered.id}/answer`), {
     method: "POST",
     headers: authHeaders(),
-    body: JSON.stringify({ answers: [{ selected: ["Beta"], custom: "leftover typed text" }] }),
+    body: cursorBody([{ selected: ["Beta"], custom: "leftover typed text" }]),
   });
   expect(res.status).toBe(200);
   expect(await pending).toEqual({
-    outcome: "answered",
-    answers: [{ questionId: "q1", selectedOptionIds: ["b"] }],
+    outcome: "skipped",
+    reason: 'Here are my answers: "Which?"="Beta. Notes: leftover typed text".',
   });
+  const row = db.query<{ outcome: string }, [string, string]>(
+    `SELECT outcome FROM cursor_asks WHERE task_id = ? AND tool_call_id = ?`,
+  ).get("t-custom-and-option", "call-custom-and-option");
+  expect(row?.outcome).toBe("skipped");
+});
+
+test("one custom answer on a two-question card still names both questions and both answers", async () => {
+  const { __testing, registerCursorAskQuestions } = await import("./interactions.ts");
+  __testing.reset();
+  const registered = registerCursorAskQuestions({
+    taskId: "t-two",
+    runId: "run-two",
+    toolCallId: "call-two",
+    delivery: "live",
+    questions: [
+      { id: "q1", prompt: "First?", options: [{ id: "a", label: "Alpha" }] },
+      { id: "q2", prompt: "Second?", options: [{ id: "b", label: "Beta" }] },
+    ],
+  });
+  const res = await fetch(url(`/ask-questions/${registered.id}/answer`), {
+    method: "POST",
+    headers: authHeaders(),
+    body: cursorBody([{ selected: ["Alpha"] }, { selected: [], custom: "my own" }]),
+  });
+  expect(res.status).toBe(200);
+  expect(await registered.answer).toEqual({
+    outcome: "skipped",
+    reason: 'Here are my answers: "First?"="Alpha", "Second?"="my own".',
+  });
+});
+
+test("blank text on a picked question is not a note: the reply is the plain answered one", async () => {
+  const { __testing, registerCursorAskQuestions } = await import("./interactions.ts");
+  __testing.reset();
+  const registered = registerCursorAskQuestions({
+    taskId: "t-blank", runId: "run-blank", toolCallId: "call-blank", delivery: "live",
+    questions: [{ id: "q1", prompt: "Which?", options: [{ id: "a", label: "Alpha" }] }],
+  });
+  const res = await fetch(url(`/ask-questions/${registered.id}/answer`), {
+    method: "POST", headers: authHeaders(), body: cursorBody([{ selected: ["Alpha"], custom: "   " }]),
+  });
+  expect(res.status).toBe(200);
+  expect(await registered.answer).toEqual({ outcome: "answered", answers: [{ questionId: "q1", selectedOptionIds: ["a"] }] });
+});
+
+test("text over the reply cap is a 400 and the card stays up", async () => {
+  const { __testing, registerCursorAskQuestions, listPendingForTask, answerCursorAsk } = await import("./interactions.ts");
+  __testing.reset();
+  const registered = registerCursorAskQuestions({
+    taskId: "t-long", runId: "run-long", toolCallId: "call-long", delivery: "live",
+    questions: [{ id: "q1", prompt: "Which?", options: [{ id: "a", label: "Alpha" }] }],
+  });
+  const res = await fetch(url(`/ask-questions/${registered.id}/answer`), {
+    method: "POST", headers: authHeaders(), body: cursorBody([{ selected: ["Alpha"], custom: "x".repeat(4097) }]),
+  });
+  expect(res.status).toBe(400);
+  expect((await res.json() as { error: string }).error).toContain("too long");
+  expect(listPendingForTask("t-long")).toHaveLength(1);
+  answerCursorAsk(registered.id, { outcome: "cancelled" });
 });
 
 test("restart follow-up submit sends the answer message without a live child", async () => {
@@ -269,7 +367,7 @@ test("restart follow-up submit sends the answer message without a live child", a
   expect(result?.data).toContain("Beta");
 });
 
-test("restart follow-up with an option and leftover custom text sends the option", async () => {
+test("restart follow-up with an option and a note sends the option and the note", async () => {
   const { __testing, registerCursorAskQuestions } = await import("./interactions.ts");
   const { db } = await import("./db.ts");
   __testing.reset();
@@ -293,13 +391,34 @@ test("restart follow-up with an option and leftover custom text sends the option
     body: JSON.stringify({ answers: [{ selected: ["Beta"], custom: "leftover typed text" }] }),
   });
   expect(res.status).toBe(200);
+  expect(((await res.json()) as { delivery?: string }).delivery).toBe("message");
+  const answer = 'Here are my answers: "Which option?"="Beta. Notes: leftover typed text".';
   const rows = db.query<{ data: string }, [string]>(
     `SELECT data FROM run_events WHERE data LIKE ?`,
   ).all("%Here are my answers%");
-  const sent = rows.map((row) => row.data).join("\n");
-  expect(sent).toContain("Which option?");
-  expect(sent).toContain("Beta");
-  expect(sent).not.toContain("leftover typed text");
+  expect(rows.some((row) => row.data === answer)).toBe(true);
+  const result = db.query<{ data: string }, [string, string]>(
+    `SELECT data FROM run_events WHERE run_id = ? AND stream = ?`,
+  ).get("run-restart-leftover", "tool_result");
+  expect(JSON.parse(result?.data ?? "{}").content).toBe(answer);
+});
+
+test("restart follow-up with a custom answer and no pick sends that answer", async () => {
+  const { __testing, registerCursorAskQuestions } = await import("./interactions.ts");
+  const { db } = await import("./db.ts");
+  __testing.reset();
+  await seedCursorTask("t-restart-custom", "run-restart-custom");
+  const registered = registerCursorAskQuestions({
+    taskId: "t-restart-custom", runId: "run-restart-custom", toolCallId: "call-restart-custom",
+    delivery: "restart-followup",
+    questions: [{ id: "q1", prompt: "Which option?", options: [{ id: "a", label: "Alpha" }] }],
+  });
+  const res = await fetch(url(`/ask-questions/${registered.id}/answer`), {
+    method: "POST", headers: authHeaders(), body: cursorBody([{ selected: [], custom: "neither" }]),
+  });
+  expect(res.status).toBe(200);
+  const rows = db.query<{ data: string }, [string]>(`SELECT data FROM run_events WHERE data LIKE ?`).all("%Here are my answers%");
+  expect(rows.some((row) => row.data === 'Here are my answers: "Which option?"="neither".')).toBe(true);
 });
 
 test("restart follow-up keeps the option id when two options share a label", async () => {
@@ -472,6 +591,29 @@ test("a restart follow-up whose send is refused stays open", async () => {
   expect(listOpenCursorAsks().some((row) => row.toolCallId === "call-restart-miss")).toBe(true);
 });
 
+test("a restart follow-up with a note whose send is refused stays open and writes nothing", async () => {
+  const { __testing, registerCursorAskQuestions, listPendingForTask } = await import("./interactions.ts");
+  const { db, listOpenCursorAsks } = await import("./db.ts");
+  __testing.reset();
+  const registered = registerCursorAskQuestions({
+    taskId: "t-restart-miss-note",
+    runId: "run-does-not-exist-note",
+    toolCallId: "call-restart-miss-note",
+    delivery: "restart-followup",
+    questions: [{ id: "q1", prompt: "Which?", options: [{ id: "a", label: "Alpha" }] }],
+  });
+  const res = await fetch(url(`/ask-questions/${registered.id}/answer`), {
+    method: "POST", headers: authHeaders(), body: cursorBody([{ selected: ["Alpha"], custom: "a note" }]),
+  });
+  expect(res.status).toBe(400);
+  expect(listPendingForTask("t-restart-miss-note")).toHaveLength(1);
+  expect(listOpenCursorAsks().some((row) => row.toolCallId === "call-restart-miss-note")).toBe(true);
+  const row = db.query<{ outcome: string | null }, [string]>(
+    `SELECT outcome FROM cursor_asks WHERE tool_call_id = ?`,
+  ).get("call-restart-miss-note");
+  expect(row?.outcome ?? null).toBeNull();
+});
+
 test("a second submit while the restart follow-up is in flight is 409", async () => {
   const { __testing, registerCursorAskQuestions } = await import("./interactions.ts");
   __testing.reset();
@@ -494,3 +636,6 @@ test("a second submit while the restart follow-up is in flight is 409", async ()
   const statuses = [first.status, second.status].sort();
   expect(statuses).toEqual([200, 409]);
 });
+
+// A `running` row left here is read by the files after this one (boot reconcile, the daemon's idle check).
+afterAll(() => dropNewTasks?.());

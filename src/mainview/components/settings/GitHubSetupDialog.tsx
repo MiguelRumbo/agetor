@@ -27,7 +27,7 @@ import { t } from "@/lib/i18n";
 const BITBUCKET_CREATE_STEPS: GuideStep[] = [
   {
     title: "Open id.atlassian.com → Security",
-    detail: "Sign in at id.atlassian.com, then choose \"Security\" in the left sidebar.",
+    detail: t("Sign in at id.atlassian.com, then choose \"Security\" in the left sidebar."),
   },
   {
     title: "Create an API token with scopes",
@@ -38,7 +38,7 @@ const BITBUCKET_CREATE_STEPS: GuideStep[] = [
   },
   {
     title: t("Copy the token"),
-    detail: "Click \"Create\" and copy the generated token — it's shown only once.",
+    detail: t("Click \"Create\" and copy the generated token — it's shown only once."),
   },
   {
     title: "Save it as email:api_token",
@@ -86,7 +86,7 @@ const GITLAB_CREATE_STEPS: GuideStep[] = [
   },
   {
     title: t("Name, expiration, and scope"),
-    detail: "Give the token a name and expiration, then select the \"api\" scope.",
+    detail: t("Give the token a name and expiration, then select the \"api\" scope."),
   },
   {
     title: "Create and save it in Agetor",

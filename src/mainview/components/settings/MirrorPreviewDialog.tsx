@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { previewSections } from "@/lib/stack-editor";
 import type { MirrorPreview } from "../../../shared/types.ts";
+import { t } from "@/lib/i18n";
 
 interface Props {
   preview: MirrorPreview | null;
@@ -64,8 +65,8 @@ export function MirrorPreviewDialog({ preview, saving, onCancel, onConfirm }: Pr
             ))}
           </div>
           <div className="mt-4 flex justify-end gap-2">
-            <Button variant="outline" onClick={onCancel} disabled={saving}>Cancel</Button>
-            <Button onClick={onConfirm} disabled={saving}>{saving ? "Saving…" : "Save and mirror"}</Button>
+            <Button variant="outline" onClick={onCancel} disabled={saving}>{t("Cancel")}</Button>
+            <Button onClick={onConfirm} disabled={saving}>{saving ? t("Saving…") : "Save and mirror"}</Button>
           </div>
         </div>
       )}

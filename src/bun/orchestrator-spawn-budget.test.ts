@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, afterAll } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,19 +16,17 @@ import { SPAWN_RESPONSE_BUDGET_MS } from "../shared/types.ts";
 //
 // Top-level: db.ts captures AGETOR_DATA_DIR at first import — a `beforeAll`
 // would race with whichever test file's import wins the module-cache race in
-// `bun test`'s single process (same convention as orchestrator.test.ts /
-// orchestrator-paste-withheld.test.ts). Drive claude through the in-process
-// fake driver (agents.ts) so no real tmux server / claude binary is needed —
-// the fake never installs claude-tmux `SessionState`, so any `sendInput`
+// `bun test`'s single process (same convention as orchestrator.test.ts). Drive claude through the in-process
+// fake driver (agents.ts) so no real claude binary is needed —
+// the fake never installs a live claude session, so any `sendInput`
 // after a task's run settles unambiguously routes through the dead/no-session
 // mint path (`spawnResumedSession`), which is exactly the surface under test.
 process.env.AGETOR_DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-spawn-budget-"));
 process.env.AGETOR_CLAUDE_DRIVER = "fake";
 process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
-process.env.AGETOR_TMUX_BIN = "/bin/echo"; // has-session / send-keys / kill-session probes all exit 0
 process.env.AGETOR_CLAUDE_ARGS = "";
 
-afterAll(() => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
   rmTestDataDir(process.env.AGETOR_DATA_DIR!);
 });
 
@@ -68,7 +71,7 @@ async function makeTask(title: string) {
  * 1 — Fast path (no delay): byte-identical to today's shape, no `pending` key
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("fast path: startTask with no spawn delay returns runId and no pending key", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fast path: startTask with no spawn delay returns runId and no pending key", async () => {
   delete process.env.AGETOR_FAKE_CLAUDE_SPAWN_DELAY_MS;
   const { startTask } = await import("./orchestrator.ts");
   const { tasks } = await import("./db.ts");
@@ -84,7 +87,7 @@ test("fast path: startTask with no spawn delay returns runId and no pending key"
   await waitFor(() => tasks.get(taskId)?.column === "review");
 });
 
-test("fast path: sendInput on a finished claude task (idle → resume) with no spawn delay returns delivered and no pending key", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fast path: sendInput on a finished claude task (idle → resume) with no spawn delay returns delivered and no pending key", async () => {
   delete process.env.AGETOR_FAKE_CLAUDE_SPAWN_DELAY_MS;
   const { startTask, sendInput } = await import("./orchestrator.ts");
   const { tasks } = await import("./db.ts");
@@ -97,7 +100,7 @@ test("fast path: sendInput on a finished claude task (idle → resume) with no s
   await waitFor(() => tasks.get(taskId)?.column === "review");
 
   // The task's run has settled and the fake driver never installed any
-  // claude-tmux SessionState, so this follow-up is the dead/no-session mint
+  // live claude session, so this follow-up is the dead/no-session mint
   // path — `sendClaudeTurn` → `spawnResumedSession`.
   const sent = await sendInput(firstRunId, "a follow-up message");
   expect(sent.delivered).toBe(true);
@@ -115,7 +118,7 @@ test("fast path: sendInput on a finished claude task (idle → resume) with no s
  *     settles normally afterward.
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("slow spawn: startTask responds within the budget with pending:true, and the run completes after settling", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("slow spawn: startTask responds within the budget with pending:true, and the run completes after settling", async () => {
   process.env.AGETOR_FAKE_CLAUDE_SPAWN_DELAY_MS = String(SLOW_SPAWN_DELAY_MS);
   try {
     const { startTask } = await import("./orchestrator.ts");
@@ -159,7 +162,7 @@ test("slow spawn: startTask responds within the budget with pending:true, and th
  *     is accepted once it settles.
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("slow spawn: startTask claim is held across the early return, and released once the spawn settles", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("slow spawn: startTask claim is held across the early return, and released once the spawn settles", async () => {
   process.env.AGETOR_FAKE_CLAUDE_SPAWN_DELAY_MS = String(SLOW_SPAWN_DELAY_MS);
   try {
     const { startTask } = await import("./orchestrator.ts");
@@ -202,7 +205,7 @@ test("slow spawn: startTask claim is held across the early return, and released 
  *     held across the early return, released + registered after settle.
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("slow spawn: sendInput (resume path) responds within the budget with pending:true, and the run completes after settling", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("slow spawn: sendInput (resume path) responds within the budget with pending:true, and the run completes after settling", async () => {
   delete process.env.AGETOR_FAKE_CLAUDE_SPAWN_DELAY_MS;
   const { startTask, sendInput } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
@@ -239,7 +242,7 @@ test("slow spawn: sendInput (resume path) responds within the budget with pendin
   }
 });
 
-test("slow spawn: a second sendInput during the pending window is rejected, and a later send registers after settle", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("slow spawn: a second sendInput during the pending window is rejected, and a later send registers after settle", async () => {
   delete process.env.AGETOR_FAKE_CLAUDE_SPAWN_DELAY_MS;
   const { startTask, sendInput, cancelRun } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
@@ -287,7 +290,7 @@ test("slow spawn: a second sendInput during the pending window is rejected, and 
  *     in flight must not leak a registered/running run and must not throw.
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("delete mid-spawn: deleting the task before a slow spawn settles leaves no running run and no exception", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("delete mid-spawn: deleting the task before a slow spawn settles leaves no running run and no exception", async () => {
   process.env.AGETOR_FAKE_CLAUDE_SPAWN_DELAY_MS = String(SLOW_SPAWN_DELAY_MS);
   try {
     const { startTask, deleteTask } = await import("./orchestrator.ts");
@@ -333,7 +336,7 @@ test("delete mid-spawn: deleting the task before a slow spawn settles leaves no 
  *     ends `cancelled`, the task returns to `ready`, nothing registers.
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("cancel mid-spawn: Stop during the pending window is honored once the spawn settles", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cancel mid-spawn: Stop during the pending window is honored once the spawn settles", async () => {
   process.env.AGETOR_FAKE_CLAUDE_SPAWN_DELAY_MS = String(SLOW_SPAWN_DELAY_MS);
   try {
     const { startTask, cancelRun } = await import("./orchestrator.ts");
@@ -370,7 +373,7 @@ test("cancel mid-spawn: Stop during the pending window is honored once the spawn
  *     Claude resume.
  * ────────────────────────────────────────────────────────────────────────── */
 
-test("force-archive during the first-turn spawn settles the task to ready", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("force-archive during the first-turn spawn settles the task to ready", async () => {
   process.env.AGETOR_FAKE_CLAUDE_SPAWN_DELAY_MS = String(SLOW_SPAWN_DELAY_MS);
   try {
     const { startTask, archiveTask, unarchiveTask, isAnyRunOfTaskLive, subscribeGlobal } = await import("./orchestrator.ts");
@@ -408,14 +411,14 @@ test("force-archive during the first-turn spawn settles the task to ready", asyn
       ).toBe(true);
       expect(sawCancelled).toBe(true);
       expect(sawReady).toBe(true);
-      expect(isAnyRunOfTaskLive(taskId)).toBe(false);
+      expect(await isAnyRunOfTaskLive(taskId)).toBe(false);
 
       const restored = await unarchiveTask(taskId);
       expect("error" in restored).toBe(false);
       expect(tasks.get(taskId)?.archivedAt).toBeNull();
       expect(tasks.get(taskId)?.column).toBe("ready");
       expect(runs.get(runId)?.status).toBe("cancelled");
-      expect(isAnyRunOfTaskLive(taskId)).toBe(false);
+      expect(await isAnyRunOfTaskLive(taskId)).toBe(false);
     } finally {
       unsub();
     }
@@ -424,7 +427,7 @@ test("force-archive during the first-turn spawn settles the task to ready", asyn
   }
 });
 
-test("force-archive during a Claude resume spawn settles the task to ready", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("force-archive during a Claude resume spawn settles the task to ready", async () => {
   delete process.env.AGETOR_FAKE_CLAUDE_SPAWN_DELAY_MS;
   const { startTask, sendInput, archiveTask, unarchiveTask, isAnyRunOfTaskLive, subscribeGlobal } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
@@ -467,14 +470,14 @@ test("force-archive during a Claude resume spawn settles the task to ready", asy
       ).toBe(true);
       expect(sawCancelled).toBe(true);
       expect(sawReady).toBe(true);
-      expect(isAnyRunOfTaskLive(taskId)).toBe(false);
+      expect(await isAnyRunOfTaskLive(taskId)).toBe(false);
 
       const restored = await unarchiveTask(taskId);
       expect("error" in restored).toBe(false);
       expect(tasks.get(taskId)?.archivedAt).toBeNull();
       expect(tasks.get(taskId)?.column).toBe("ready");
       expect(runs.get(runId)?.status).toBe("cancelled");
-      expect(isAnyRunOfTaskLive(taskId)).toBe(false);
+      expect(await isAnyRunOfTaskLive(taskId)).toBe(false);
     } finally {
       unsub();
     }

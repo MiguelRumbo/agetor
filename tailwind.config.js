@@ -68,11 +68,20 @@ export default {
         "success-solid": "hsl(var(--success-solid))",
         "danger-solid": "hsl(var(--danger-solid))",
         "warning-solid": "hsl(var(--warning-solid))",
+        "warning-solid-foreground": "hsl(var(--warning-solid-foreground))",
       },
       borderRadius: {
         lg: "var(--radius)",
         md: "calc(var(--radius) - 2px)",
         sm: "calc(var(--radius) - 4px)",
+      },
+      // Rem-based small sizes for new UI (docs/architecture/task-launch-ui.md):
+      // `text-2xs` = helper text, `text-3xs` = meta. They replace the px
+      // literals (`text-[11px]` / `text-[10px]`) so the font-size setting
+      // scales them.
+      fontSize: {
+        "2xs": ["0.6875rem", { lineHeight: "1rem" }],
+        "3xs": ["0.625rem", { lineHeight: "0.875rem" }],
       },
       fontFamily: {
         geist: ['"Geist Variable"', "ui-sans-serif", "system-ui", "sans-serif"],
@@ -98,8 +107,8 @@ export default {
         // selection ring for as long as the animation ran. The element pairs
         // this with `outline outline-2` so there's an outline to animate.
         "pipeline-pulse": {
-          "0%, 100%": { outlineColor: "hsl(var(--info) / 0.55)", outlineOffset: "0px" },
-          "50%":      { outlineColor: "hsl(var(--info) / 0)",    outlineOffset: "6px" },
+          "0%, 100%": { outlineColor: "hsl(var(--info) / 0.65)", outlineOffset: "2px" },
+          "50%":      { outlineColor: "hsl(var(--info) / 0.15)", outlineOffset: "2px" },
         },
         // Pipelines canvas: animated "marching ants" dash offset for an
         // in-flight edge (a step currently handing off to the next one).

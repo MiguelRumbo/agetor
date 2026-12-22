@@ -85,7 +85,7 @@ export function UpdateBanner({ snapshot, onChange }: Props) {
         {busy ? (
           <RefreshCw className="mr-1 size-3 animate-spin" />
         ) : null}
-        Restart now
+        {t("Restart now")}
       </Button>
       <button
         type="button"

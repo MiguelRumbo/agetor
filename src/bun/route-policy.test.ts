@@ -3,12 +3,15 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import { API_TOKEN, CLI_TOKEN } from "./api-config.ts";
+import { currentGitHelperAuthority } from "./core-spawn.ts";
 import {
+  PIPELINE_MCP_ROUTE,
   ROUTE_POLICY,
   applyRoutePolicy,
   callerOf,
   desktopOnlyResponse,
   resolveCaller,
+  tokenMatches,
   type ApiCaller,
   type HttpMethod,
   type PathParam,
@@ -181,8 +184,9 @@ describe("route coverage (server.ts ↔ ROUTE_POLICY)", () => {
     expect(pub).toEqual(["/health"]);
   });
 
-  it("every entry carries remote: none and conditional is only used on the test-only routes", () => {
-    for (const { policy } of policyEntries()) expect(policy.remote).toBe("none");
+  it("a remote policy only sits on an app+cli route, and conditional is only used on the test-only routes", () => {
+    // The exact set of remote routes and their levels is pinned in route-policy-remote.test.ts.
+    for (const { policy } of policyEntries()) if (policy.remote !== "none") expect(policy.callers).toBe("app+cli");
     const conditional = policyEntries().filter((e) => e.policy.conditional).map((e) => `${e.method} ${e.key}`);
     expect(conditional).toEqual(["POST /test/block-event-loop", "POST /test/drop-task-streams"]);
   });
@@ -195,7 +199,19 @@ describe("route coverage (server.ts ↔ ROUTE_POLICY)", () => {
 // Plan §3 "Desktop-only set" (D9, P7). Keep this list literal: it is the
 // reviewable statement of what the CLI token cannot reach.
 const DESKTOP_ONLY = [
-  "DELETE /notifications/:taskId",
+  "DELETE /dictation/models/:id",
+  "DELETE /dictation/models/:id/download",
+  "DELETE /dictation/transcribe/:requestId",
+  "GET /dictation",
+  "POST /dictation/detect",
+  "POST /dictation/models/:id/download",
+  "POST /dictation/open-mic-settings",
+  "POST /dictation/transcribe",
+  "POST /dictation/warm",
+  "POST /tasks/:id/draft/append",
+  "DELETE /tasks/:id/draft",
+  "PUT /tasks/:id/draft",
+  "PUT /dictation/settings",
   "DELETE /terminals/:id",
   "GET /files/preview",
   "GET /tasks/:id/diff/blob",
@@ -217,16 +233,17 @@ const DESKTOP_ONLY = [
   "POST /refs/pick",
   "POST /reveal-path",
   "POST /screenshots",
-  "POST /tasks/:id/open-tmux",
   "POST /tasks/:id/terminals",
   "POST /terminals/:id/ws-ticket",
   "POST /test/block-event-loop",
   "POST /test/drop-task-streams",
-  "POST /tmux-source",
   "POST /updates/apply",
   "POST /updates/check",
   "POST /window/focus",
   "POST /window/toggle-zoom",
+  "POST /window/minimize",
+  "POST /window/close",
+  "PUT /app/presence",
 ].sort();
 
 // Desktop-only routes whose handler answers 501 first when `native` is absent
@@ -240,7 +257,7 @@ const DESKTOP_ONLY = [
 // flag only changes the CLI token's answer, so the seam stays reachable for the
 // master.
 const HEADLESS_501 = [
-  "DELETE /notifications/:taskId",
+  "POST /dictation/open-mic-settings",
   "GET /updates/status",
   "POST /app/force-quit",
   "POST /background",
@@ -306,7 +323,10 @@ describe("harness-stack fix-round routes", () => {
       const entry = ROUTE_POLICY[key] as Record<string, RoutePolicy>;
       expect(Object.keys(entry).sort()).toEqual([...methods].sort());
       for (const m of methods) {
-        expect(entry[m]).toEqual(CLI_POLICY);
+        // switch-account POST is one of the five operate routes of the v1 remote set (grill D12); everything else here is CLI-only.
+        expect(entry[m]).toEqual(key === "/tasks/:id/switch-account" && m === "POST"
+          ? { ...CLI_POLICY, remote: { level: "operate", stepUp: "none", rate: "normal", since: 1 } }
+          : CLI_POLICY);
         expect(resolveCaller(req(`http://x${key}`, { token: CLI_TOKEN }), entry[m]!)).toBe("cli");
         expect(resolveCaller(req(`http://x${key}`, { token: API_TOKEN }), entry[m]!)).toBe("app");
         expect(resolveCaller(req(`http://x${key}`), entry[m]!)).toBeNull();
@@ -365,6 +385,7 @@ describe("harness-stack fix-round routes", () => {
       cors: () => ({}),
       gate: async () => null,
       notAvailableHeadless: () => new Response(null, { status: 501 }),
+      verifyStepToken: () => false,
     };
     expect(() => applyRoutePolicy(standIn(), opts)).not.toThrow();
     for (const { key } of NEW_ROUTES) {
@@ -381,6 +402,90 @@ describe("harness-stack fix-round routes", () => {
     const sibling = standIn();
     sibling["/harness-stacks/:id/restore"] = { POST: ok("x") };
     expect(() => applyRoutePolicy(sibling, opts)).toThrow(/route \/harness-stacks\/:id\/restore has no policy entry/);
+  });
+});
+
+// docs/plans/claude-mcp-plugins-parity.md §3.13. Literal on purpose: what an agent that reads the CLI token can reach.
+const CLAUDE_EXT: Record<string, string[]> = {
+  "/claude-ext/overview": ["GET"],
+  "/claude-ext/servers": ["GET", "POST"],
+  "/claude-ext/servers/:name": ["PUT", "DELETE"],
+  "/claude-ext/servers/:name/toggle": ["POST"],
+  "/claude-ext/servers/:name/reconnect": ["POST"],
+  "/claude-ext/servers/:name/sign-in": ["POST"],
+  "/claude-ext/servers/:name/sign-in/callback": ["POST"],
+  "/claude-ext/servers/:name/sign-in/cancel": ["POST"],
+  "/claude-ext/servers/:name/sign-out": ["POST"],
+  "/claude-ext/connectors": ["POST"],
+  "/claude-ext/census": ["GET", "POST", "PUT"],
+  "/claude-ext/project-servers/:name/approve": ["POST"],
+  "/claude-ext/project-servers/:name/reject": ["POST"],
+  "/claude-ext/asks/:id/answer": ["POST"],
+  "/claude-ext/plugins": ["GET"],
+  "/claude-ext/plugins/install": ["POST"],
+  "/claude-ext/plugins/:id": ["GET"],
+  "/claude-ext/plugins/:id/update": ["POST"],
+  "/claude-ext/plugins/:id/turn-on": ["POST"],
+  "/claude-ext/plugins/:id/turn-off": ["POST"],
+  "/claude-ext/plugins/:id/uninstall": ["POST"],
+  "/claude-ext/plugins/:id/options": ["GET", "PUT"],
+  "/claude-ext/marketplaces": ["POST"],
+  "/claude-ext/marketplaces/:name": ["DELETE"],
+  "/claude-ext/marketplaces/:name/update": ["POST"],
+  "/claude-ext/skills": ["GET", "POST"],
+  "/claude-ext/skills/reload": ["POST"],
+  "/claude-ext/skills/:name/state": ["PUT"],
+  "/claude-ext/skills/import/preview": ["POST"],
+  "/claude-ext/skills/import": ["POST"],
+  "/claude-ext/rules": ["GET", "POST"],
+  "/claude-ext/rules/remove": ["POST"],
+  "/claude-ext/folders": ["POST"],
+  "/claude-ext/folders/remove": ["POST"],
+  "/claude-ext/hooks": ["GET", "POST"],
+  "/claude-ext/hooks/update": ["POST"],
+  "/claude-ext/hooks/remove": ["POST"],
+  "/claude-ext/settings/undo": ["POST"],
+  "/claude-ext/account": ["GET"],
+  "/claude-ext/account/sign-in": ["POST"],
+  "/claude-ext/account/sign-in/code": ["POST"],
+  "/claude-ext/reload": ["POST"],
+  "/claude-ext/session/apply": ["POST"],
+  "/claude-ext/session/restart": ["POST"],
+  "/claude-ext/jobs/:id": ["GET"],
+};
+
+describe("Claude extensions routes", () => {
+  const routes = Object.entries(CLAUDE_EXT).flatMap(([key, methods]) => methods.map((method) => `${method} ${key}`)).sort();
+
+  it("server.ts and the table hold exactly the pinned keys and methods, each for the app and the CLI and never for a phone", () => {
+    const served = SERVER_ROUTES.filter((r) => r.key.startsWith("/claude-ext"));
+    expect(served.flatMap((r) => r.methods.map((m) => `${m} ${r.key}`)).sort()).toEqual(routes);
+    const entries = policyEntries().filter((e) => e.key.startsWith("/claude-ext"));
+    expect(entries.map((e) => `${e.method} ${e.key}`).sort()).toEqual(routes);
+    for (const { method, key, policy } of entries) {
+      const { pathParams: _gated, pathParamsExempt: _why, ...access } = policy;
+      expect(access, `${method} ${key}`).toEqual({ callers: "app+cli", remote: "none" });
+    }
+  });
+
+  it("the shared contract names the same routes", () => {
+    const shared = readFileSync(path.join(import.meta.dir, "../shared/claude-ext.ts"), "utf8");
+    const contract = shared.slice(shared.indexOf("export interface ClaudeExtRoutes {"), shared.indexOf("export type ClaudeExtRoute ="));
+    expect([...contract.matchAll(/^ {2}"([A-Z]+ \/claude-ext\/[^"]+)":/gm)].map((m) => m[1]!).sort()).toEqual(routes);
+  });
+
+  it("each key delegates to its own route name", () => {
+    for (const r of SERVER_ROUTES.filter((s) => s.key.startsWith("/claude-ext"))) {
+      for (const [method, text] of Object.entries(r.handlers)) expect(text.match(/"[A-Z]+ \/claude-ext[^"]*"/g), `${method} ${r.key}`).toEqual([`"${method} ${r.key}"`]);
+    }
+  });
+
+  it("an exemption says why, and no path segment ends in permission(s)", () => {
+    expect(policyFor("/claude-ext/project-servers/:name/approve", "POST")?.pathParamsExempt).toBe("compared with the chain as text, never opened");
+    expect(policyFor("/claude-ext/project-servers/:name/reject", "POST")?.pathParamsExempt).toBe("compared with the chain as text, never opened");
+    expect(policyFor("/claude-ext/marketplaces", "POST")?.pathParamsExempt).toContain("read only by the `claude` child");
+    for (const key of ["/claude-ext/folders", "/claude-ext/folders/remove"]) expect(policyFor(key, "POST")?.pathParamsExempt, key).toContain("stored as text");
+    for (const key of Object.keys(CLAUDE_EXT)) expect(key.split("/").filter((s) => /permissions?$/.test(s)), key).toEqual([]);
   });
 });
 
@@ -422,7 +527,6 @@ describe("desktop-only set", () => {
   it("D9's stay-CLI-scoped list is app+cli", () => {
     const cliRoutes: Array<[string, string]> = [
       ["POST", "/notifications"],
-      ["GET", "/tmux-source"],
       ["PATCH", "/harnesses/:id"],
       ["POST", "/harnesses"],
       ["DELETE", "/harnesses/:id"],
@@ -439,6 +543,10 @@ describe("desktop-only set", () => {
       ["POST", "/background/start"],
       ["GET", "/remote-access"],
       ["DELETE", "/remote-access"],
+      ["GET", "/remote-access/devices"],
+      ["DELETE", "/remote-access/devices"],
+      ["DELETE", "/remote-access/devices/:id"],
+      ["GET", "/remote-access/log"],
       ["GET", "/info"],
       ["GET", "/github/issue-thread"],
       ["POST", "/refs/resolve"],
@@ -465,7 +573,12 @@ describe("route vocabulary", () => {
   // family whose name may contain "remote-access", and only to READ or turn it
   // OFF. Turning it on is the native box's job, so no POST/PUT/PATCH may ever
   // sit under it (asserted below).
-  const REMOTE_ACCESS_ALLOWLIST: Record<string, string[]> = { "/remote-access": ["GET", "DELETE"] };
+  const REMOTE_ACCESS_ALLOWLIST: Record<string, string[]> = {
+    "/remote-access": ["GET", "DELETE"],
+    "/remote-access/devices": ["GET", "DELETE"],
+    "/remote-access/devices/:id": ["DELETE"],
+    "/remote-access/log": ["GET"],
+  };
 
   it("no path segment looks like pairing, devices or remote access, except the allowlisted read/off routes", () => {
     const bad: string[] = [];
@@ -478,16 +591,30 @@ describe("route vocabulary", () => {
     expect(bad).toEqual([]);
   });
 
-  it("the remote-access allowlist is exactly GET and DELETE on /remote-access (no way to turn it on over HTTP)", () => {
-    expect(Object.keys(REMOTE_ACCESS_ALLOWLIST)).toEqual(["/remote-access"]);
-    const entry = ROUTE_POLICY["/remote-access"];
-    expect(entry).toBeDefined();
-    expect(Object.keys(entry as Record<string, unknown>).sort()).toEqual(["DELETE", "GET"]);
-    // No other key may carry a remote segment either.
-    const remoteKeys = Object.keys(ROUTE_POLICY).filter((k) =>
-      k.split("/").some((seg) => /^(remote|remote-access)$/i.test(seg)),
+  it("D19: under /remote-access only GET (read) and DELETE (revoke, off) exist; no POST, PUT or PATCH, so nothing pairs, turns it on or raises a level over HTTP", () => {
+    expect(Object.keys(REMOTE_ACCESS_ALLOWLIST).sort()).toEqual(["/remote-access", "/remote-access/devices", "/remote-access/devices/:id", "/remote-access/log"]);
+    for (const [key, methods] of Object.entries(REMOTE_ACCESS_ALLOWLIST)) {
+      const entry = ROUTE_POLICY[key];
+      expect(entry, key).toBeDefined();
+      expect(Object.keys(entry as Record<string, unknown>).sort(), key).toEqual([...methods].sort());
+    }
+    // No method that writes may sit under /remote-access, whatever its depth.
+    const writes = Object.entries(ROUTE_POLICY).flatMap(([key, entry]) =>
+      key === "/remote-access" || key.startsWith("/remote-access/")
+        ? Object.keys(entry as Record<string, unknown>).filter((m) => ["POST", "PUT", "PATCH"].includes(m)).map((m) => `${m} ${key}`)
+        : [],
     );
-    expect(remoteKeys).toEqual(["/remote-access"]);
+    expect(writes).toEqual([]);
+    // No other key may carry a remote segment either.
+    const remoteKeys = Object.keys(ROUTE_POLICY).filter((k) => k.split("/").some((seg) => /^(remote|remote-access)$/i.test(seg)));
+    expect(remoteKeys.sort()).toEqual(Object.keys(REMOTE_ACCESS_ALLOWLIST).sort());
+  });
+
+  it("the presence report is not a pairing route: its name passes the vocabulary rule", () => {
+    for (const key of ["/app/presence"]) {
+      expect(ROUTE_POLICY[key], key).toBeDefined();
+      for (const segment of key.split("/").filter(Boolean)) expect(BANNED_SEGMENT.test(segment), `${key} (${segment})`).toBe(false);
+    }
   });
 
   it("no route is named for permissions, except the allowlisted read-only ones", () => {
@@ -579,6 +706,8 @@ function matchRouteKey(route: string): string | undefined {
       const h = have[i]!;
       const w = want[i]!;
       if (h === w) score += 2;
+      // `GET /claude-ext/plugins/:p` is `/plugins/:id`, not the literal sibling `/plugins/install`.
+      else if (h.startsWith(":") && w.startsWith(":")) score += 1;
       else if (h.startsWith(":") || w.startsWith(":")) score += 0;
       else {
         ok = false;
@@ -639,6 +768,10 @@ describe("routes the CLI (and the daemon handoff) call", () => {
       "POST /background/start",
       "GET /remote-access",
       "DELETE /remote-access",
+      "GET /remote-access/devices",
+      "DELETE /remote-access/devices",
+      "DELETE /remote-access/devices/:id",
+      "GET /remote-access/log", // trailing ${qs}
       // `agetor` repository removal (AgetorClient.removeTaskRepository).
       "DELETE /tasks/:id/repositories/:name",
     ]) {
@@ -759,8 +892,10 @@ describe("path-valued fields (D24)", () => {
       "GET /agent-discovery: query.workdir(exists)",
       "GET /files/index: query.dir(exists)",
       "GET /projects/branches: query.path(exists)",
+      "GET /tasks/:id/files/preview: query.path(exists)",
       "PATCH /harnesses/:id: body.home(nearest-ancestor), body.bin(exists)",
       "PATCH /tasks/:id: body.workdir(exists)",
+      "POST /claude-ext/skills/import/preview: body.path(exists)",
       "POST /harnesses: body.home(nearest-ancestor), body.bin(exists)",
       "POST /projects: body.path(exists)",
       "POST /projects/clone: body.dest(nearest-ancestor)",
@@ -788,6 +923,11 @@ describe("path-valued fields (D24)", () => {
     expect(exempt).toEqual([
       "DELETE /projects",
       "GET /projects/settings",
+      "POST /claude-ext/folders",
+      "POST /claude-ext/folders/remove",
+      "POST /claude-ext/marketplaces",
+      "POST /claude-ext/project-servers/:name/approve",
+      "POST /claude-ext/project-servers/:name/reject",
       "POST /claude-sessions/import",
       "POST /opencode-sessions/import",
       "POST /refs/resolve",
@@ -973,6 +1113,23 @@ describe("applyRoutePolicy: request handling", () => {
 
   it("callerOf is null for a request the walker never saw", () => {
     expect(callerOf(req("http://x/both", { token: CLI_TOKEN }))).toBeNull();
+  });
+
+  it("gives Git-helper authority only to app handlers, across awaits, and never outside a request", async () => {
+    const routes = {
+      "/probe": async (_r: Request) => {
+        await Promise.resolve();
+        return Response.json({ authority: currentGitHelperAuthority() });
+      },
+    };
+    const policy: Record<string, RoutePolicy> = { "/probe": { callers: "app+cli", remote: "none" } };
+    const w = applyRoutePolicy(routes, makeOpts({ policy })) as { "/probe": FakeHandler };
+    expect(currentGitHelperAuthority()).toBe(false);
+    const app = await call(w["/probe"], req("http://x/probe", { token: API_TOKEN }));
+    expect(app.status).toBe(200);
+    expect(await app.json()).toEqual({ authority: true });
+    expect(await (await call(w["/probe"], req("http://x/probe", { token: CLI_TOKEN }))).json()).toEqual({ authority: false });
+    expect(currentGitHelperAuthority()).toBe(false);
   });
 
   it("403 desktop-only for the CLI token on a desktop-only route; the master passes", async () => {
@@ -1224,6 +1381,7 @@ describe("applyRoutePolicy: the real table", () => {
       cors: () => ({}),
       gate: async () => null,
       notAvailableHeadless: () => new Response(null, { status: 501 }),
+      verifyStepToken: () => false,
     });
     expect(Object.keys(wrapped)).toEqual(Object.keys(standIn));
     for (const [key, entry] of Object.entries(ROUTE_POLICY)) {
@@ -1245,6 +1403,7 @@ describe("applyRoutePolicy: the real table", () => {
         cors: () => ({}),
         gate: async () => null,
         notAvailableHeadless: () => new Response(null, { status: 501 }),
+        verifyStepToken: () => false,
       });
     const onApp = mk(false);
     const onHeadless = mk(true);
@@ -1262,10 +1421,232 @@ describe("applyRoutePolicy: the real table", () => {
   });
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// (h) the `step` caller kind: one token, one step, one route
+// ─────────────────────────────────────────────────────────────────────────────
+
+const STEP_POLICY: RoutePolicy = { callers: "step", remote: "none" };
+const STEP_TABLE: typeof FAKE_TABLE = {
+  ...FAKE_TABLE,
+  [PIPELINE_MCP_ROUTE]: { POST: STEP_POLICY, GET: STEP_POLICY, DELETE: STEP_POLICY },
+};
+/** A stand-in for `verifyStepToken`: the token of step `x` is `token-of-x`. */
+const stepToken = (id: string) => `token-of-${id}`;
+const stepRoutes = () => ({
+  ...fakeRoutes(),
+  [PIPELINE_MCP_ROUTE]: { POST: ok("mcp-post"), GET: ok("mcp-get"), DELETE: ok("mcp-delete") },
+});
+
+/** A request as Bun hands it to a `:stepTaskId` route: with `params` filled. */
+function stepReq(stepTaskId: string | null, init: RequestInit & { token?: string } = {}, query = ""): Request {
+  const r = req(`http://x/mcp/pipeline/${stepTaskId ?? ""}${query}`, { method: "POST", ...init });
+  if (stepTaskId !== null) Object.assign(r, { params: { stepTaskId } });
+  return r;
+}
+
+describe("tokenMatches", () => {
+  const expected = Buffer.from("abcdef");
+
+  it("is true for the same bytes only: not a prefix, an extension, a same-length other, or nothing", () => {
+    expect(tokenMatches("abcdef", expected)).toBe(true);
+    for (const wrong of ["abcde", "abcdefg", "abcdeg", "", null, undefined]) {
+      expect(tokenMatches(wrong, expected), String(wrong)).toBe(false);
+    }
+  });
+});
+
+describe("applyRoutePolicy: the step caller kind", () => {
+  const asked: Array<[string, string]> = [];
+  const wrap = (verify: (id: string, presented: string) => boolean = (id, t) => t === stepToken(id)) => {
+    asked.length = 0;
+    return applyRoutePolicy(stepRoutes(), makeOpts({
+      policy: STEP_TABLE,
+      verifyStepToken: (id, t) => {
+        asked.push([id, t]);
+        return verify(id, t);
+      },
+    }));
+  };
+  const mcp = (w: ReturnType<typeof wrap>) => w[PIPELINE_MCP_ROUTE];
+
+  it("runs the handler for the step's own token, with callerOf = step, on every method", async () => {
+    const w = wrap();
+    for (const method of ["POST", "GET", "DELETE"] as const) {
+      const res = await call(mcp(w)[method], stepReq("a", { method, token: stepToken("a") }));
+      expect(res.status, method).toBe(200);
+      expect((await res.json()).caller, method).toBe("step");
+    }
+  });
+
+  it("verifies against the id in the path: another step's token is 401", async () => {
+    const w = wrap();
+    const res = await call(mcp(w).POST, stepReq("b", { token: stepToken("a") }));
+    expect(res.status).toBe(401);
+    expect(res.headers.get("x-cors")).toBe("1");
+    expect(await res.json()).toEqual({ error: "unauthorized" });
+    expect(asked).toEqual([["b", stepToken("a")]]);
+  });
+
+  it("401s the master and the CLI token without asking the verifier, even one that would accept them", async () => {
+    const w = wrap(() => true);
+    for (const token of [API_TOKEN, CLI_TOKEN]) {
+      expect((await call(mcp(w).POST, stepReq("a", { token }))).status).toBe(401);
+    }
+    expect(asked).toEqual([]);
+    // Positive control: the same route and verifier let another token in.
+    expect((await call(mcp(w).POST, stepReq("a", { token: "other" }))).status).toBe(200);
+  });
+
+  it("401s no credential, another scheme, a query token and a request with no step id", async () => {
+    const w = wrap(() => true);
+    const refused = [
+      stepReq("a"),
+      stepReq("a", { headers: { authorization: `Basic ${stepToken("a")}` } }),
+      stepReq("a", { headers: { authorization: "Bearer " } }),
+      stepReq("a", {}, `?token=${stepToken("a")}`),
+      stepReq("a", {}, `?token=${CLI_TOKEN}`),
+      stepReq(null, { token: stepToken("a") }),
+    ];
+    for (const r of refused) expect((await call(mcp(w).POST, r)).status, r.url).toBe(401);
+    expect(asked).toEqual([]);
+  });
+
+  it("a step token opens no other route of the table: 401 everywhere, and the public route gives it no caller", async () => {
+    const w = wrap();
+    const token = stepToken("a");
+    const others: Array<[string, unknown, string]> = [
+      ["GET /both", w["/both"].GET, "GET"],
+      ["POST /both", w["/both"].POST, "POST"],
+      ["POST /desk", w["/desk"].POST, "POST"],
+      ["POST /desk501", w["/desk501"].POST, "POST"],
+      ["/stream", w["/stream"], "GET"],
+      ["GET /files", w["/files"].GET, "GET"],
+      ["POST /files", w["/files"].POST, "POST"],
+    ];
+    for (const [label, handler, method] of others) {
+      const r = req(`http://x/p?token=${token}`, { method, token });
+      Object.assign(r, { params: { stepTaskId: "a" } });
+      expect((await call(handler, r)).status, label).toBe(401);
+    }
+    expect((await (await call(w["/open"], req("http://x/open", { token }))).json()).caller).toBeNull();
+    expect(asked).toEqual([]);
+  });
+
+  it("resolveCaller never yields a caller for a step token", () => {
+    for (const policy of [APP_POLICY, CLI_POLICY, SSE_POLICY, STEP_POLICY]) {
+      expect(resolveCaller(req("http://x/a", { token: stepToken("a") }), policy)).toBeNull();
+    }
+  });
+
+  it("startup: a remote policy on a step route throws", () => {
+    const bad: RoutePolicy = { callers: "step", remote: { level: "observe", stepUp: "none", rate: "normal", since: 1 } };
+    expect(() => applyRoutePolicy(stepRoutes(), makeOpts({
+      policy: { ...STEP_TABLE, [PIPELINE_MCP_ROUTE]: { POST: bad, GET: STEP_POLICY, DELETE: STEP_POLICY } },
+      verifyStepToken: () => false,
+    }))).toThrow(`POST ${PIPELINE_MCP_ROUTE} has a remote policy but is not an app+cli route`);
+  });
+
+  it("startup: a step policy on any other route throws", () => {
+    for (const [key, routes] of [["/stream", ok("s")], ["/tasks/:stepTaskId", { POST: ok("t") }]] as const) {
+      const entry = typeof routes === "function" ? STEP_POLICY : { POST: STEP_POLICY };
+      expect(() => applyRoutePolicy({ [key]: routes }, makeOpts({ policy: { [key]: entry }, verifyStepToken: () => true })), key)
+        .toThrow(`only ${PIPELINE_MCP_ROUTE} may take a step token`);
+    }
+  });
+
+  it("startup: a step route with no verifier throws", () => {
+    expect(() => applyRoutePolicy(stepRoutes(), makeOpts({ policy: STEP_TABLE }))).toThrow("no verifyStepToken was given");
+  });
+
+  it("startup: a step route can't carry a field the step branch would ignore", () => {
+    const extras: Array<Partial<RoutePolicy>> = [
+      { headless501: true },
+      { legacyQueryToken: true },
+      { pathParams: [{ in: "body", name: "path", mode: "exists" }] },
+      { pathParamsExempt: "no path in this request at all" },
+    ];
+    for (const extra of extras) {
+      expect(() => applyRoutePolicy(stepRoutes(), makeOpts({
+        policy: { ...STEP_TABLE, [PIPELINE_MCP_ROUTE]: { POST: { ...STEP_POLICY, ...extra }, GET: STEP_POLICY, DELETE: STEP_POLICY } },
+        verifyStepToken: () => false,
+      }))).toThrow(`a step route can't set ${Object.keys(extra)[0]}`);
+    }
+  });
+});
+
+describe("the step caller kind in the real table", () => {
+  const stepKeys = (table: Record<string, unknown>) =>
+    Object.entries(table)
+      .filter(([, entry]) => {
+        const e = entry as RoutePolicy | Record<string, RoutePolicy>;
+        const each = typeof (e as RoutePolicy).callers === "string" ? [e as RoutePolicy] : Object.values(e as Record<string, RoutePolicy>);
+        return each.some((p) => p.callers === "step");
+      })
+      .map(([key]) => key);
+
+  it(`only ${PIPELINE_MCP_ROUTE} may declare it`, () => {
+    // Positive control: the filter does see a step policy, flat or per-method.
+    expect(stepKeys({ "/rogue": STEP_POLICY, "/mixed": { GET: CLI_POLICY, POST: STEP_POLICY }, "/fine": CLI_POLICY }))
+      .toEqual(["/rogue", "/mixed"]);
+    expect(stepKeys(ROUTE_POLICY).filter((k) => k !== PIPELINE_MCP_ROUTE)).toEqual([]);
+  });
+
+  it(`the real ${PIPELINE_MCP_ROUTE} entry takes only the step token on POST, GET and DELETE, never from a phone`, () => {
+    const step = { callers: "step", remote: "none" };
+    expect(ROUTE_POLICY[PIPELINE_MCP_ROUTE]).toEqual({ POST: step, GET: step, DELETE: step } as never);
+    expect(SERVER_ROUTES.find((r) => r.key === PIPELINE_MCP_ROUTE)?.methods.sort()).toEqual(["DELETE", "GET", "POST"]);
+  });
+
+  it("no other route of the real table lets a step token in, whatever the verifier says", async () => {
+    const standIn: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(ROUTE_POLICY)) {
+      if (typeof (entry as RoutePolicy).callers === "string") standIn[key] = ok(key);
+      else standIn[key] = Object.fromEntries(Object.keys(entry).map((m) => [m, ok(`${m} ${key}`)]));
+    }
+    const wrapped = applyRoutePolicy(standIn, {
+      headless: false,
+      cors: () => ({}),
+      gate: async () => null,
+      notAvailableHeadless: () => new Response(null, { status: 501 }),
+      verifyStepToken: () => true,
+    });
+    let checked = 0;
+    for (const { method, key, policy } of policyEntries()) {
+      if (policy.callers === "public" || policy.callers === "step") continue;
+      const verb = method === "ALL" ? "GET" : method;
+      const value = wrapped[key];
+      const handler = method === "ALL" ? value : (value as Record<string, unknown>)[method];
+      const r = req(`http://x${key.replace(/:\w+/g, "abc")}?token=a-step-token`, { method: verb, token: "a-step-token" });
+      Object.assign(r, { params: { stepTaskId: "abc", id: "abc" } });
+      expect((await call(handler, r)).status, `${method} ${key}`).toBe(401);
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(150);
+  });
+});
+
 // A CLI token may not smuggle the master through anything: sanity on the two
 // constants the table's compares are built from.
 describe("tokens", () => {
   it("the two tokens differ", () => {
     expect(CLI_TOKEN).not.toBe(API_TOKEN);
+  });
+});
+
+describe("the background-task routes of an agent host (T42)", () => {
+  it("list and stop one subagent or command: app and CLI, never a phone", () => {
+    const list = ROUTE_POLICY["/tasks/:id/background-tasks"] as Record<string, RoutePolicy>;
+    const stop = ROUTE_POLICY["/tasks/:id/background-tasks/:bgId/stop"] as Record<string, RoutePolicy>;
+    expect(Object.keys(list)).toEqual(["GET"]);
+    expect(Object.keys(stop)).toEqual(["POST"]);
+    expect(list.GET!.callers).toBe("app+cli");
+    expect(stop.POST!.callers).toBe("app+cli");
+    expect(list.GET!.remote ?? "none").toBe("none");
+    expect(stop.POST!.remote ?? "none").toBe("none");
+  });
+
+  it("server.ts serves exactly those methods on both routes", () => {
+    expect(SERVER_ROUTES.find((r) => r.key === "/tasks/:id/background-tasks")?.methods).toEqual(["GET"]);
+    expect(SERVER_ROUTES.find((r) => r.key === "/tasks/:id/background-tasks/:bgId/stop")?.methods).toEqual(["POST"]);
   });
 });

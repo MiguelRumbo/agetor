@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { History, Pencil, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { Harness, HarnessStack, HarnessStackKind } from "../../../shared/types.ts";
+import { t } from "@/lib/i18n";
 
 export const STACK_KIND_LABEL: Record<HarnessStackKind, string> = {
   "claude-code": "Claude Code",
@@ -37,10 +38,10 @@ export function HarnessStackCard({ stack, members, deleting, onHistory, onEdit, 
             onClick={() => onHistory(stack.id)}
             aria-label={`History of stack ${stack.label}`}
           >
-            <History className="mr-1 size-3.5" /> History
+            <History className="mr-1 size-3.5" />{" "}{t("History")}
           </Button>
           <Button size="sm" variant="ghost" onClick={() => onEdit(stack.id)} aria-label={`Edit stack ${stack.label}`}>
-            <Pencil className="mr-1 size-3.5" /> Edit
+            <Pencil className="mr-1 size-3.5" />{" "}{t("Edit")}
           </Button>
           <Button
             size="icon"

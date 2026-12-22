@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 // Harness account stack store (T03): CRUD, blockers, warnings, cooldown and
 // task resolution. Restores harness + stack state afterwards.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
@@ -21,7 +26,7 @@ const homes: string[] = [];
 // evidence check would count for the whole file, then restore it.
 const ambientAuth = new Map<string, string | undefined>();
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   const { isHarnessAuthEnvKey } = await import("../shared/harness-mirror.ts");
   for (const key of Object.keys(process.env)) {
     if (isHarnessAuthEnvKey(key)) {
@@ -45,7 +50,7 @@ beforeAll(async () => {
   }
 });
 
-afterAll(() => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
   restore();
   for (const [key, value] of ambientAuth) {
     if (value === undefined) delete process.env[key];
@@ -57,17 +62,17 @@ function input(members: string[], extra: Partial<{ label: string; mirrorMode: "f
   return { label: extra.label ?? "train", kind: "claude-code" as const, members, mirrorMode: extra.mirrorMode };
 }
 
-describe("harnessStacks", () => {
-  test("create/list/get keeps order and rejects a second membership", () => {
-    const stack = stacks.harnessStacks.create(input(["stack-a", "stack-b"]));
+describe.skipIf(AGETOR_WINDOWS_SKIP)("harnessStacks", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("create/list/get keeps order and rejects a second membership", async () => {
+    const stack = await stacks.harnessStacks.create(input(["stack-a", "stack-b"]));
     expect(stack.members.map((m) => m.harnessId)).toEqual(["stack-a", "stack-b"]);
-    expect(stacks.harnessStacks.list().some((s) => s.id === stack.id)).toBe(true);
-    expect(() => stacks.harnessStacks.create(input(["stack-b", "stack-c"]))).toThrow();
-    stacks.harnessStacks.delete(stack.id);
-    expect(stacks.harnessStacks.get(stack.id)).toBeNull();
+    expect((await stacks.harnessStacks.list()).some((s) => s.id === stack.id)).toBe(true);
+    await expect(stacks.harnessStacks.create(input(["stack-b", "stack-c"]))).rejects.toThrow();
+    await stacks.harnessStacks.delete(stack.id);
+    expect(await stacks.harnessStacks.get(stack.id)).toBeNull();
   });
 
-  test("runtime reads skip member warnings; list and create/update compute them (C6)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("runtime reads skip member warnings; list and create/update compute them (C6)", async () => {
     // The hot path (`get`/`getByMember`/`resolveForTask`, read on every swap,
     // retry, start and send) must not run install probes, login evidence (a
     // keychain lookup on macOS) or the catalog.
@@ -79,7 +84,7 @@ describe("harnessStacks", () => {
         return false;
       },
     });
-    const created = stacks.harnessStacks.create(input(["stack-a", "stack-b"]));
+    const created = await stacks.harnessStacks.create(input(["stack-a", "stack-b"]));
     try {
       expect(created.warnings.map((w) => w.code)).toContain("full-mirror-hooks");
       expect(created.warnings.map((w) => w.code)).toContain("member-logged-out");
@@ -93,69 +98,69 @@ describe("harnessStacks", () => {
         services.push(service);
         return false;
       } });
-      expect(stacks.harnessStacks.get(created.id)!.warnings).toEqual([]);
-      expect(stacks.harnessStacks.getByMember("stack-b")!.warnings).toEqual([]);
-      expect(stacks.harnessStacks.resolveForTask({ id: "t", agent: "stack-a", harnessState: null } as never)!.stack.warnings)
+      expect((await stacks.harnessStacks.get(created.id))!.warnings).toEqual([]);
+      expect((await stacks.harnessStacks.getByMember("stack-b"))!.warnings).toEqual([]);
+      expect((await stacks.harnessStacks.resolveForTask({ id: "t", agent: "stack-a", harnessState: null } as never))!.stack.warnings)
         .toEqual([]);
       expect(services).toEqual([]);
 
-      const listed = stacks.harnessStacks.list().find((s) => s.id === created.id)!;
+      const listed = (await stacks.harnessStacks.list()).find((s) => s.id === created.id)!;
       expect(listed.warnings.map((w) => w.code)).toContain("member-logged-out");
       expect(services.length).toBeGreaterThan(0);
-      expect(stacks.harnessStacks.get(created.id, { warnings: true })!.warnings.map((w) => w.code))
+      expect((await stacks.harnessStacks.get(created.id, { warnings: true }))!.warnings.map((w) => w.code))
         .toContain("full-mirror-hooks");
 
-      const updated = stacks.harnessStacks.update(created.id, { mirrorMode: "safe" });
+      const updated = await stacks.harnessStacks.update(created.id, { mirrorMode: "safe" });
       expect(updated.warnings.map((w) => w.code)).not.toContain("full-mirror-hooks");
       expect(updated.warnings.map((w) => w.code)).toContain("member-logged-out");
     } finally {
-      stacks.harnessStacks.delete(created.id);
+      await stacks.harnessStacks.delete(created.id);
       stacks.setLoginEvidenceDepsForTests(null);
     }
   });
 
-  test("validateMemberRoot refuses an edit that aliases another member's root (C9)", () => {
-    const stack = stacks.harnessStacks.create(input(["stack-a", "stack-b"]));
+  test.skipIf(AGETOR_WINDOWS_SKIP)("validateMemberRoot refuses an edit that aliases another member's root (C9)", async () => {
+    const stack = await stacks.harnessStacks.create(input(["stack-a", "stack-b"]));
     try {
       // Not a member of any stack: nothing to check.
-      expect(stacks.harnessStacks.validateMemberRoot("stack-c", { kind: "claude-code", home: homes[0]!, env: {} }))
+      expect(await stacks.harnessStacks.validateMemberRoot("stack-c", { kind: "claude-code", home: homes[0]!, env: {} }))
         .toBeNull();
       // A fresh, distinct root is fine.
       const fresh = mkdtempSync(path.join(tmpdir(), "agetor-member-root-"));
-      expect(stacks.harnessStacks.validateMemberRoot("stack-b", { kind: "claude-code", home: fresh, env: {} }))
+      expect(await stacks.harnessStacks.validateMemberRoot("stack-b", { kind: "claude-code", home: fresh, env: {} }))
         .toBeNull();
       // Its own current root is fine (it is not compared with itself).
-      expect(stacks.harnessStacks.validateMemberRoot("stack-b", { kind: "claude-code", home: homes[1]!, env: {} }))
+      expect(await stacks.harnessStacks.validateMemberRoot("stack-b", { kind: "claude-code", home: homes[1]!, env: {} }))
         .toBeNull();
       // The primary's root, directly, through a symlink, or via the env map.
-      expect(stacks.harnessStacks.validateMemberRoot("stack-b", { kind: "claude-code", home: homes[0]!, env: {} }))
+      expect(await stacks.harnessStacks.validateMemberRoot("stack-b", { kind: "claude-code", home: homes[0]!, env: {} }))
         .toContain("stack-a");
       const link = path.join(mkdtempSync(path.join(tmpdir(), "agetor-member-link-")), "alias");
       symlinkSync(homes[0]!, link);
-      expect(stacks.harnessStacks.validateMemberRoot("stack-b", { kind: "claude-code", home: link, env: {} }))
+      expect(await stacks.harnessStacks.validateMemberRoot("stack-b", { kind: "claude-code", home: link, env: {} }))
         .toContain("share its config directory");
-      expect(stacks.harnessStacks.validateMemberRoot("stack-b", {
+      expect(await stacks.harnessStacks.validateMemberRoot("stack-b", {
         kind: "claude-code",
         home: fresh,
         env: { CLAUDE_CONFIG_DIR: homes[0]! },
       })).toContain("stack-a");
       // A kind change would leave the stack's kind.
-      expect(stacks.harnessStacks.validateMemberRoot("stack-b", { kind: "codex", home: fresh, env: {} }))
+      expect(await stacks.harnessStacks.validateMemberRoot("stack-b", { kind: "codex", home: fresh, env: {} }))
         .toContain("remove it from the stack");
     } finally {
-      stacks.harnessStacks.delete(stack.id);
+      await stacks.harnessStacks.delete(stack.id);
     }
   });
 
-  test("update reorders and can remove a member", () => {
-    const stack = stacks.harnessStacks.create(input(["stack-a", "stack-b", "stack-c"]));
-    const reordered = stacks.harnessStacks.update(stack.id, { members: ["stack-c", "stack-a"] });
+  test.skipIf(AGETOR_WINDOWS_SKIP)("update reorders and can remove a member", async () => {
+    const stack = await stacks.harnessStacks.create(input(["stack-a", "stack-b", "stack-c"]));
+    const reordered = await stacks.harnessStacks.update(stack.id, { members: ["stack-c", "stack-a"] });
     expect(reordered.members.map((m) => m.harnessId)).toEqual(["stack-c", "stack-a"]);
-    expect(stacks.harnessStacks.getByMember("stack-b")).toBeNull();
-    stacks.harnessStacks.delete(stack.id);
+    expect(await stacks.harnessStacks.getByMember("stack-b")).toBeNull();
+    await stacks.harnessStacks.delete(stack.id);
   });
 
-  test("blockers: mixed kinds, unknown account, duplicate, same home", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("blockers: mixed kinds, unknown account, duplicate, same home", async () => {
     dbm.harnesses.insert({
       id: "codex-x",
       kind: "codex",
@@ -163,13 +168,13 @@ describe("harnessStacks", () => {
       home: mkdtempSync(path.join(tmpdir(), "agetor-codex-x-")),
       env: {},
     } as never);
-    const mixed = stacks.validateInput({ ...input([]), members: ["stack-a", "codex-x"] });
+    const mixed = await stacks.validateInput({ ...input([]), members: ["stack-a", "codex-x"] });
     expect(mixed.blockers.map((b) => b.code)).toContain("mixed-kinds");
 
-    const unknown = stacks.validateInput(input(["stack-a", "ghost"]));
+    const unknown = await stacks.validateInput(input(["stack-a", "ghost"]));
     expect(unknown.blockers.map((b) => b.code)).toContain("unknown-harness");
 
-    const dup = stacks.validateInput(input(["stack-a", "stack-a"]));
+    const dup = await stacks.validateInput(input(["stack-a", "stack-a"]));
     expect(dup.blockers.map((b) => b.code)).toContain("duplicate-member");
 
     // Two DIFFERENT aliases pointing at the same real directory are not
@@ -182,74 +187,74 @@ describe("harnessStacks", () => {
       home: homes[0]!,
       env: {},
     } as never);
-    const sameHome = stacks.validateInput(input(["stack-a", "stack-a-copy"])).blockers.map((b) => b.code);
+    const sameHome = (await stacks.validateInput(input(["stack-a", "stack-a-copy"]))).blockers.map((b) => b.code);
     expect(sameHome).toContain("same-home");
     expect(sameHome).not.toContain("duplicate-member");
   });
 
-  test("warnings: one member, >10 members, full mirror hooks", () => {
-    const one = stacks.validateInput(input(["stack-a"]));
+  test.skipIf(AGETOR_WINDOWS_SKIP)("warnings: one member, >10 members, full mirror hooks", async () => {
+    const one = await stacks.validateInput(input(["stack-a"]));
     expect(one.blockers).toEqual([]);
     expect(one.warnings.map((w) => w.code)).toContain("too-few-members");
     expect(one.warnings.map((w) => w.code)).toContain("full-mirror-hooks");
-    const safe = stacks.validateInput({ ...input(["stack-a"]), mirrorMode: "safe" });
+    const safe = await stacks.validateInput({ ...input(["stack-a"]), mirrorMode: "safe" });
     expect(safe.warnings.map((w) => w.code)).not.toContain("full-mirror-hooks");
   });
 
-  test("clearLimitState accountWideOnly leaves per-model rows", () => {
-    stacks.harnessStacks.clearLimitState("stack-a");
+  test.skipIf(AGETOR_WINDOWS_SKIP)("clearLimitState accountWideOnly leaves per-model rows", async () => {
+    await stacks.harnessStacks.clearLimitState("stack-a");
     const base = { reason: "quota" as const, resetAtMs: Date.now() + 60_000, message: "m", source: "claude-api-error" as const };
-    stacks.harnessStacks.setLimitState("stack-a", base);
-    stacks.harnessStacks.setLimitState("stack-a", { ...base, model: "m1" });
-    stacks.harnessStacks.clearLimitState("stack-a", { accountWideOnly: true });
-    const left = stacks.harnessStacks.listLimitStates().filter((l) => l.harnessId === "stack-a");
+    await stacks.harnessStacks.setLimitState("stack-a", base);
+    await stacks.harnessStacks.setLimitState("stack-a", { ...base, model: "m1" });
+    await stacks.harnessStacks.clearLimitState("stack-a", { accountWideOnly: true });
+    const left = (await stacks.harnessStacks.listLimitStates()).filter((l) => l.harnessId === "stack-a");
     expect(left.map((l) => l.model)).toEqual(["m1"]);
-    stacks.harnessStacks.clearLimitState("stack-a");
+    await stacks.harnessStacks.clearLimitState("stack-a");
   });
 
-  test("cooldown upsert, isCooling, prune and clear", () => {
-    stacks.harnessStacks.clearLimitState("stack-a");
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cooldown upsert, isCooling, prune and clear", async () => {
+    await stacks.harnessStacks.clearLimitState("stack-a");
     const now = 1_000_000;
-    stacks.harnessStacks.setLimitState("stack-a", {
+    await stacks.harnessStacks.setLimitState("stack-a", {
       reason: "quota",
       resetAtMs: now + 60_000,
       message: "usage limit",
       source: "claude-pane",
     }, now);
-    expect(stacks.harnessStacks.isCooling("stack-a", now + 1000)?.reason).toBe("quota");
-    expect(stacks.harnessStacks.isCooling("stack-a", now + 60_001)).toBeNull();
+    expect((await stacks.harnessStacks.isCooling("stack-a", now + 1000))?.reason).toBe("quota");
+    expect(await stacks.harnessStacks.isCooling("stack-a", now + 60_001)).toBeNull();
     // Reads filter expired rows out of the payload but never DELETE: the row
     // stays until the boot sweep or the next write prunes it.
-    expect(stacks.harnessStacks.listLimitStates(now + 1000).map((s) => s.harnessId)).toContain("stack-a");
-    expect(stacks.harnessStacks.listLimitStates(now + 60_001)).toEqual([]);
-    expect(stacks.harnessStacks.getLimitState("stack-a", { now: now + 1000 })).not.toBeNull();
-    stacks.harnessStacks.setLimitState("stack-b", {
+    expect((await stacks.harnessStacks.listLimitStates(now + 1000)).map((s) => s.harnessId)).toContain("stack-a");
+    expect(await stacks.harnessStacks.listLimitStates(now + 60_001)).toEqual([]);
+    expect(await stacks.harnessStacks.getLimitState("stack-a", { now: now + 1000 })).not.toBeNull();
+    await stacks.harnessStacks.setLimitState("stack-b", {
       reason: "quota",
       resetAtMs: now + 120_000,
       message: "usage limit",
       source: "claude-pane",
     }, now + 60_001);
-    expect(stacks.harnessStacks.getLimitState("stack-a")).toBeNull();
-    stacks.harnessStacks.clearLimitState("stack-b");
-    stacks.harnessStacks.pruneExpired(now + 60_001);
-    expect(stacks.harnessStacks.getLimitState("stack-a")).toBeNull();
+    expect(await stacks.harnessStacks.getLimitState("stack-a")).toBeNull();
+    await stacks.harnessStacks.clearLimitState("stack-b");
+    await stacks.harnessStacks.pruneExpired(now + 60_001);
+    expect(await stacks.harnessStacks.getLimitState("stack-a")).toBeNull();
 
-    stacks.harnessStacks.setLimitState("stack-a", {
+    await stacks.harnessStacks.setLimitState("stack-a", {
       reason: "rate_limit",
       resetAtMs: null,
       message: "429",
       source: "claude-api-error",
     }, now);
-    const state = stacks.harnessStacks.getLimitState("stack-a", { now })!;
+    const state = (await stacks.harnessStacks.getLimitState("stack-a", { now }))!;
     expect(state.exhaustedUntilMs).toBe(now + stacks.HARNESS_RATE_LIMIT_COOLDOWN_MS);
-    stacks.harnessStacks.clearLimitState("stack-a");
-    expect(stacks.harnessStacks.getLimitState("stack-a")).toBeNull();
+    await stacks.harnessStacks.clearLimitState("stack-a");
+    expect(await stacks.harnessStacks.getLimitState("stack-a")).toBeNull();
   });
 
-  test("a fallback cooldown never shortens a later provider reset", () => {
-    stacks.harnessStacks.clearLimitState("stack-a");
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a fallback cooldown never shortens a later provider reset", async () => {
+    await stacks.harnessStacks.clearLimitState("stack-a");
     const now = 2_000_000;
-    stacks.harnessStacks.setLimitState("stack-a", {
+    await stacks.harnessStacks.setLimitState("stack-a", {
       reason: "quota",
       resetAtMs: now + 3 * 60 * 60_000,
       message: "usage limit",
@@ -257,34 +262,34 @@ describe("harnessStacks", () => {
     }, now);
     // A later rate limit with no reset time would otherwise fall back to 60s
     // and free the account long before the provider reset.
-    stacks.harnessStacks.setLimitState("stack-a", {
+    await stacks.harnessStacks.setLimitState("stack-a", {
       reason: "rate_limit",
       resetAtMs: null,
       message: "429",
       source: "claude-api-error",
     }, now + 1000);
-    expect(stacks.harnessStacks.getLimitState("stack-a", { now: now + 1000 })!.exhaustedUntilMs)
+    expect((await stacks.harnessStacks.getLimitState("stack-a", { now: now + 1000 }))!.exhaustedUntilMs)
       .toBe(now + 3 * 60 * 60_000);
     // A provider reset is authoritative even when it is earlier than the
     // stored fallback.
-    stacks.harnessStacks.clearLimitState("stack-a");
-    stacks.harnessStacks.setLimitState("stack-a", {
+    await stacks.harnessStacks.clearLimitState("stack-a");
+    await stacks.harnessStacks.setLimitState("stack-a", {
       reason: "rate_limit",
       resetAtMs: null,
       message: "429",
       source: "claude-api-error",
     }, now);
-    stacks.harnessStacks.setLimitState("stack-a", {
+    await stacks.harnessStacks.setLimitState("stack-a", {
       reason: "quota",
       resetAtMs: now + 30_000,
       message: "usage limit",
       source: "claude-pane",
     }, now);
-    expect(stacks.harnessStacks.getLimitState("stack-a", { now: now + 1000 })!.exhaustedUntilMs).toBe(now + 30_000);
-    stacks.harnessStacks.clearLimitState("stack-a");
+    expect((await stacks.harnessStacks.getLimitState("stack-a", { now: now + 1000 }))!.exhaustedUntilMs).toBe(now + 30_000);
+    await stacks.harnessStacks.clearLimitState("stack-a");
   });
 
-  test("home-less built-ins resolve the process-level config overrides", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("home-less built-ins resolve the process-level config overrides", () => {
     const prevClaude = process.env.CLAUDE_CONFIG_DIR;
     const prevCodex = process.env.CODEX_HOME;
     process.env.CLAUDE_CONFIG_DIR = "/tmp/agetor-test-claude-env";
@@ -306,9 +311,9 @@ describe("harnessStacks", () => {
     }
   });
 
-  test("resolveForTask follows the current membership and falls back to the recorded stack", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("resolveForTask follows the current membership and falls back to the recorded stack", async () => {
     const taskId = randomUUID();
-    const stack = stacks.harnessStacks.create(input(["stack-a", "stack-b"]));
+    const stack = await stacks.harnessStacks.create(input(["stack-a", "stack-b"]));
     dbm.tasks.insert({
       id: taskId,
       title: "resolve",
@@ -339,7 +344,7 @@ describe("harnessStacks", () => {
       archivedAt: null,
     } as never);
     const task = dbm.tasks.get(taskId)!;
-    expect(stacks.harnessStacks.resolveForTask(task)?.current).toBe("stack-a");
+    expect((await stacks.harnessStacks.resolveForTask(task))?.current).toBe("stack-a");
     dbm.tasks.setHarnessState(taskId, {
       stackId: stack.id,
       position: 0,
@@ -348,33 +353,33 @@ describe("harnessStacks", () => {
       allExhausted: null,
       lastMove: null,
     });
-    expect(stacks.harnessStacks.resolveForTask(dbm.tasks.get(taskId)!)?.stack.id).toBe(stack.id);
+    expect((await stacks.harnessStacks.resolveForTask(dbm.tasks.get(taskId)!))?.stack.id).toBe(stack.id);
 
     // The account is edited into a DIFFERENT stack while the recorded state
     // still names the old one. The current membership must win: failover (and
     // the next manual Run) follows the account, never the stale train.
-    const other = stacks.harnessStacks.create({ ...input(["stack-c"]), label: "other" });
-    stacks.harnessStacks.update(stack.id, { members: ["stack-b"] });
-    stacks.harnessStacks.update(other.id, { members: ["stack-c", "stack-a"] });
-    const moved = stacks.harnessStacks.resolveForTask(dbm.tasks.get(taskId)!)!;
+    const other = await stacks.harnessStacks.create({ ...input(["stack-c"]), label: "other" });
+    await stacks.harnessStacks.update(stack.id, { members: ["stack-b"] });
+    await stacks.harnessStacks.update(other.id, { members: ["stack-c", "stack-a"] });
+    const moved = (await stacks.harnessStacks.resolveForTask(dbm.tasks.get(taskId)!))!;
     expect(moved.stack.id).toBe(other.id);
     expect(moved.position).toBe(1);
     expect(moved.orphaned).toBe(false);
 
     // Removed from every stack mid-flight: the recorded stack still resolves
     // (orphaned) so nothing silently starts fresh on the next turn.
-    stacks.harnessStacks.update(other.id, { members: ["stack-c"] });
-    const orphaned = stacks.harnessStacks.resolveForTask(dbm.tasks.get(taskId)!);
+    await stacks.harnessStacks.update(other.id, { members: ["stack-c"] });
+    const orphaned = await stacks.harnessStacks.resolveForTask(dbm.tasks.get(taskId)!);
     expect(orphaned?.orphaned).toBe(true);
     expect(orphaned?.stack.id).toBe(stack.id);
 
-    stacks.harnessStacks.delete(other.id);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(other.id);
+    await stacks.harnessStacks.delete(stack.id);
     expect(dbm.tasks.get(taskId)?.harnessState).toBeNull();
     dbm.tasks.delete(taskId);
   });
 
-  test("deleting a stack member re-packs the surviving ranks (R13-M1)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("deleting a stack member re-packs the surviving ranks (R13-M1)", async () => {
     // Deleting a member account used to drop its row through the (since
     // removed, migration 085) FK cascade and leave a gap in the stored
     // position (0, 2). The swap divider then rendered an impossible "3/2" and
@@ -392,12 +397,12 @@ describe("harnessStacks", () => {
         env: {},
       } as never);
     }
-    const stack = stacks.harnessStacks.create(input(ids));
+    const stack = await stacks.harnessStacks.create(input(ids));
     expect(stack.members.map((m) => m.position)).toEqual([0, 1, 2]);
 
     // Delete the PRIMARY through the harness row (`harnesses.delete`).
     dbm.harnesses.delete("ren-a");
-    const after = stacks.harnessStacks.get(stack.id)!;
+    const after = (await stacks.harnessStacks.get(stack.id))!;
     expect(after.members.map((m) => m.harnessId)).toEqual(["ren-b", "ren-c"]);
     expect(after.members.map((m) => m.position)).toEqual([0, 1]);
     // The stored ranks are re-packed too, not merely hidden by the reader.
@@ -442,7 +447,7 @@ describe("harnessStacks", () => {
       updatedAt: Date.now(),
       archivedAt: null,
     } as never);
-    const resolved = stacks.harnessStacks.resolveForTask(dbm.tasks.get(taskId)!)!;
+    const resolved = (await stacks.harnessStacks.resolveForTask(dbm.tasks.get(taskId)!))!;
     expect(resolved.position).toBe(1);
     expect(resolved.stack.members.length).toBe(2);
     expect(resolved.position + 1).toBeLessThanOrEqual(resolved.stack.members.length);
@@ -453,15 +458,15 @@ describe("harnessStacks", () => {
       `UPDATE harness_stack_members SET position = 2 WHERE stack_id = ? AND harness_id = ?`,
       [stack.id, "ren-c"],
     );
-    expect(stacks.harnessStacks.get(stack.id)!.members.map((m) => m.position)).toEqual([0, 1]);
+    expect((await stacks.harnessStacks.get(stack.id))!.members.map((m) => m.position)).toEqual([0, 1]);
 
     dbm.tasks.delete(taskId);
-    stacks.harnessStacks.delete(stack.id);
+    await stacks.harnessStacks.delete(stack.id);
     dbm.harnesses.delete("ren-b");
     dbm.harnesses.delete("ren-c");
   });
 
-  test("effective homes are the CLI config roots", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("effective homes are the CLI config roots", () => {
     const claude = dbm.harnesses.getByIdOrKind("stack-a")!;
     expect(stacks.effectiveHome(claude)).toBe(claude.home!);
     expect(stacks.claudeConfigDirFor(claude)).toBe(claude.home!);
@@ -469,7 +474,7 @@ describe("harnessStacks", () => {
     expect(stacks.effectiveHome(builtin)).toContain(".claude");
   });
 
-  test("effective homes honor the harness env map's CLAUDE_CONFIG_DIR / CODEX_HOME", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("effective homes honor the harness env map's CLAUDE_CONFIG_DIR / CODEX_HOME", async () => {
     // `harnessEnv` layers the env map over the home-derived value, so the CLI
     // really reads the override. The resolver must agree, or the mirror and a
     // session transfer target the wrong directory (a swap then blocks on
@@ -519,14 +524,14 @@ describe("harnessStacks", () => {
       home: mkdtempSync(path.join(tmpdir(), "agetor-env-claude-home2-")),
       env: { CLAUDE_CONFIG_DIR: overrideDir },
     } as never);
-    const clash = stacks.validateInput(input(["env-claude-override", "env-claude-same-root"]));
+    const clash = await stacks.validateInput(input(["env-claude-override", "env-claude-same-root"]));
     expect(clash.blockers.map((b) => b.code)).toContain("same-home");
   }, 15_000);
 });
 
 // Login evidence is what decides whether a stack may Run or fail over to an
 // account at all, so every supported auth shape needs a case (R15-M1).
-describe("loginEvidence", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("loginEvidence", () => {
   const cleared = [
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_SECURESTORAGE_CONFIG_DIR",
@@ -578,7 +583,7 @@ describe("loginEvidence", () => {
     return home;
   }
 
-  test("Claude: credentials file, settings.json env, helper and env map all count", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("Claude: credentials file, settings.json env, helper and env map all count", () => {
     const creds = claudeHome({ ".credentials.json": "{}" });
     expect(stacks.loginEvidence({ kind: "claude-code", home: creds, env: {} } as never)).toBe(true);
 
@@ -598,13 +603,13 @@ describe("loginEvidence", () => {
     ).toBe(true);
   });
 
-  test("Claude: a symlinked credentials file is login evidence, not a logout (R17-S2)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("Claude: a symlinked credentials file is login evidence, not a logout (R17-S2)", () => {
     const home = claudeHome({ "dotfiles/creds.json": "{}" });
     symlinkSync(path.join(home, "dotfiles", "creds.json"), path.join(home, ".credentials.json"));
     expect(stacks.loginEvidence({ kind: "claude-code", home, env: {} } as never)).toBe(true);
   });
 
-  test("Claude: a Bedrock/Vertex/custom-provider setup fails open, a bare home is logged out", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("Claude: a Bedrock/Vertex/custom-provider setup fails open, a bare home is logged out", () => {
     const bedrock = claudeHome({
       "settings.json": JSON.stringify({ env: { CLAUDE_CODE_USE_BEDROCK: "1" } }),
     });
@@ -643,7 +648,7 @@ describe("loginEvidence", () => {
     expect(stacks.loginEvidence({ kind: "claude-code", home: null, env: {} } as never)).toBeNull();
   });
 
-  test("Claude: a process-level cloud/gateway selector fails open (review M1)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("Claude: a process-level cloud/gateway selector fails open (review M1)", () => {
     const bare = claudeHome();
     const saved = new Map<string, string | undefined>();
     const set = (key: string, value: string) => {
@@ -675,7 +680,7 @@ describe("loginEvidence", () => {
     }
   });
 
-  test("Codex: auth.json, env key, and a custom provider fails open", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("Codex: auth.json, env key, and a custom provider fails open", () => {
     const authHome = mkdtempSync(path.join(tmpdir(), "agetor-login-codex-"));
     mkdirSync(path.join(authHome, ".codex"), { recursive: true });
     writeFileSync(path.join(authHome, ".codex", "auth.json"), "{}");
@@ -698,7 +703,7 @@ describe("loginEvidence", () => {
     expect(stacks.loginEvidence({ kind: "codex", home: bareHome, env: {} } as never)).toBe(false);
   });
 
-  test("Codex: a symlinked auth.json is login evidence (R17-S2)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("Codex: a symlinked auth.json is login evidence (R17-S2)", () => {
     const home = mkdtempSync(path.join(tmpdir(), "agetor-login-codex-link-"));
     mkdirSync(path.join(home, ".codex"), { recursive: true });
     writeFileSync(path.join(home, ".codex", "auth-real.json"), "{}");
@@ -706,7 +711,7 @@ describe("loginEvidence", () => {
     expect(stacks.loginEvidence({ kind: "codex", home, env: {} } as never)).toBe(true);
   });
 
-  test("Codex: a process selector or an uninspectable config.toml fails open (review M1 + nit)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("Codex: a process selector or an uninspectable config.toml fails open (review M1 + nit)", () => {
     const saved = new Map<string, string | undefined>();
     const set = (key: string, value: string) => {
       saved.set(key, process.env[key]);
@@ -735,7 +740,7 @@ describe("loginEvidence", () => {
   // Review B1: on macOS, Claude Code keeps a CLAUDE_CONFIG_DIR account's
   // OAuth login in the keychain and writes no `.credentials.json`. Every real
   // backup account looked logged out, so failover skipped all of them.
-  describe("macOS keychain login (B1)", () => {
+  describe.skipIf(AGETOR_WINDOWS_SKIP)("macOS keychain login (B1)", () => {
     // Restore the defaults (N10b). Under `bun test` the default probe answers
     // "no item" without touching the real keychain, as the outer fixture did.
     afterAll(() => stacks.setLoginEvidenceDepsForTests(null));
@@ -749,7 +754,7 @@ describe("loginEvidence", () => {
       return { services, probe };
     }
 
-    test("darwin + pinned dir + no credentials file: the keychain item decides", () => {
+    test.skipIf(AGETOR_WINDOWS_SKIP)("darwin + pinned dir + no credentials file: the keychain item decides", () => {
       const home = claudeHome();
       const expected = `Claude Code-credentials-${createHash("sha256").update(home).digest("hex").slice(0, 8)}`;
 
@@ -769,7 +774,7 @@ describe("loginEvidence", () => {
       expect(stacks.loginEvidence({ kind: "claude-code", home, env: {} } as never)).toBeNull();
     });
 
-    test("the env map's CLAUDE_CONFIG_DIR is the hashed value, as given", () => {
+    test.skipIf(AGETOR_WINDOWS_SKIP)("the env map's CLAUDE_CONFIG_DIR is the hashed value, as given", () => {
       const home = claudeHome();
       const pinned = claudeHome();
       const rec = probeRecording(true);
@@ -780,7 +785,7 @@ describe("loginEvidence", () => {
       ]);
     });
 
-    test("a credentials file still wins without a lookup", () => {
+    test.skipIf(AGETOR_WINDOWS_SKIP)("a credentials file still wins without a lookup", () => {
       const home = claudeHome({ ".credentials.json": "{}" });
       const rec = probeRecording(false);
       stacks.setLoginEvidenceDepsForTests({ platform: "darwin", keychainProbe: rec.probe });
@@ -788,7 +793,7 @@ describe("loginEvidence", () => {
       expect(rec.services).toEqual([]);
     });
 
-    test("non-darwin is unchanged: no file means logged out, no lookup", () => {
+    test.skipIf(AGETOR_WINDOWS_SKIP)("non-darwin is unchanged: no file means logged out, no lookup", () => {
       const home = claudeHome();
       const rec = probeRecording(true);
       stacks.setLoginEvidenceDepsForTests({ platform: "linux", keychainProbe: rec.probe });
@@ -796,14 +801,14 @@ describe("loginEvidence", () => {
       expect(rec.services).toEqual([]);
     });
 
-    test("the built-in account (no config dir) stays unknown without a lookup", () => {
+    test.skipIf(AGETOR_WINDOWS_SKIP)("the built-in account (no config dir) stays unknown without a lookup", () => {
       const rec = probeRecording(false);
       stacks.setLoginEvidenceDepsForTests({ platform: "darwin", keychainProbe: rec.probe });
       expect(stacks.loginEvidence({ kind: "claude-code", home: null, env: {} } as never)).toBeNull();
       expect(rec.services).toEqual([]);
     });
 
-    test("the lookup is cached per service", () => {
+    test.skipIf(AGETOR_WINDOWS_SKIP)("the lookup is cached per service", () => {
       const home = claudeHome();
       const rec = probeRecording(true);
       stacks.setLoginEvidenceDepsForTests({ platform: "darwin", keychainProbe: rec.probe });
@@ -812,7 +817,7 @@ describe("loginEvidence", () => {
       expect(rec.services.length).toBe(1);
     });
 
-    test("an async lookup never blocks: unknown until it lands, one lookup per service (R-S10)", async () => {
+    test.skipIf(AGETOR_WINDOWS_SKIP)("an async lookup never blocks: unknown until it lands, one lookup per service (R-S10)", async () => {
       const home = claudeHome();
       const calls: string[] = [];
       let release!: (value: boolean | null) => void;
@@ -836,7 +841,7 @@ describe("loginEvidence", () => {
       expect(calls).toHaveLength(1);
     });
 
-    test("a stale answer is served while one background refresh runs (R-S10)", async () => {
+    test.skipIf(AGETOR_WINDOWS_SKIP)("a stale answer is served while one background refresh runs (R-S10)", async () => {
       const home = claudeHome();
       let answer: boolean | null = true;
       let calls = 0;
@@ -868,7 +873,7 @@ describe("loginEvidence", () => {
       }
     });
 
-    test("the real lookup: existence-only argv and the exit-code mapping, through an injected runner (R-S10)", async () => {
+    test.skipIf(AGETOR_WINDOWS_SKIP)("the real lookup: existence-only argv and the exit-code mapping, through an injected runner (R-S10)", async () => {
       const home = claudeHome();
       const service = `Claude Code-credentials-${createHash("sha256").update(home).digest("hex").slice(0, 8)}`;
       const runs: Array<{ argv: string[]; timeoutMs: number }> = [];
@@ -894,14 +899,14 @@ describe("loginEvidence", () => {
       expect(await stacks.securityItemExists(service, async () => { throw new Error("spawn failed"); })).toBeNull();
     });
 
-    test("the real runner reports exit codes and maps a timeout to null (R-S10)", async () => {
+    test.skipIf(AGETOR_WINDOWS_SKIP)("the real runner reports exit codes and maps a timeout to null (R-S10)", async () => {
       expect(await stacks.runSecurity(["/bin/sh", "-c", "exit 44"], 2_000)).toBe(44);
       expect(await stacks.runSecurity(["/bin/sh", "-c", "exit 0"], 2_000)).toBe(0);
       expect(await stacks.runSecurity(["/bin/sh", "-c", "sleep 5"], 100)).toBeNull();
       expect(await stacks.runSecurity(["/nonexistent/agetor-security-probe"], 2_000)).toBeNull();
     });
 
-    test("service name: sha256 of the dir string exactly (trailing slash and secure-storage override)", () => {
+    test.skipIf(AGETOR_WINDOWS_SKIP)("service name: sha256 of the dir string exactly (trailing slash and secure-storage override)", () => {
       expect(stacks.claudeKeychainServiceFor({ home: null }, "/Users/alice/.agetor/harnesses/claude-backup"))
         .toBe("Claude Code-credentials-111767e8");
       expect(stacks.claudeKeychainServiceFor({ home: null }, "/Users/alice/.agetor/harnesses/claude-backup/"))
@@ -916,7 +921,7 @@ describe("loginEvidence", () => {
     });
   });
 
-  test("Codex: a keyring/auto credential store with no auth.json is unknown, not logged out (S19)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("Codex: a keyring/auto credential store with no auth.json is unknown, not logged out (S19)", () => {
     for (const store of ["keyring", "auto"]) {
       const home = mkdtempSync(path.join(tmpdir(), "agetor-login-codex-keyring-"));
       mkdirSync(path.join(home, ".codex"), { recursive: true });
@@ -929,22 +934,22 @@ describe("loginEvidence", () => {
     expect(stacks.loginEvidence({ kind: "codex", home: fileStore, env: {} } as never)).toBe(false);
   });
 
-  test("Codex: an env-map HOME with no CODEX_HOME reads <HOME>/.codex (S17)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("Codex: an env-map HOME with no CODEX_HOME reads <HOME>/.codex (S17)", () => {
     const realHome = mkdtempSync(path.join(tmpdir(), "agetor-login-codex-envhome-"));
     mkdirSync(path.join(realHome, ".codex"), { recursive: true });
     writeFileSync(path.join(realHome, ".codex", "auth.json"), "{}");
     expect(stacks.loginEvidence({ kind: "codex", home: null, env: { HOME: realHome } } as never)).toBe(true);
   });
 
-  test("a process-level cloud credential warns on stack creation (R15-S2)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a process-level cloud credential warns on stack creation (R15-S2)", async () => {
     const previous = process.env.AWS_SECRET_ACCESS_KEY;
     const selector = process.env.CLAUDE_CODE_USE_BEDROCK;
     process.env.AWS_SECRET_ACCESS_KEY = "aws-secret";
     try {
       // No selector: the AWS key is not Claude's, so no warning.
-      expect(stacks.validateInput(input(["stack-a", "stack-b"])).warnings.some((w) => w.code === "process-provider-key")).toBe(false);
+      expect((await stacks.validateInput(input(["stack-a", "stack-b"]))).warnings.some((w) => w.code === "process-provider-key")).toBe(false);
       process.env.CLAUDE_CODE_USE_BEDROCK = "1";
-      const warnings = stacks.validateInput(input(["stack-a", "stack-b"])).warnings;
+      const warnings = (await stacks.validateInput(input(["stack-a", "stack-b"]))).warnings;
       const warning = warnings.find((w) => w.code === "process-provider-key");
       expect(warning?.message).toContain("AWS_SECRET_ACCESS_KEY");
     } finally {
@@ -957,7 +962,7 @@ describe("loginEvidence", () => {
     const github = process.env.GITHUB_TOKEN;
     process.env.GITHUB_TOKEN = "gh-token";
     try {
-      const warnings = stacks.validateInput(input(["stack-a", "stack-b"])).warnings;
+      const warnings = (await stacks.validateInput(input(["stack-a", "stack-b"]))).warnings;
       expect(warnings.some((w) => w.code === "process-provider-key")).toBe(false);
     } finally {
       if (github === undefined) delete process.env.GITHUB_TOKEN;
@@ -966,7 +971,7 @@ describe("loginEvidence", () => {
   });
 });
 
-describe("per-model cooldowns, conditional clear and optimistic edits (087)", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("per-model cooldowns, conditional clear and optimistic edits (087)", () => {
   const sig = (model: string | null, resetAtMs: number) => ({
     reason: "quota" as const,
     resetAtMs,
@@ -975,62 +980,62 @@ describe("per-model cooldowns, conditional clear and optimistic edits (087)", ()
     model,
   });
 
-  test("a model row only cools tasks on that model; the later-expiring of account and model wins", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a model row only cools tasks on that model; the later-expiring of account and model wins", async () => {
     const hs = stacks.harnessStacks;
-    hs.clearLimitState("stack-a");
+    await hs.clearLimitState("stack-a");
     const now = 5_000_000;
-    hs.setLimitState("stack-a", sig("m1", now + 10_000), now);
-    expect(hs.isCooling("stack-a", now + 1, "m1")?.model).toBe("m1");
-    expect(hs.isCooling("stack-a", now + 1, "m2")).toBeNull();
-    expect(hs.isCooling("stack-a", now + 1)).toBeNull();
-    hs.setLimitState("stack-a", sig(null, now + 50_000), now);
-    expect(hs.getLimitState("stack-a", { model: "m1", now: now + 1 })?.exhaustedUntilMs).toBe(now + 50_000);
-    expect(hs.getLimitState("stack-a", { model: "m1", now: now + 1 })?.model).toBeNull();
-    expect(hs.listLimitStates(now + 1).map((s) => s.model).sort()).toEqual([null, "m1"].sort());
+    await hs.setLimitState("stack-a", sig("m1", now + 10_000), now);
+    expect((await hs.isCooling("stack-a", now + 1, "m1"))?.model).toBe("m1");
+    expect(await hs.isCooling("stack-a", now + 1, "m2")).toBeNull();
+    expect(await hs.isCooling("stack-a", now + 1)).toBeNull();
+    await hs.setLimitState("stack-a", sig(null, now + 50_000), now);
+    expect((await hs.getLimitState("stack-a", { model: "m1", now: now + 1 }))?.exhaustedUntilMs).toBe(now + 50_000);
+    expect((await hs.getLimitState("stack-a", { model: "m1", now: now + 1 }))?.model).toBeNull();
+    expect((await hs.listLimitStates(now + 1)).map((s) => s.model).sort()).toEqual([null, "m1"].sort());
     // The model row's own fallback applies; the account row (50s) stays a separate row.
-    hs.setLimitState("stack-a", { ...sig("m1", 0), resetAtMs: null, reason: "rate_limit" }, now + 1);
-    expect(hs.getLimitState("stack-a", { model: "m1", now: now + 2 })?.exhaustedUntilMs)
+    await hs.setLimitState("stack-a", { ...sig("m1", 0), resetAtMs: null, reason: "rate_limit" }, now + 1);
+    expect((await hs.getLimitState("stack-a", { model: "m1", now: now + 2 }))?.exhaustedUntilMs)
       .toBe(now + 1 + stacks.HARNESS_RATE_LIMIT_COOLDOWN_MS);
-    expect(hs.getLimitState("stack-a", { model: "m1", now: now + 2 })?.model).toBe("m1");
-    hs.clearLimitState("stack-a");
-    expect(hs.listLimitStates(now + 1).filter((s) => s.harnessId === "stack-a")).toEqual([]);
+    expect((await hs.getLimitState("stack-a", { model: "m1", now: now + 2 }))?.model).toBe("m1");
+    await hs.clearLimitState("stack-a");
+    expect((await hs.listLimitStates(now + 1)).filter((s) => s.harnessId === "stack-a")).toEqual([]);
   });
 
-  test("clearLimitState with startedAtMs spares a limit recorded after the turn started and other models", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("clearLimitState with startedAtMs spares a limit recorded after the turn started and other models", async () => {
     const hs = stacks.harnessStacks;
-    hs.clearLimitState("stack-a");
+    await hs.clearLimitState("stack-a");
     const now = 6_000_000;
-    hs.setLimitState("stack-a", sig(null, now + 9000), now + 100);
-    hs.setLimitState("stack-a", sig("m1", now + 9000), now - 100);
-    hs.setLimitState("stack-a", sig("m2", now + 9000), now - 100);
-    hs.clearLimitState("stack-a", { startedAtMs: now, model: "m1" });
-    const left = hs.listLimitStates(now).filter((s) => s.harnessId === "stack-a").map((s) => s.model);
+    await hs.setLimitState("stack-a", sig(null, now + 9000), now + 100);
+    await hs.setLimitState("stack-a", sig("m1", now + 9000), now - 100);
+    await hs.setLimitState("stack-a", sig("m2", now + 9000), now - 100);
+    await hs.clearLimitState("stack-a", { startedAtMs: now, model: "m1" });
+    const left = (await hs.listLimitStates(now)).filter((s) => s.harnessId === "stack-a").map((s) => s.model);
     expect(left.sort()).toEqual([null, "m2"].sort());
-    hs.clearLimitState("stack-a", { startedAtMs: now + 100 });
-    expect(hs.listLimitStates(now).filter((s) => s.harnessId === "stack-a").map((s) => s.model)).toEqual(["m2"]);
-    hs.clearLimitState("stack-a", { model: "m2" });
-    expect(hs.listLimitStates(now).filter((s) => s.harnessId === "stack-a")).toEqual([]);
+    await hs.clearLimitState("stack-a", { startedAtMs: now + 100 });
+    expect((await hs.listLimitStates(now)).filter((s) => s.harnessId === "stack-a").map((s) => s.model)).toEqual(["m2"]);
+    await hs.clearLimitState("stack-a", { model: "m2" });
+    expect((await hs.listLimitStates(now)).filter((s) => s.harnessId === "stack-a")).toEqual([]);
   });
 
-  test("update with a stale expectedUpdatedAt throws StackChangedError carrying the stored stack", () => {
-    const stack = stacks.harnessStacks.create(input(["stack-a", "stack-b"]));
-    const edited = stacks.harnessStacks.update(stack.id, { label: "one", expectedUpdatedAt: stack.updatedAt });
+  test.skipIf(AGETOR_WINDOWS_SKIP)("update with a stale expectedUpdatedAt throws StackChangedError carrying the stored stack", async () => {
+    const stack = await stacks.harnessStacks.create(input(["stack-a", "stack-b"]));
+    const edited = await stacks.harnessStacks.update(stack.id, { label: "one", expectedUpdatedAt: stack.updatedAt });
     expect(edited.updatedAt).toBeGreaterThan(stack.updatedAt);
     let caught: unknown;
     try {
-      stacks.harnessStacks.update(stack.id, { label: "two", expectedUpdatedAt: stack.updatedAt });
+      await stacks.harnessStacks.update(stack.id, { label: "two", expectedUpdatedAt: stack.updatedAt });
     } catch (err) {
       caught = err;
     }
     expect(caught).toBeInstanceOf(stacks.StackChangedError);
     expect((caught as InstanceType<typeof stacks.StackChangedError>).current.label).toBe("one");
-    expect(stacks.harnessStacks.get(stack.id)?.label).toBe("one");
+    expect((await stacks.harnessStacks.get(stack.id))?.label).toBe("one");
     // Omitted = last write wins.
-    expect(stacks.harnessStacks.update(stack.id, { label: "three" }).label).toBe("three");
-    stacks.harnessStacks.delete(stack.id);
+    expect((await stacks.harnessStacks.update(stack.id, { label: "three" })).label).toBe("three");
+    await stacks.harnessStacks.delete(stack.id);
   });
 
-  test("cloud credential keys are login evidence only under a provider selector, and then unknown", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("cloud credential keys are login evidence only under a provider selector, and then unknown", () => {
     const home = mkdtempSync(path.join(tmpdir(), "agetor-cloud-"));
     homes.push(home);
     const ev = (env: Record<string, string>) =>
@@ -1041,7 +1046,7 @@ describe("per-model cooldowns, conditional clear and optimistic edits (087)", ()
   });
 });
 
-describe("TT-B: cooldown reads never write, same-millisecond edits conflict, cloud keys are not login evidence", () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("TT-B: cooldown reads never write, same-millisecond edits conflict, cloud keys are not login evidence", () => {
   const sigFor = (model: string | null, resetAtMs: number) => ({
     reason: "quota" as const,
     resetAtMs,
@@ -1052,80 +1057,80 @@ describe("TT-B: cooldown reads never write, same-millisecond edits conflict, clo
   const rowCount = () =>
     dbm.db.query<{ n: number }, [string]>(`SELECT COUNT(*) AS n FROM harness_limit_state WHERE harness_id = ?`).get("stack-c")!.n;
 
-  test("getLimitState, isCooling and listLimitStates never DELETE an expired row (a GET must not write)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("getLimitState, isCooling and listLimitStates never DELETE an expired row (a GET must not write)", async () => {
     const hs = stacks.harnessStacks;
-    hs.clearLimitState("stack-c");
+    await hs.clearLimitState("stack-c");
     const now = 9_000_000;
-    hs.setLimitState("stack-c", sigFor(null, now + 1000), now);
-    hs.setLimitState("stack-c", sigFor("m1", now + 1000), now);
+    await hs.setLimitState("stack-c", sigFor(null, now + 1000), now);
+    await hs.setLimitState("stack-c", sigFor("m1", now + 1000), now);
     expect(rowCount()).toBe(2);
     const later = now + 5000;
-    expect(hs.getLimitState("stack-c", { now: later, model: "m1" })).toBeNull();
-    expect(hs.isCooling("stack-c", later, "m1")).toBeNull();
-    expect(hs.listLimitStates(later).filter((s) => s.harnessId === "stack-c")).toEqual([]);
+    expect(await hs.getLimitState("stack-c", { now: later, model: "m1" })).toBeNull();
+    expect(await hs.isCooling("stack-c", later, "m1")).toBeNull();
+    expect((await hs.listLimitStates(later)).filter((s) => s.harnessId === "stack-c")).toEqual([]);
     // Observed through the changes counter as well as the row count.
     const before = dbm.db.query<{ n: number }, []>(`SELECT total_changes() AS n`).get()!.n;
-    hs.getLimitState("stack-c", { now: later });
-    hs.listLimitStates(later);
+    await hs.getLimitState("stack-c", { now: later });
+    await hs.listLimitStates(later);
     expect(dbm.db.query<{ n: number }, []>(`SELECT total_changes() AS n`).get()!.n).toBe(before);
     expect(rowCount()).toBe(2);
-    hs.clearLimitState("stack-c");
+    await hs.clearLimitState("stack-c");
   });
 
-  test("a provider reset replaces the stored row for the same (account, model) and a fallback keeps the later one per model", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a provider reset replaces the stored row for the same (account, model) and a fallback keeps the later one per model", async () => {
     const hs = stacks.harnessStacks;
-    hs.clearLimitState("stack-c");
+    await hs.clearLimitState("stack-c");
     const now = 9_500_000;
-    hs.setLimitState("stack-c", sigFor("m1", now + 50_000), now);
-    hs.setLimitState("stack-c", sigFor("m1", now + 20_000), now + 1);
-    expect(hs.getLimitState("stack-c", { model: "m1", now: now + 2 })?.exhaustedUntilMs).toBe(now + 20_000);
+    await hs.setLimitState("stack-c", sigFor("m1", now + 50_000), now);
+    await hs.setLimitState("stack-c", sigFor("m1", now + 20_000), now + 1);
+    expect((await hs.getLimitState("stack-c", { model: "m1", now: now + 2 }))?.exhaustedUntilMs).toBe(now + 20_000);
     // A fallback for a DIFFERENT model must not touch the m1 row.
-    hs.setLimitState("stack-c", { ...sigFor("m2", 0), resetAtMs: null, reason: "rate_limit" }, now + 3);
-    expect(hs.getLimitState("stack-c", { model: "m1", now: now + 4 })?.exhaustedUntilMs).toBe(now + 20_000);
-    hs.clearLimitState("stack-c");
+    await hs.setLimitState("stack-c", { ...sigFor("m2", 0), resetAtMs: null, reason: "rate_limit" }, now + 3);
+    expect((await hs.getLimitState("stack-c", { model: "m1", now: now + 4 }))?.exhaustedUntilMs).toBe(now + 20_000);
+    await hs.clearLimitState("stack-c");
   });
 
-  test("two edits inside one millisecond still conflict, and the refused write does not happen", () => {
-    const stack = stacks.harnessStacks.create(input(["stack-a", "stack-b"], { label: "same-ms" }));
+  test.skipIf(AGETOR_WINDOWS_SKIP)("two edits inside one millisecond still conflict, and the refused write does not happen", async () => {
+    const stack = await stacks.harnessStacks.create(input(["stack-a", "stack-b"], { label: "same-ms" }));
     const realNow = Date.now;
     try {
       // The clock reads at or before the stored stamp, as two edits in one
       // millisecond would: a stamp of `now` alone would repeat.
       Date.now = () => stack.updatedAt;
-      const first = stacks.harnessStacks.update(stack.id, { label: "editor-a", expectedUpdatedAt: stack.updatedAt });
+      const first = await stacks.harnessStacks.update(stack.id, { label: "editor-a", expectedUpdatedAt: stack.updatedAt });
       expect(first.updatedAt).toBeGreaterThan(stack.updatedAt);
-      expect(() =>
+      await expect(
         stacks.harnessStacks.update(stack.id, { label: "editor-b", expectedUpdatedAt: stack.updatedAt }),
-      ).toThrow(stacks.StackChangedError);
-      expect(stacks.harnessStacks.get(stack.id)?.label).toBe("editor-a");
+      ).rejects.toThrow(stacks.StackChangedError);
+      expect((await stacks.harnessStacks.get(stack.id))?.label).toBe("editor-a");
     } finally {
       Date.now = realNow;
-      stacks.harnessStacks.delete(stack.id);
+      await stacks.harnessStacks.delete(stack.id);
     }
   });
 
-  test("an account delete bumps the stack's updated_at, so a stale editor conflicts (D16)", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("an account delete bumps the stack's updated_at, so a stale editor conflicts (D16)", async () => {
     const ids = ["x", "y", "z"].map((n) => `d16-${n}-${randomUUID().slice(0, 6)}`);
     for (const id of ids) {
       const home = mkdtempSync(path.join(tmpdir(), "agetor-d16-"));
       homes.push(home);
       dbm.harnesses.insert({ id, kind: "claude-code", label: id, home, env: {} } as never);
     }
-    const stack = stacks.harnessStacks.create(input(ids, { label: "d16" }));
+    const stack = await stacks.harnessStacks.create(input(ids, { label: "d16" }));
     dbm.harnesses.delete(ids[1]!);
-    const after = stacks.harnessStacks.get(stack.id)!;
+    const after = (await stacks.harnessStacks.get(stack.id))!;
     expect(after.updatedAt).toBeGreaterThan(stack.updatedAt);
     expect(after.members.map((m) => m.harnessId)).toEqual([ids[0]!, ids[2]!]);
-    expect(() => stacks.harnessStacks.update(stack.id, { label: "stale", expectedUpdatedAt: stack.updatedAt })).toThrow(
+    await expect(stacks.harnessStacks.update(stack.id, { label: "stale", expectedUpdatedAt: stack.updatedAt })).rejects.toThrow(
       stacks.StackChangedError,
     );
-    expect(stacks.harnessStacks.get(stack.id)?.label).toBe("d16");
-    stacks.harnessStacks.delete(stack.id);
+    expect((await stacks.harnessStacks.get(stack.id))?.label).toBe("d16");
+    await stacks.harnessStacks.delete(stack.id);
     dbm.harnesses.delete(ids[0]!);
     dbm.harnesses.delete(ids[2]!);
   });
 
-  describe("finding 10: cloud credential keys without a provider selector", () => {
+  describe.skipIf(AGETOR_WINDOWS_SKIP)("finding 10: cloud credential keys without a provider selector", () => {
     const CLOUD = ["AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "AWS_PROFILE", "GOOGLE_APPLICATION_CREDENTIALS"];
     const SELECTORS = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"];
     const touched = new Map<string, string | undefined>();
@@ -1152,7 +1157,7 @@ describe("TT-B: cooldown reads never write, same-millisecond edits conflict, clo
     });
 
     for (const key of CLOUD) {
-      test(`${key} in the account's env map is not evidence; with CLAUDE_CODE_USE_BEDROCK it is unknown, never true`, () => {
+      test.skipIf(AGETOR_WINDOWS_SKIP)(`${key} in the account's env map is not evidence; with CLAUDE_CODE_USE_BEDROCK it is unknown, never true`, () => {
         const h = home();
         const ev = (env: Record<string, string>) => stacks.loginEvidence({ kind: "claude-code", home: h, env } as never);
         expect(ev({ [key]: "v" })).toBe(false);
@@ -1160,7 +1165,7 @@ describe("TT-B: cooldown reads never write, same-millisecond edits conflict, clo
         expect(ev({ [key]: "v", CLAUDE_CODE_USE_VERTEX: "1" })).toBeNull();
       });
 
-      test(`${key} in Agetor's own process env is not evidence either (and unknown under a selector)`, () => {
+      test.skipIf(AGETOR_WINDOWS_SKIP)(`${key} in Agetor's own process env is not evidence either (and unknown under a selector)`, () => {
         const h = home();
         const acct = { kind: "claude-code", home: h, env: {} } as never;
         try {
@@ -1174,7 +1179,7 @@ describe("TT-B: cooldown reads never write, same-millisecond edits conflict, clo
       });
     }
 
-    test("the same keys in settings.json env follow the same rule", () => {
+    test.skipIf(AGETOR_WINDOWS_SKIP)("the same keys in settings.json env follow the same rule", () => {
       const h = home();
       writeFileSync(path.join(h, "settings.json"), JSON.stringify({ env: { AWS_SECRET_ACCESS_KEY: "v" } }));
       expect(stacks.loginEvidence({ kind: "claude-code", home: h, env: {} } as never)).toBe(false);

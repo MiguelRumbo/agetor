@@ -1,26 +1,46 @@
 import { t } from "@/lib/i18n";
 import { useEffect, useState } from "react";
-import { BarChart3, RotateCcw, Terminal, Trash2 } from "lucide-react";
+import { BarChart3, Blocks, RotateCcw, Terminal, Trash2 } from "lucide-react";
 import { api, type AccountUsageDay, type HarnessesPayload } from "@/lib/api";
 import { AgentIcon } from "@/components/kanban/AgentIcon";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { abbreviateHome, cn, formatTokens } from "@/lib/utils";
 import { clampPercent, tierColorVar, warnTier } from "@/lib/usage";
+import { openClaudeExt } from "@/lib/claude-ext-store";
 import type { CooldownChip } from "@/lib/stack-editor";
 import { quotaSummary } from "../../../shared/harness-stack.ts";
 import { claudeIdFromCliModel } from "../../../shared/claude-model-id.ts";
 import { modelDisplayName } from "../../../shared/model-display.ts";
 import type { AgentKind, Harness, HarnessQuota } from "../../../shared/types.ts";
+import type { AntigravitySignInClass } from "../../../shared/antigravity-gate.ts";
+import { antigravityClassOf } from "@/lib/antigravity-ui";
+import { AntigravityTermsLink } from "@/components/settings/AntigravitySignInField";
 
 /** Kinds still marked "experimental" in the UI — surfaced with the warning
  *  badge everywhere a harness/template kind is shown. Extend this list (not
  *  the individual call sites) as a kind graduates out of experimental. */
 export function isExperimentalKind(kind: AgentKind): boolean {
-  return kind === "codex" || kind === "cursor" || kind === "gemini" || kind === "antigravity" || kind === "fx" || kind === "opencode" || kind === "copilot";
+  return kind === "codex" || kind === "cursor" || kind === "gemini" || kind === "antigravity" || kind === "fx" || kind === "opencode" || kind === "copilot" || kind === "rovo";
 }
 
 type HarnessStatusRow = HarnessesPayload["statuses"][number];
+
+const SIGN_IN_LABEL: Record<AntigravitySignInClass, string> = {
+  "google-account": "Google account",
+  "api-key": "Gemini API key",
+  enterprise: "Gemini Enterprise",
+};
+
+/** The Antigravity row's sign-in class and the link to Google's terms. */
+export function AntigravitySignInLine({ harness }: { harness: Harness }) {
+  const cls = antigravityClassOf(harness) ?? "google-account";
+  return (
+    <div data-testid="antigravity-sign-in-line" className="text-2xs leading-snug text-muted-foreground">
+      <span className="font-medium">Sign-in: {SIGN_IN_LABEL[cls]}.</span> <AntigravityTermsLink />
+    </div>
+  );
+}
 
 // Literal class strings: Tailwind cannot see a `bg-${token}` built at runtime.
 const FILL_CLASS: Record<"success" | "warning" | "danger", string> = {
@@ -158,7 +178,7 @@ export function AccountRow(props: AccountRowProps) {
             {status?.loggedIn === false && (
               <span
                 className="rounded bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-warning"
-                title={status.authHelp ?? "Not logged in"}
+                title={status.authHelp ?? t("Not logged in")}
               >
                 not logged in
               </span>
@@ -190,6 +210,7 @@ export function AccountRow(props: AccountRowProps) {
               {status.authHelp}
             </div>
           )}
+          {h.kind === "antigravity" && <AntigravitySignInLine harness={h} />}
           {/* Neutral, non-blocking lines (D-16): a missing login or
               an available upgrade never stops a run. */}
           {status?.notices?.map((notice) => (
@@ -207,6 +228,20 @@ export function AccountRow(props: AccountRowProps) {
           onCheckedChange={() => props.onToggleEnabled(h)}
           aria-label={h.enabled ? `Disable ${h.label}` : `Enable ${h.label}`}
         />
+        {/* claude-code only: the manager is for Claude Code's servers,
+            plugins and skills. It opens above Settings. */}
+        {h.kind === "claude-code" && (
+          <Button
+            size="icon"
+            variant="ghost"
+            data-testid="harness-extensions"
+            onClick={() => openClaudeExt({ scope: { harness: h.id } })}
+            aria-label={t("Extensions of {label}", { label: h.label })}
+            title={t("Extensions — this account's MCP servers, plugins and skills")}
+          >
+            <Blocks className="size-4" />
+          </Button>
+        )}
         {/* claude-code only: no other kind has a local usage source
             wired yet, and the route 400s for them. */}
         {h.kind === "claude-code" && (
@@ -289,7 +324,7 @@ export function AccountRow(props: AccountRowProps) {
                 aria-label={`Clear cooldown on ${h.label}${c.model ? ` for ${modelDisplayName(null, c.model)}` : ""}`}
                 onClick={() => props.onClearCooldown(h, c.model)}
               >
-                Clear
+                {t("Clear")}
               </Button>
             </div>
           ))}
@@ -300,8 +335,7 @@ export function AccountRow(props: AccountRowProps) {
           <div className="min-w-0 flex-1">
             <div className="text-xs">{t("Load profile MCP servers")}</div>
             <div className="text-[11px] text-muted-foreground">
-              Loads the MCP servers from your own fx profile into each
-              task's session (fx 0.0.13 or later).
+              {t("Loads the MCP servers from your own fx profile into each task's session (fx 0.0.13 or later).")}
             </div>
           </div>
           <Switch

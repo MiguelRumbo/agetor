@@ -842,3 +842,28 @@ describe("planBundleImport — opencodeServer", () => {
     expect(a.warnings.map((w) => w.code)).toEqual(["settings-reset"]);
   });
 });
+
+describe("planBundleImport — an Antigravity Agent in a pipeline", () => {
+  const agy = { id: "antigravity", kind: "antigravity", label: "Antigravity" };
+
+  test("the built-in (Google-account) harness takes a step Agent and a delegated one with no warning", () => {
+    const parsed = bundle(
+      [agent("a", { harness: agy, model: "gemini-4-neon" }), agent("b", { harness: agy, model: "claude-opus-5-5" })],
+      [pipe("P", [stepJson("s1", "a", { subagents: { mode: "preset", agents: ["b"] } })])],
+    );
+    const p = plan(
+      parsed,
+      localState({
+        harnesses: [harness("claude-code", "claude-code"), harness("antigravity", "antigravity")],
+        knownKinds: ["claude-code", "antigravity"],
+      }),
+    );
+    expect(p.canImport).toBe(true);
+    expect(p.agents.map((a) => [a.resolution, a.harnessId])).toEqual([
+      ["exact", "antigravity"],
+      ["exact", "antigravity"],
+    ]);
+    expect(p.agents.flatMap((a) => a.warnings)).toEqual([]);
+    expect(p.pipelines.flatMap((x) => x.warnings)).toEqual([]);
+  });
+});

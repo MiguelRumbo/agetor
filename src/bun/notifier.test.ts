@@ -1,4 +1,6 @@
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
+import path from "node:path";
+import { IS_WINDOWS } from "./platform.ts";
 import {
   resolveNotifier,
   mayUseInstalledAppNotifier,
@@ -7,6 +9,9 @@ import {
   buildNotifierRemoveArgs,
   buildNotifierListArgs,
   resolveInstalledAppNotifier,
+  notifierArgv,
+  WINDOWS_INLINE_NOTIFIER,
+  windowsInlineNotifierArgv,
   NOTIFIER_LIST_HEADER,
   notifierListAcked,
   notifierPostAcked,
@@ -193,21 +198,23 @@ describe("resolveInstalledAppNotifier", () => {
     expect(resolveInstalledAppNotifier()).toBe("/custom/notifier");
   });
 
-  const SUFFIX = "Contents/Resources/app/bin/AgetorNotifier.app/Contents/MacOS/notifier";
+  const SUFFIX = path.join("Contents", "Resources", "app", "bin", "AgetorNotifier.app", "Contents", "MacOS", "notifier");
 
   test("prefers /Applications over ~/Applications", () => {
     delete process.env[ENV_VAR];
     const seen: string[] = [];
+    const expected = path.join("/Applications", "Agetor.app", SUFFIX);
     const r = resolveInstalledAppNotifier({ home: "/Users/someone", exists: (p) => { seen.push(p); return true; } });
-    expect(r).toBe(`/Applications/Agetor.app/${SUFFIX}`);
-    expect(seen).toEqual([`/Applications/Agetor.app/${SUFFIX}`]);
+    expect(r).toBe(expected);
+    expect(seen).toEqual([expected]);
   });
 
   test("falls back to ~/Applications/Agetor.app", () => {
     delete process.env[ENV_VAR];
     const home = "/Users/someone";
-    const r = resolveInstalledAppNotifier({ home, exists: (p) => p.startsWith(`${home}/Applications/`) });
-    expect(r).toBe(`${home}/Applications/Agetor.app/${SUFFIX}`);
+    const applications = path.join(home, "Applications");
+    const r = resolveInstalledAppNotifier({ home, exists: (p) => p.startsWith(`${applications}${path.sep}`) });
+    expect(r).toBe(path.join(applications, "Agetor.app", SUFFIX));
   });
 
   test("null when neither location holds the helper", () => {
@@ -252,12 +259,14 @@ describe("resolveNotifier", () => {
     // .app; the dev path only after `bun run vendor:notifier`), so assert the
     // shape: either null or the AgetorNotifier.app inner executable.
     expect(
-      r === null || r.endsWith("AgetorNotifier.app/Contents/MacOS/notifier"),
+      r === null
+        || r.endsWith(path.join("AgetorNotifier.app", "Contents", "MacOS", "notifier"))
+        || (IS_WINDOWS && r === WINDOWS_INLINE_NOTIFIER),
     ).toBe(true);
   });
 });
 
-describe("resolveNotifier: installed-app fallback gate", () => {
+describe.skipIf(IS_WINDOWS)("resolveNotifier: installed-app fallback gate", () => {
   const none = () => false;
   const installed = () => "/Applications/Agetor.app/installed/notifier";
 
@@ -327,5 +336,71 @@ describe("helper acks", () => {
     expect(notifierRemoveAcked("note\nremoved 2\n")).toBe(true);
     expect(notifierRemoveAcked("removed 2 entries\n")).toBe(false);
     expect(notifierRemoveAcked("not removed 2\n")).toBe(false);
+  });
+});
+
+describe("notifierArgv", () => {
+  test("a bare helper binary is run as-is", () => {
+    expect(notifierArgv("/tmp/notifier", ["--title", "T"])).toEqual(["/tmp/notifier", "--title", "T"]);
+  });
+
+  test.skipIf(process.platform !== "win32")("a PowerShell helper runs under powershell.exe -File", () => {
+    const argv = notifierArgv("C:\\app\\notifier.ps1", ["--title", "T"]);
+    expect(argv[0]).toMatch(/powershell\.exe$/i);
+    expect(argv.slice(0, 6)).toEqual([
+      argv[0]!,
+      "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+    ]);
+    expect(argv.slice(6)).toEqual(["C:\\app\\notifier.ps1", "--title", "T"]);
+  });
+
+  test.skipIf(process.platform !== "win32")("the inline Windows helper embeds the script and its args", () => {
+    const argv = notifierArgv(WINDOWS_INLINE_NOTIFIER, ["--title", "it's a title"]);
+    expect(argv[0]).toMatch(/powershell\.exe$/i);
+    expect(argv).toContain("-EncodedCommand");
+    const encoded = argv[argv.indexOf("-EncodedCommand") + 1]!;
+    const decoded = Buffer.from(encoded, "base64").toString("utf16le");
+    expect(decoded).toContain(Buffer.from("it's a title", "utf8").toString("base64"));
+    expect(decoded).toContain("Convert]::FromBase64String");
+  });
+});
+
+describe("windowsInlineNotifierArgv (runs on every platform: it only builds the argv)", () => {
+  /** The `-EncodedCommand` script the argv carries, and the args it decodes to. */
+  function decodeCommand(argv: string[]): { command: string; args: string[] } {
+    expect(argv).toContain("-EncodedCommand");
+    const command = Buffer.from(argv[argv.indexOf("-EncodedCommand") + 1]!, "base64").toString("utf16le");
+    const list = /\$a=@\(@\((.*?)\) \| ForEach-Object/.exec(command)?.[1] ?? "";
+    const args = [...list.matchAll(/'([A-Za-z0-9+/=]*)'/g)].map((m) => Buffer.from(m[1]!, "base64").toString("utf8"));
+    return { command, args };
+  }
+
+  // What an agent can put in a title or a body. PowerShell reads U+2018, U+2019, U+201A and U+201B as quotes like `'`.
+  const hostile = [
+    "it\u2019s done'; Start-Process calc; '",
+    "\u2018x\u2019; Remove-Item -Recurse C:\\x; \u2018",
+    "low\u201A nine\u201B quote",
+    "$(Start-Process calc) and ${env:USERNAME} and `whoami` and `n",
+    "line one\nline two\r\n'; calc #",
+    '"; calc; "',
+    "",
+  ];
+
+  test("no title or body is ever written into the command as text: the command holds no quote-like character, subexpression, backtick or line break of theirs, and the args decode back exactly", () => {
+    const sent = ["--title", ...hostile, "--message", "ok"];
+    const { command, args } = decodeCommand(windowsInlineNotifierArgv(sent));
+    expect(args).toEqual(sent);
+    // The script's own text is base64 too; what is left is the wrapper this module writes.
+    for (const bad of ["\u2018", "\u2019", "\u201A", "\u201B", "$(", "${", "`", "\n", "\r", '"', "calc", "whoami", "Remove-Item"]) {
+      expect(command.includes(bad)).toBe(false);
+    }
+    expect(command.match(/'/g)!.length % 2).toBe(0);
+  });
+
+  test("the argv is the fixed powershell prefix and one -EncodedCommand", () => {
+    const argv = windowsInlineNotifierArgv(["--title", "T"]);
+    expect(argv[0]).toMatch(/powershell\.exe$/i);
+    expect(argv.slice(1, 6)).toEqual(["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand"]);
+    expect(argv).toHaveLength(7);
   });
 });

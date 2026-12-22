@@ -4,11 +4,11 @@
  *  - La clave es el texto exacto en inglés; `{nombre}` captura un valor
  *    interpolado ("task {id} not found").
  *  - NO se traducen los mensajes que el cliente compara por texto:
- *    `TMUX_MISSING_REASON` ("tmux binary not found — …"), `IMPORT_FAILED_PREFIX`,
+ *    `IMPORT_FAILED_PREFIX`,
  *    "task is bound to agent …" (el CLI hace `startsWith`), los que contienen
  *    "Settings → …" (credential-error.ts), ni ningún `*_PREFIX` de estado
  *    (`session ended: `, `exit:`, `harness-limit: `…).
- *  - Los errores de herramientas externas (git, tmux, el CLI del agente) se
+ *  - Los errores de herramientas externas (git, el CLI del agente) se
  *    muestran tal cual.
  */
 export const esCore: Record<string, string> = {
@@ -95,11 +95,6 @@ export const esCore: Record<string, string> = {
   "stop the background agents before switching accounts": "detén los agentes en segundo plano antes de cambiar de cuenta",
   "1 task running — stop or wait for them first": "1 tarea en ejecución: detenla o espera a que termine",
   "{n} tasks running — stop or wait for them first": "{n} tareas en ejecución: deténlas o espera a que terminen",
-  "tmux attach is only available for claude-code tasks": "tmux attach solo está disponible para tareas de claude-code",
-  "tmux session is gone — cancel the run and start a new one": "la sesión de tmux ya no existe: cancela la ejecución e inicia una nueva",
-  "no live tmux session \"{name}\" — start (or send a message to) the task first": "no hay sesión de tmux activa \"{name}\": inicia la tarea (o envíale un mensaje) primero",
-  "failed to deliver keystroke to tmux": "no se pudo enviar la pulsación de tecla a tmux",
-  "bundled tmux is not available in this build": "el tmux incluido no está disponible en esta compilación",
   "plan not found or not pending": "plan no encontrado o no pendiente",
   "plan edit cannot be empty": "la edición del plan no puede estar vacía",
   "an approval is already in flight for this plan": "ya hay una aprobación en curso para este plan",

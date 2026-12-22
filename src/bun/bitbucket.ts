@@ -15,15 +15,18 @@ import type {
   GitHubPullMergeMethod,
   GitHubPullMergeResult,
   GitHubPullReviewCommentsResult,
+  GitHubPullReview,
   GitHubPullReviewEvent,
+  GitHubPullReviewsResult,
   GitHubUser,
   ProviderRepoInfo,
   TaskDiff,
 } from "../shared/types.ts";
 import { GIT_HOST_TOKENS_SECTION } from "../shared/types.ts";
+import { summarizePullReviews } from "../shared/pr-reviews.ts";
 import { contentTypeForPreviewPath, MAX_BLOB_PREVIEW_BYTES } from "../shared/attachments.ts";
 import { MAX_DIFF_FILES, parseGitDiff } from "./git-diff.ts";
-import { apiHostForRemote, bitbucketCreds, type BitbucketCreds } from "./git-provider.ts";
+import { bitbucketCreds, type BitbucketCreds, resolveForgeApiHost } from "./git-provider.ts";
 
 /**
  * Bitbucket Cloud (api.bitbucket.org, REST 2.0) adapter
@@ -86,12 +89,12 @@ const BITBUCKET_PAGELEN = 30;
  * found" 404 instead of an actionable "wrong product" error — exactly
  * today's failure mode.
  *
- * `apiHostForRemote` (git-provider.ts) resolves `repo.remoteHost` through
+ * `resolveForgeApiHost` (git-provider.ts) resolves `repo.remoteHost` through
  * `~/.ssh/config` the same way `gitlabHost`/`gitlabApiBase` do in gitlab.ts:
  * `bitbucket.org` itself short-circuits to itself, and an alias whose
  * `HostName` is `bitbucket.org` (or one of Bitbucket's alternate SSH
  * hostnames, `altssh.bitbucket.org`/`ssh.bitbucket.org`) also resolves to
- * `bitbucket.org` — both pass. It's sync, never throws, and caches its own
+ * `bitbucket.org` — both pass. It is async, never throws, and caches its own
  * resolution per host, so calling this at the top of every entry point below
  * costs nothing beyond the first `ssh -G` shellout for a given remote host.
  *
@@ -126,8 +129,8 @@ const BITBUCKET_PAGELEN = 30;
  * needs this exact Server/DC-rejection rule for a pasted clone URL before
  * this adapter is ever reached.
  */
-export function bitbucketServerError(repo: ProviderRepoInfo): string | null {
-  const resolved = apiHostForRemote(repo.remoteHost).toLowerCase();
+export async function bitbucketServerError(repo: ProviderRepoInfo): Promise<string | null> {
+  const resolved = (await resolveForgeApiHost(repo.remoteHost)).toLowerCase();
   if (resolved === "bitbucket.org") return null;
   // Dotless: ssh has nothing to tell us (no matching config entry, no dot to
   // even suggest a domain) — cannot be a Server/DC FQDN. Fail open.
@@ -152,10 +155,15 @@ interface BitbucketError {
 // interfaces so this module can compile without any github.ts import.
 type BitbucketListResponse = ({ ok: true } & GitHubListResult) | BitbucketError;
 type BitbucketDiffResponse = ({ ok: true } & TaskDiff) | BitbucketError;
-type BitbucketCommentsResponse = ({ ok: true } & GitHubCommentsResult) | BitbucketError;
+type BitbucketCommentsResponse =
+  | ({ ok: true } & GitHubCommentsResult & { commentsError: string | null })
+  | BitbucketError;
 type BitbucketCommentResponse = ({ ok: true; comment: GitHubComment }) | BitbucketError;
 type BitbucketPullLineCommentResponse = ({ ok: true; comment: GitHubPullLineComment }) | BitbucketError;
-type BitbucketPullReviewCommentsResponse = ({ ok: true } & GitHubPullReviewCommentsResult) | BitbucketError;
+type BitbucketPullReviewCommentsResponse =
+  | ({ ok: true } & GitHubPullReviewCommentsResult & { commentsError: string | null })
+  | BitbucketError;
+type BitbucketPullReviewsResponse = ({ ok: true } & GitHubPullReviewsResult) | BitbucketError;
 type BitbucketChecksResponse = ({ ok: true } & GitHubChecksResult) | BitbucketError;
 type BitbucketPullMergeResponse = GitHubPullMergeResult | BitbucketError;
 type BitbucketPullDefaultsResponse = ({ ok: true } & GitHubPullDefaultsResult) | BitbucketError;
@@ -213,31 +221,117 @@ function sanitizeNextUrl(next: unknown): string | null {
  *  of `pagelen=30` covers 150 comments, matching gitlab.ts's paging bound. */
 const BITBUCKET_MAX_EXTRA_PAGES = 4;
 
+/** What {@link collectRemainingValues} found: the extra pages, whether the
+ *  page cap stopped the walk with another page still available, and why a
+ *  later page failed (the values are partial in that case). */
+interface CollectedPageValues {
+  values: unknown[];
+  /** True only when the walk stopped at {@link BITBUCKET_MAX_EXTRA_PAGES} and
+   *  the last page carried a `next` link. A completed walk is false. */
+  truncated: boolean;
+  /** Set when a later page could not be fetched or parsed; the accumulated
+   *  values are partial. Null when the walk completed (truncated or not). */
+  error: string | null;
+}
+
+/**
+ * Reads a response body under its own deadline. `fetchBitbucket`'s abort timer
+ * ends when the headers arrive, so a body that stalls after that would
+ * otherwise hang a caller indefinitely. The reader is owned here: on timeout
+ * it is cancelled so the underlying stream/connection is released, not merely
+ * the caller's `Promise.race` settled. A body that arrives in time is parsed
+ * (null for invalid JSON) so a non-2xx page's error details are preserved.
+ * Exported via `__bitbucketInternals` for the stalled-stream test.
+ */
+async function readJsonBodyWithin(
+  res: Response,
+  ms: number,
+): Promise<{ body: unknown; timedOut: boolean }> {
+  if (!res.body) {
+    return { body: await res.json().catch(() => null), timedOut: false };
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<{ body: null; timedOut: true }>((resolve) => {
+    timer = setTimeout(() => {
+      // Own the reader (instead of calling res.json()) so this really cancels
+      // the source stream; ReadableStream.cancel() on a locked body would not.
+      void reader.cancel().catch(() => {});
+      resolve({ body: null, timedOut: true });
+    }, ms);
+  });
+  const read = (async () => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) text += decoder.decode(value, { stream: true });
+      }
+      text += decoder.decode();
+      let body: unknown = null;
+      try {
+        body = JSON.parse(text);
+      } catch {
+        body = null;
+      }
+      return { body, timedOut: false as const };
+    } catch {
+      return { body: null, timedOut: false as const };
+    }
+  })();
+  try {
+    return await Promise.race([read, timedOut]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 /**
  * Follows a paginated collection's absolute `next` URLs (Bitbucket puts
  * pagination in the response body, not headers), accumulating each page's
  * `values`. `firstBody` is the already-fetched, already-error-checked page-1
  * body. A fetch/parse failure mid-pagination stops the walk and returns what
  * has accumulated so far — partial results beat failing a listing whose first
- * page already succeeded. Each `next` is validated by `sanitizeNextUrl`
- * before being fetched, so a hostile/off-origin `next` just ends the walk
- * rather than leaking credentials to it.
+ * page already succeeded — with `error` set so the caller can distinguish the
+ * partial list from a completed one. Each `next` is validated by
+ * `sanitizeNextUrl` before being fetched, so a hostile/off-origin `next` just
+ * ends the walk rather than leaking credentials to it.
  */
-async function collectRemainingValues(firstBody: unknown, creds: BitbucketCreds | null): Promise<unknown[]> {
+async function collectRemainingValues(
+  firstBody: unknown,
+  creds: BitbucketCreds | null,
+  repo: ProviderRepoInfo,
+): Promise<CollectedPageValues> {
   const extra: unknown[] = [];
   let next = sanitizeNextUrl(firstBody && typeof firstBody === "object" ? (firstBody as { next?: unknown }).next : null);
   for (let i = 0; i < BITBUCKET_MAX_EXTRA_PAGES && next; i++) {
     const res = await fetchBitbucket(next, creds, "application/json");
-    if (!("status" in res) || !res.ok) break;
-    const body = await res.json().catch(() => null);
+    if (!("status" in res)) return { values: extra, truncated: false, error: res.error };
+    const { body, timedOut } = await readJsonBodyWithin(res, BITBUCKET_FETCH_TIMEOUT_MS);
+    if (timedOut) {
+      return {
+        values: extra,
+        truncated: false,
+        error: res.ok
+          ? "Bitbucket timed out while reading a comments page"
+          : "Bitbucket timed out while reading the error response",
+      };
+    }
+    if (!res.ok) {
+      return { values: extra, truncated: false, error: errorFrom(res, body, repo, !!creds) };
+    }
     const values = body && typeof body === "object" && Array.isArray((body as { values?: unknown }).values)
       ? (body as { values: unknown[] }).values
       : null;
-    if (!values) break;
+    if (!values) {
+      return { values: extra, truncated: false, error: "Bitbucket returned an unexpected pagination response" };
+    }
     extra.push(...values);
     next = sanitizeNextUrl((body as { next?: unknown }).next);
   }
-  return extra;
+  return { values: extra, truncated: next !== null, error: null };
 }
 
 function authHeader(creds: BitbucketCreds | null): Record<string, string> {
@@ -472,7 +566,14 @@ function normalizeBitbucketComment(raw: unknown): GitHubComment | null {
   const content = obj.content && typeof obj.content === "object" ? obj.content as Record<string, unknown> : {};
   return {
     id: obj.id,
-    body: typeof content.raw === "string" ? content.raw : "",
+    // `raw` is the markdown source; fall back to Bitbucket's rendered `html`
+    // when a comment carries only that (the Git dialog's sanitized markdown
+    // pipeline renders it safely).
+    body: typeof content.raw === "string" && content.raw
+      ? content.raw
+      : typeof content.html === "string"
+        ? content.html
+        : "",
     htmlUrl: html,
     author: normalizeBitbucketUser(obj.user),
     createdAt: typeof obj.created_on === "string" ? obj.created_on : "",
@@ -498,7 +599,86 @@ function normalizeBitbucketLineComment(raw: unknown): GitHubPullLineComment | nu
   const side: "LEFT" | "RIGHT" | null = to != null ? "RIGHT" : from != null ? "LEFT" : null;
   const line = to ?? from;
   if (!side || line == null) return null;
-  return { ...comment, path: inline.path, line, side };
+  // A range comment carries the first line on `inline.start_to`/`start_from`
+  // (`to`/`from` is its end line).
+  const startTo = typeof inline.start_to === "number" ? inline.start_to : null;
+  const startFrom = typeof inline.start_from === "number" ? inline.start_from : null;
+  const startLine = side === "RIGHT" ? startTo : startFrom;
+  const parent = obj.parent && typeof obj.parent === "object" ? obj.parent as Record<string, unknown> : null;
+  return {
+    ...comment,
+    path: inline.path,
+    line,
+    side,
+    ...(startLine != null && startLine > 0 && startLine !== line ? { startLine } : {}),
+    ...(parent && typeof parent.id === "number" && parent.id > 0 ? { inReplyToId: parent.id } : {}),
+  };
+}
+
+/** Bitbucket's stable account identity — `account_id` and `uuid` survive a
+ *  nickname or display-name change (and keep two accounts with the same
+ *  nickname apart); `uuid` is the fallback when `account_id` is absent (older
+ *  payloads), and a numeric `id` is the last resort for test fixtures. */
+function bitbucketUserAccountId(raw: unknown): string | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.account_id === "string" && obj.account_id) return obj.account_id;
+  if (typeof obj.uuid === "string" && obj.uuid) return obj.uuid;
+  if (typeof obj.id === "number") return String(obj.id);
+  return null;
+}
+
+/** Bitbucket has no review entity: a reviewer's verdict lives on the PR's
+ *  `participants` (`approved` / `state`) and the outstanding reviewers on
+ *  `reviewers`. Map each verdict-holder to one review, keyed on the stable
+ *  account id so two accounts that share a nickname stay separate. The
+ *  requested-reviewer count is not the branch-policy approval requirement, so
+ *  `required` stays null (Bitbucket's minimum-approvals policy is not read
+ *  here). Pure — unit-tested via `__bitbucketInternals`. */
+function normalizeBitbucketReviews(raw: unknown): {
+  reviews: GitHubPullReview[];
+  required: null;
+  requestedReviewers: number;
+} {
+  const obj = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
+  const participants = Array.isArray(obj.participants) ? obj.participants : [];
+  const reviewers = Array.isArray(obj.reviewers) ? obj.reviewers : [];
+  const reviews: GitHubPullReview[] = [];
+  const seen = new Set<string>();
+  participants.forEach((entry, index) => {
+    const p = entry && typeof entry === "object" ? entry as Record<string, unknown> : null;
+    if (!p) return;
+    const author = normalizeBitbucketUser(p.user);
+    if (!author) return;
+    const authorId = bitbucketUserAccountId(p.user);
+    const key = authorId ? `id:${authorId}` : `login:${author.login.toLowerCase()}`;
+    if (seen.has(key)) return;
+    const rawState = typeof p.state === "string" ? p.state.trim().toLowerCase().replace(/[\s-]+/g, "_") : "";
+    const state = p.approved === true || rawState === "approved"
+      ? "APPROVED"
+      : rawState === "changes_requested" || rawState === "request_changes"
+        ? "CHANGES_REQUESTED"
+        : null;
+    if (!state) return;
+    seen.add(key);
+    const user = p.user && typeof p.user === "object" ? p.user as Record<string, unknown> : null;
+    reviews.push({
+      id: user && typeof user.id === "number" ? user.id : index + 1,
+      author,
+      authorId,
+      state,
+      body: "",
+      submittedAt: typeof p.participated_on === "string" ? p.participated_on : "",
+      htmlUrl: null,
+    });
+  });
+  const reviewerKeys = new Set<string>();
+  for (const entry of reviewers) {
+    const reviewer = normalizeBitbucketUser(entry);
+    const accountId = bitbucketUserAccountId(entry);
+    if (reviewer) reviewerKeys.add(accountId ? `id:${accountId}` : `login:${reviewer.login.toLowerCase()}`);
+  }
+  return { reviews, required: null, requestedReviewers: reviewerKeys.size };
 }
 
 /** Maps a Bitbucket commit-status `state` to the `{status, conclusion}` pair
@@ -595,7 +775,7 @@ function buildPullsBBQL(input: BitbucketQueryFilters, meUuid: string | null): st
 /** Builds the `q=` BBQL string for the issues list endpoint. `assignee` is
  *  matched by nickname (best-effort — Bitbucket's issue-tracker BBQL schema
  *  for assignee is thinner than the pull-request one). */
-function buildIssuesBBQL(input: BitbucketQueryFilters): string | null {
+function buildIssuesBBQL(input: BitbucketQueryFilters, meUuid: string | null = null): string | null {
   const clauses: string[] = [];
   const stateClause = issueStateBBQL(input.state);
   if (stateClause) clauses.push(stateClause);
@@ -603,6 +783,10 @@ function buildIssuesBBQL(input: BitbucketQueryFilters): string | null {
   if (q) clauses.push(`(title ~ "${escapeBBQLString(q)}" OR content.raw ~ "${escapeBBQLString(q)}")`);
   const assignee = input.assignee?.trim();
   if (assignee) clauses.push(`assignee.nickname="${escapeBBQLString(assignee)}"`);
+  // Involvement filters, matched on the viewer's uuid like the pull-request
+  // ones. Without a resolved viewer they are dropped, as there.
+  if (input.createdByMe && meUuid) clauses.push(`reporter.uuid="${meUuid}"`);
+  if (input.assignedToMe && meUuid) clauses.push(`assignee.uuid="${meUuid}"`);
   return clauses.length > 0 ? clauses.join(" AND ") : null;
 }
 
@@ -663,7 +847,7 @@ export async function listBitbucketItems(
   repo: ProviderRepoInfo,
   opts: ListBitbucketItemsOptions,
 ): Promise<BitbucketListResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   const page = Number.isInteger(opts.page) && (opts.page as number) > 0 ? (opts.page as number) : 1;
@@ -682,7 +866,7 @@ export async function listBitbucketItems(
     const q = buildPullsBBQL(opts, meUuid);
     if (q) url.searchParams.set("q", q);
   } else {
-    const q = buildIssuesBBQL(opts);
+    const q = buildIssuesBBQL(opts, meUuid);
     if (q) url.searchParams.set("q", q);
   }
 
@@ -726,7 +910,7 @@ export async function listBitbucketItems(
  *  doc comment) — the facade fills it in from local git the same way for
  *  every provider. */
 export async function getBitbucketPullDefaults(repo: ProviderRepoInfo): Promise<BitbucketPullDefaultsResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   const res = await fetchBitbucket(repoBasePath(repo), creds, "application/json");
@@ -751,7 +935,7 @@ export async function createBitbucketPull(
   repo: ProviderRepoInfo,
   input: CreateBitbucketPullInput,
 ): Promise<BitbucketIssueResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   const title = input.title.trim();
@@ -849,7 +1033,7 @@ export async function listBitbucketBranches(
   repo: ProviderRepoInfo,
   opts: { maxPages?: number } = {},
 ): Promise<{ ok: true; branches: ForgeBranch[]; truncated: boolean } | BitbucketError> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   const maxPages = Math.max(1, Math.min(opts.maxPages ?? BITBUCKET_BRANCH_LIST_MAX_PAGES, 20));
@@ -890,7 +1074,7 @@ export async function getBitbucketBranch(
   repo: ProviderRepoInfo,
   name: string,
 ): Promise<{ ok: true; branch: ForgeBranch | null } | BitbucketError> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const trimmed = name.trim();
   if (!trimmed) return { ok: false, error: "branch name required" };
@@ -910,7 +1094,7 @@ export async function getBitbucketBranch(
 export async function getBitbucketDefaultBranch(
   repo: ProviderRepoInfo,
 ): Promise<{ ok: true; name: string } | BitbucketError> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   const res = await fetchBitbucket(repoBasePath(repo), creds, "application/json");
@@ -930,7 +1114,7 @@ export async function getBitbucketDefaultBranch(
  *  200-file caps) — `parseGitDiff` tolerates a truncated unified diff either
  *  way (it just yields fewer/partial hunks). */
 export async function getBitbucketPullDiff(repo: ProviderRepoInfo, number: number): Promise<BitbucketDiffResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: "pull request number must be positive" };
@@ -1173,7 +1357,7 @@ export async function getBitbucketPullBlob(
   relPath: string,
   side: "old" | "new",
 ): Promise<BitbucketBlobResult> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError, status: 501 };
   if (!Number.isInteger(number) || number <= 0) {
     return { ok: false, error: "pull request number must be positive", status: 400 };
@@ -1304,7 +1488,7 @@ export async function listBitbucketComments(
   number: number,
   kind: GitHubItemKind,
 ): Promise<BitbucketCommentsResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: "item number must be positive" };
@@ -1328,7 +1512,8 @@ export async function listBitbucketComments(
     ? (body as { values: unknown[] }).values
     : null;
   if (!values) return { ok: false, error: "Bitbucket returned an unexpected comments response" };
-  values.push(...await collectRemainingValues(body, creds));
+  const collected = await collectRemainingValues(body, creds, repo);
+  values.push(...collected.values);
   const comments: GitHubComment[] = [];
   for (const raw of values) {
     const obj = raw && typeof raw === "object" ? raw as Record<string, unknown> : null;
@@ -1336,7 +1521,14 @@ export async function listBitbucketComments(
     const comment = normalizeBitbucketComment(obj);
     if (comment) comments.push(comment);
   }
-  return { ok: true, repo: `${repo.owner}/${repo.name}`, itemNumber: number, comments };
+  return {
+    ok: true,
+    repo: `${repo.owner}/${repo.name}`,
+    itemNumber: number,
+    comments,
+    truncated: collected.truncated,
+    commentsError: collected.error,
+  };
 }
 
 export async function createBitbucketComment(
@@ -1345,7 +1537,7 @@ export async function createBitbucketComment(
   kind: GitHubItemKind,
   body: string,
 ): Promise<BitbucketCommentResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: "item number must be positive" };
@@ -1379,7 +1571,7 @@ export async function listBitbucketPullReviewComments(
   repo: ProviderRepoInfo,
   number: number,
 ): Promise<BitbucketPullReviewCommentsResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: "pull request number must be positive" };
@@ -1394,7 +1586,8 @@ export async function listBitbucketPullReviewComments(
     ? (body as { values: unknown[] }).values
     : null;
   if (!values) return { ok: false, error: "Bitbucket returned an unexpected review comments response" };
-  values.push(...await collectRemainingValues(body, creds));
+  const collected = await collectRemainingValues(body, creds, repo);
+  values.push(...collected.values);
   const comments = values
     .filter((raw) => {
       const obj = raw && typeof raw === "object" ? raw as Record<string, unknown> : null;
@@ -1402,7 +1595,45 @@ export async function listBitbucketPullReviewComments(
     })
     .map(normalizeBitbucketLineComment)
     .filter((x): x is GitHubPullLineComment => !!x);
-  return { ok: true, repo: `${repo.owner}/${repo.name}`, pullNumber: number, comments };
+  return {
+    ok: true,
+    repo: `${repo.owner}/${repo.name}`,
+    pullNumber: number,
+    comments,
+    truncated: collected.truncated,
+    commentsError: collected.error,
+  };
+}
+
+/** `GET /pullrequests/:id`'s participant/reviewer lists, normalized into the
+ *  shared review shape. Same URL as `getBitbucketPullMergeability` but a
+ *  separate read: the review section must not depend on mergeability being
+ *  fetched/valid. */
+export async function listBitbucketPullReviews(
+  repo: ProviderRepoInfo,
+  number: number,
+): Promise<BitbucketPullReviewsResponse> {
+  const serverError = await bitbucketServerError(repo);
+  if (serverError) return { ok: false, error: serverError };
+  const creds = await bitbucketCreds(repo.remoteHost);
+  if (!Number.isInteger(number) || number <= 0) return { ok: false, error: "pull request number must be positive" };
+  const res = await fetchBitbucket(
+    `${BITBUCKET_API_BASE}${repoBasePath(repo)}/pullrequests/${number}`,
+    creds,
+    "application/json",
+  );
+  if (!("status" in res)) return res;
+  const body = await res.json().catch(() => null);
+  if (!res.ok) return { ok: false, error: errorFrom(res, body, repo, !!creds) };
+  const { reviews } = normalizeBitbucketReviews(body);
+  return {
+    ok: true,
+    repo: `${repo.owner}/${repo.name}`,
+    pullNumber: number,
+    reviews,
+    summary: summarizePullReviews(reviews),
+    truncated: false,
+  };
 }
 
 export interface CreateBitbucketPullLineCommentInput {
@@ -1417,7 +1648,7 @@ export async function createBitbucketPullLineComment(
   number: number,
   input: CreateBitbucketPullLineCommentInput,
 ): Promise<BitbucketPullLineCommentResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: "pull request number must be positive" };
@@ -1457,7 +1688,7 @@ export async function replyBitbucketLineComment(
   commentId: number,
   body: string,
 ): Promise<BitbucketPullLineCommentResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: "pull request number must be positive" };
@@ -1487,7 +1718,7 @@ export async function replyBitbucketLineComment(
  *  purely to fill that field — same two-request shape as
  *  `getGitHubPullChecks`, just for a different reason. */
 export async function getBitbucketPullChecks(repo: ProviderRepoInfo, number: number): Promise<BitbucketChecksResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: "pull request number must be positive" };
@@ -1661,7 +1892,7 @@ export async function getBitbucketPullMergeability(
   repo: ProviderRepoInfo,
   number: number,
 ): Promise<BitbucketMergeabilityResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: "pull request number must be positive" };
   const creds = await bitbucketCreds(repo.remoteHost);
@@ -1688,7 +1919,7 @@ export async function getBitbucketPullMergeability(
  *  other adapter function — the facade (`git-host.ts`) stitches it on via
  *  `withSourcePath`. */
 export async function getBitbucketPullDetail(repo: ProviderRepoInfo, number: number): Promise<BitbucketIssueResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: "pull request number must be positive" };
   const creds = await bitbucketCreds(repo.remoteHost);
@@ -1704,10 +1935,13 @@ export async function getBitbucketPullDetail(repo: ProviderRepoInfo, number: num
 /** Matches `getGitHubIssueThread`'s shape — a single issue by id, normalized
  *  through `normalizeBitbucketIssue` (the same mapper `createBitbucketIssue`
  *  uses), plus its comments via `listBitbucketComments`. Bitbucket's comments
- *  adapter already drains every page itself (`collectRemainingValues`), so
- *  `truncated` is always false here — unlike GitHub/GitLab there's no
- *  page-count cap to hit. Bitbucket Cloud retired its issue tracker on
- *  2026-08-20; a 404 with credentials sent still maps to the same friendly
+ *  adapter follows up to its page cap itself (`collectRemainingValues`), so
+ *  `truncated` reports when that cap stopped the walk. A later-page failure
+ *  keeps the pages that loaded and marks the thread incomplete too, carrying
+ *  the reason in `commentsError`; `buildIssueTaskPrompt` and
+ *  `renderIssueThreadMarkdown` render the loaded comments with a partial
+ *  warning, not a "not fetched" note. Bitbucket Cloud retired its issue tracker
+ *  on 2026-08-20; a 404 with credentials sent still maps to the same friendly
  *  "issue tracker is not enabled" hint `createBitbucketIssue` uses, since an
  *  authenticated 404 on this endpoint means the tracker itself is gone, not
  *  that the issue doesn't exist. `includeComments` (default `true`) mirrors
@@ -1719,7 +1953,7 @@ export async function getBitbucketIssueThread(
   id: number,
   includeComments = true,
 ): Promise<BitbucketIssueThreadResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   if (!Number.isInteger(id) || id <= 0) return { ok: false, error: "issue number must be positive" };
   const creds = await bitbucketCreds(repo.remoteHost);
@@ -1747,8 +1981,13 @@ export async function getBitbucketIssueThread(
     repo: `${repo.owner}/${repo.name}`,
     item,
     comments: commentsRes.comments,
-    truncated: false,
+    // A later page that failed still leaves the pages already loaded: mark the
+    // thread incomplete (`truncated`) and carry the reason, so the prompt and
+    // snapshot render the loaded comments plus a "partial" warning rather than
+    // claiming the thread was not fetched.
+    truncated: commentsRes.truncated || commentsRes.commentsError !== null,
     refetchCommand: null,
+    commentsError: commentsRes.commentsError,
   };
 }
 
@@ -1769,7 +2008,7 @@ export async function mergeBitbucketPull(
   number: number,
   method: GitHubPullMergeMethod,
 ): Promise<BitbucketPullMergeResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: "pull request number must be positive" };
@@ -1798,7 +2037,7 @@ export async function mergeBitbucketPull(
  *  the only terminal non-merge state a pull request can reach via the API,
  *  so this is what `closeGitHubPull`'s call sites map onto. */
 export async function closeBitbucketPull(repo: ProviderRepoInfo, number: number): Promise<BitbucketActionResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: "pull request number must be positive" };
@@ -1822,7 +2061,7 @@ export async function closeBitbucketPull(repo: ProviderRepoInfo, number: number)
  *  PATCH), a decline is terminal. Always returns a friendly, actionable error
  *  rather than attempting a request that Bitbucket would reject anyway. */
 export async function reopenBitbucketPull(repo: ProviderRepoInfo, _number: number): Promise<BitbucketActionResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   return { ok: false, error: "declined pull requests cannot be reopened on Bitbucket" };
 }
@@ -1841,7 +2080,7 @@ export async function reviewBitbucketPull(
   verdict: GitHubPullReviewEvent,
   body?: string,
 ): Promise<BitbucketActionResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: "pull request number must be positive" };
@@ -1894,7 +2133,7 @@ export async function createBitbucketIssue(
   repo: ProviderRepoInfo,
   input: CreateBitbucketIssueInput,
 ): Promise<BitbucketIssueResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   const title = input.title.trim();
@@ -1941,7 +2180,7 @@ export async function updateBitbucketIssue(
   number: number,
   patch: UpdateBitbucketIssueInput,
 ): Promise<BitbucketIssueResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: "issue number must be positive" };
@@ -1998,7 +2237,7 @@ function bitbucketViewerAccessHint(status: number, message: string, repo: Provid
  *  means an anonymous "" login rather than an error, same no-token behavior
  *  as the GitHub counterpart). */
 export async function getBitbucketViewer(repo: ProviderRepoInfo): Promise<BitbucketViewerResponse> {
-  const serverError = bitbucketServerError(repo);
+  const serverError = await bitbucketServerError(repo);
   if (serverError) return { ok: false, error: serverError };
   const creds = await bitbucketCreds(repo.remoteHost);
   if (!creds) return { ok: true, login: "" };
@@ -2033,6 +2272,7 @@ export const __bitbucketInternals = {
   normalizeBitbucketIssue,
   normalizeBitbucketComment,
   normalizeBitbucketLineComment,
+  normalizeBitbucketReviews,
   normalizeBitbucketCheckRun,
   normalizeBitbucketMergeability,
   bitbucketRepoFromFullName,
@@ -2045,6 +2285,7 @@ export const __bitbucketInternals = {
   sortParam,
   bitbucketViewerUuid,
   resetBitbucketPullBlobCaches,
+  readJsonBodyWithin,
   BITBUCKET_OPEN_ISSUE_STATES,
   BITBUCKET_CHECK_STATE_MAP,
   BITBUCKET_MERGE_STRATEGY,

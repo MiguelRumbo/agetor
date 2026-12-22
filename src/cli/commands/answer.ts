@@ -9,28 +9,50 @@ import type {
   TmuxPromptRequest,
   FxPermissionRequest,
 } from "../../bun/interactions.ts";
+import type { Task, TmuxPromptAnswerBody } from "../../shared/types.ts";
 import {
   answerFlagsError,
+  askQuestionTakesText,
   buildAskAnswer,
   buildOpencodeAnswerByIndex,
   CUSTOM_OPTION,
-  isOpencodeAsk,
+  isFormAsk,
   isOpencodePermission,
   OPENCODE_REJECT_NO_REASON_NOTICE,
   OPENCODE_REJECT_OPTION,
   OPENCODE_REJECT_REASON_PROMPT,
   OPENCODE_SKIP_CHOICE,
   parseAnswerArgs,
+  claudeCardAnswerBody,
+  claudeCardAnswerFailure,
+  claudeCardRows,
   type OpencodeAskChoice,
   planOpencodePermissionReply,
   type AnswerArgs,
 } from "../answer-logic.ts";
 import { escapeControlChars, escapeFreeText, truncateText } from "../../shared/terminal-text.ts";
-import { CURSOR_ASK_FREEFORM } from "../../shared/cursor-ask-verdict.ts";
 import { cursorAskOptionChoiceLabel, cursorAskOptionValue, cursorAskPicksFromValues } from "../../shared/cursor-ask.ts";
 import { ct } from "../i18n.ts";
 
 const CURSOR_SKIP = "__cursor_skip__";
+
+/** A pipeline task's hidden step and helper tasks, or none when the lookup
+ *  fails — answering never depends on it. */
+async function hiddenTasksOf(client: AgetorClient, parentId: string): Promise<Task[]> {
+  try {
+    return (await client.getPipelineRun(parentId)).steps;
+  } catch {
+    return [];
+  }
+}
+
+/** `step task <id>` or `helper task <id>`; just `task <id>` for one the lookup
+ *  didn't return, which could be either. */
+function hiddenTaskText(hidden: Task[], taskId: string): string {
+  const owner = hidden.find((t) => t.id === taskId);
+  const noun = !owner ? "task" : owner.helperOfTaskId ? "helper task" : "step task";
+  return `${noun} ${taskId.slice(0, 8)}`;
+}
 
 export async function cmdAnswer(args: string[], flags: Flags): Promise<void> {
   const opts = parseAnswerArgs(args);
@@ -49,19 +71,20 @@ export async function cmdAnswer(args: string[], flags: Flags): Promise<void> {
   const flagError = answerFlagsError(pending, opts);
   if (flagError) throw new Error(flagError);
 
+  const hidden = pending.some((req) => req.taskId !== task.id) ? await hiddenTasksOf(client, task.id) : [];
   for (const req of pending) {
-    // A pipeline parent's pending list aggregates its hidden step tasks'
-    // cards — say which step task this one belongs to when it isn't the
-    // task the user named.
-    if (req.taskId !== task.id) out(c.dim(`↳ on step task ${req.taskId.slice(0, 8)}`));
-    if (isOpencodeAsk(req)) {
-      const ok = await answerOpencodeAsk(client, req, opts);
+    // A pipeline parent's pending list aggregates its hidden step and helper
+    // tasks' cards — say which one this belongs to when it isn't the task the
+    // user named.
+    if (req.taskId !== task.id) out(c.dim(`↳ on ${hiddenTaskText(hidden, req.taskId)}`));
+    if (isFormAsk(req)) {
+      const ok = await answerFormAsk(client, req, opts);
       if (!ok) return;
     } else if (req.kind === "ask_questions") {
       const ok = await answerAsk(client, req);
       if (!ok) return; // cancelled
     } else if (req.kind === "tmux_prompt") {
-      const ok = await answerTmux(client, req);
+      const ok = await answerClaudeCard(client, req);
       if (!ok) return;
     } else if (isOpencodePermission(req)) {
       const ok = await answerOpencodePermission(client, req, opts);
@@ -119,9 +142,9 @@ async function answerOpencodePermission(
   return true;
 }
 
-/** Skip an OpenCode question, optionally with a reason. Returns false when
- *  the card stays pending (a refused skip), true otherwise. */
-async function skipOpencodeAsk(client: AgetorClient, req: AskQuestionsRequest, reason: string | undefined): Promise<boolean> {
+/** Skip a question form, with a reason where the card takes one. Returns false
+ *  when the card stays pending (a refused skip), true otherwise. */
+async function skipFormAsk(client: AgetorClient, req: AskQuestionsRequest, reason: string | undefined): Promise<boolean> {
   const text = reason?.trim() ?? "";
   try {
     const res = await client.answerAskQuestions(req.id, { skip: true, ...(text !== "" ? { message: text } : {}) });
@@ -140,14 +163,15 @@ async function skipOpencodeAsk(client: AgetorClient, req: AskQuestionsRequest, r
   return true;
 }
 
-/** An OpenCode question form: options (values are indexes into the question's
- *  options, so two options with one id or label stay distinct and a
- *  model-chosen id can never equal the Other/Skip sentinels), a typed-text row
- *  where the question takes one, and Skip, which may carry a reason. `--skip` skips without the
- *  picker. */
-async function answerOpencodeAsk(client: AgetorClient, req: AskQuestionsRequest, opts: AnswerArgs): Promise<boolean> {
+/** An OpenCode or Antigravity question form: options (values are indexes into
+ *  the question's options, so two options with one id or label stay distinct
+ *  and a model-chosen id can never equal the Other/Skip sentinels), a
+ *  typed-text row where the question takes one, and Skip, which carries a
+ *  reason only where the card takes one. `--skip` skips without the picker.
+ *  The question and option text comes from the model, so it is all escaped. */
+async function answerFormAsk(client: AgetorClient, req: AskQuestionsRequest, opts: AnswerArgs): Promise<boolean> {
   if (req.title) out(c.bold(escapeFreeText(req.title)));
-  if (opts.skip) return skipOpencodeAsk(client, req, opts.reason);
+  if (opts.skip) return skipFormAsk(client, req, opts.reason);
   const answers: Array<{ selected: string[]; selectedOptionIds?: string[]; custom?: string }> = [];
   for (const q of req.questions) {
     p.note(escapeFreeText(q.question), escapeFreeText(q.header ?? "question"));
@@ -181,11 +205,15 @@ async function answerOpencodeAsk(client: AgetorClient, req: AskQuestionsRequest,
           if (text === null) return cancel();
           reason = text;
         }
-        return skipOpencodeAsk(client, req, reason);
+        return skipFormAsk(client, req, reason);
       }
       let typed: string | null = null;
       if (picks.includes(CUSTOM_OPTION)) {
         typed = await promptCustom();
+        if (typed === null) return cancel();
+      } else if (!q.multiSelect && askQuestionTakesText(req, q)) {
+        // A single choice that takes text: an optional note, sent with the pick.
+        typed = await promptNote();
         if (typed === null) return cancel();
       }
       const built = buildOpencodeAnswerByIndex(q, picks, typed);
@@ -217,14 +245,14 @@ async function answerOpencodeAsk(client: AgetorClient, req: AskQuestionsRequest,
 
 async function answerAsk(client: AgetorClient, req: AskQuestionsRequest): Promise<boolean> {
   const answers: Array<{ selected: string[]; selectedOptionIds?: string[]; custom?: string }> = [];
-  if (req.title) out(c.bold(req.title));
+  if (req.title) out(c.bold(escapeFreeText(req.title)));
   for (const q of req.questions) {
-    p.note(q.question, q.header ?? "question");
+    p.note(escapeFreeText(q.question), escapeFreeText(q.header ?? "question"));
     const options = [
       ...q.options.map((o) => ({
         value: req.source === "cursor" ? cursorAskOptionValue(o) : o.label,
-        label: req.source === "cursor" ? cursorAskOptionChoiceLabel(o, q.options) : o.label,
-        hint: o.description,
+        label: escapeControlChars(req.source === "cursor" ? cursorAskOptionChoiceLabel(o, q.options) : o.label),
+        hint: o.description === undefined ? undefined : escapeFreeText(o.description),
       })),
       { value: CUSTOM_OPTION, label: "✎ Other — type a custom answer" },
       ...(req.source === "cursor" ? [{ value: CURSOR_SKIP, label: "Skip" }] : []),
@@ -254,7 +282,7 @@ async function answerAsk(client: AgetorClient, req: AskQuestionsRequest): Promis
           // A refused skip (the restart follow-up could not be sent) leaves
           // the card pending. Match submit: print the error, don't throw.
           if (e instanceof ApiError && e.status === 400) {
-            out(c.red(e.message || "could not skip"));
+            out(c.red(escapeFreeText(e.message || "could not skip")));
             return false;
           }
           throw e;
@@ -265,26 +293,17 @@ async function answerAsk(client: AgetorClient, req: AskQuestionsRequest): Promis
       if (picks.includes(CUSTOM_OPTION)) {
         custom = await promptCustom();
         if (custom === null) return cancel();
+      } else if (!q.multiSelect && askQuestionTakesText(req, q)) {
+        // A single choice that takes text: an optional note, sent with the pick.
+        custom = await promptNote();
+        if (custom === null) return cancel();
       }
       entry = buildAskAnswer(picks, custom);
       if (entry && req.source === "cursor") {
         const mapped = cursorAskPicksFromValues(q.options, entry.selected);
         entry = entry.custom ? { ...mapped, custom: entry.custom } : mapped;
       }
-      if (
-        entry
-        && req.source === "cursor"
-        && CURSOR_ASK_FREEFORM === "unsupported"
-        && entry.custom
-      ) {
-        // Multi-select can carry options and typed text together. The typed
-        // text cannot be delivered, so accepting the options alone would
-        // report the question answered without it.
-        p.note("Cursor cannot accept a custom answer — pick an option.", "required");
-        entry = null;
-      } else if (entry === null) {
-        p.note("Pick an option or add a custom answer.", "required");
-      }
+      if (entry === null) p.note("Pick an option or add a custom answer.", "required");
     }
     answers.push(entry);
   }
@@ -298,15 +317,25 @@ async function answerAsk(client: AgetorClient, req: AskQuestionsRequest): Promis
       out(c.dim("already being answered elsewhere"));
       return true;
     }
-    // 400: Cursor refused the payload (custom text it cannot deliver). The
-    // card stays pending — don't surface that as an uncaught failure.
-    if (e instanceof ApiError && e.status === 400 && req.source === "cursor") {
-      out(c.red(e.message || "Cursor cannot accept a custom answer — pick an option"));
+    // 400: the core refused the payload (a Cursor card whose follow-up could not
+    // be sent, for one). The card stays pending — don't surface that as an
+    // uncaught failure.
+    if (e instanceof ApiError && e.status === 400) {
+      out(c.red(escapeFreeText(e.message || "could not answer")));
       return false;
     }
     throw e;
   }
   return true;
+}
+
+/** Prompt for the optional note that goes with a single-choice pick. Empty
+ *  Enter is "no note" and comes back as `""` (the answer builders drop it);
+ *  `null` is only ever a cancel. The text box is one line. */
+async function promptNote(): Promise<string | null> {
+  const text = await p.text({ message: "Note (optional)", placeholder: "leave empty to send the option alone" });
+  if (p.isCancel(text)) return null;
+  return (text as string).trim();
 }
 
 /** Prompt for a non-empty free-text custom answer. Returns null on cancel. */
@@ -319,21 +348,29 @@ async function promptCustom(): Promise<string | null> {
   return (text as string).trim();
 }
 
-async function answerTmux(client: AgetorClient, req: TmuxPromptRequest): Promise<boolean> {
-  out(c.dim(req.paneText));
-  const choice = await p.select({
-    message: "Choose",
-    options: [
-      ...req.choices.map((ch) => ({ value: ch.key, label: ch.label })),
-      { value: "__reject__", label: "Reject / Esc" },
-    ],
-  });
+async function answerClaudeCard(client: AgetorClient, req: TmuxPromptRequest): Promise<boolean> {
+  // The card text is third-party text (claude, and whatever claude printed): it goes through the terminal-text helper like
+  // every other stored string.
+  out(c.dim(escapeFreeText(req.paneText)));
+  // Choice labels are third-party text too, escaped like the card text.
+  const options = claudeCardRows(req).map((r) => ({ ...r, label: escapeFreeText(r.label) }));
+  const choice = await p.select({ message: "Choose", options });
   if (p.isCancel(choice)) return cancel();
-  const res =
-    choice === "__reject__"
-      ? await client.answerTmuxPrompt(req.id, { reject: true })
-      : await client.answerTmuxPrompt(req.id, { key: choice });
-  out(res.ok ? c.green("✓ answered") : c.red(res.error ?? "failed to answer"));
+  const body: TmuxPromptAnswerBody = claudeCardAnswerBody(choice as string);
+  try {
+    const res = await client.answerTmuxPrompt(req.id, body);
+    out(res.ok ? c.green("✓ answered") : c.red(escapeFreeText(res.error ?? "failed to answer")));
+  } catch (e) {
+    // The route's refusal (409 the prompt changed or is being answered, 410 the session is gone, 400 invalid input)
+    // carries a fixed sentence. Nothing was answered: exit nonzero, and stop here rather than walk on to the next card
+    // as if this one went through.
+    if (e instanceof ApiError) {
+      out(c.red(escapeFreeText(claudeCardAnswerFailure(e.status, e.message, e.body))));
+      process.exitCode = 1;
+      return false;
+    }
+    throw e;
+  }
   return true;
 }
 
@@ -352,7 +389,7 @@ async function answerFx(client: AgetorClient, req: FxPermissionRequest): Promise
       { value: DISMISS, label: "Dismiss (reject)" },
     ],
   });
-  // Esc mirrors every sibling (answerAsk/answerTmux): it aborts the whole
+  // Esc mirrors every sibling (answerAsk/answerClaudeCard): it aborts the whole
   // `agetor answer` loop via cancel(), leaving the interaction pending —
   // only the explicit "Dismiss (reject)" row posts `{ cancel: true }`.
   if (p.isCancel(choice)) return cancel();

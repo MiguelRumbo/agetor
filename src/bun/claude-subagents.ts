@@ -24,8 +24,8 @@
  * (`checkDone` below); (2) a `<task-notification>` for it landing in the MAIN
  * session JSONL — this covers BOTH workflow containers AND ordinary
  * async/background subagent rows (`scanLineForTaskNotification` below; live
- * dispatch of the same notification via claude-tmux's `fireBackgroundTaskSettled`
- * is one-shot and never re-dispatched on reattach, so once the tmux tailer is
+ * dispatch of the same notification via the session tailer's `fireBackgroundTaskSettled`
+ * is one-shot and never re-dispatched on reattach, so once the session tailer is
  * gone this scan is the only restart-safe path left for an async agent); (3)
  * this module's own scan of the MAIN session JSONL for a `tool_result` block
  * whose `tool_use_id` matches a tracked subagent's `toolUseId`
@@ -108,11 +108,11 @@
  *     read-only tab.
  *
  * Container settle signals: (1) the completion `<task-notification>` reaching
- * claude-tmux live (→ `settleSubagentById` via the orchestrator — that path
+ * the session tailer live (→ `settleSubagentById` via the orchestrator — that path
  * needs no code here, the row PK *is* the notification's `<task-id>`);
  * (2) this module's own main-JSONL scan matching that same notification — the
  * restart-safe backstop, since boot reconciliation arms only the watcher and no
- * tmux tailer; (3) the generic orphan paths. Agent rows settle on their own
+ * session tailer; (3) the generic orphan paths. Agent rows settle on their own
  * end_turn idle, on a `journal.jsonl` `result` receipt (the harness receipt is
  * immune to the terminal-line flush loss that concurrent agents can hit — a
  * workflow runs up to ~10 at once), or by CASCADE when their container settles.
@@ -334,7 +334,7 @@
  * `BG_SHELLS_ENABLED`/`WORKFLOWS_ENABLED` — see `MONITORS_ENABLED`.
  *
  * This module is READ-ONLY w.r.t. the agent: it watches files and tails them.
- * It never spawns, signals, or tears down a tmux session — `detach()` only
+ * It never spawns, signals, or tears down an agent session — `detach()` only
  * closes fs watchers + the poll timer.
  *
  * The format is internal to claude and the docs warn it can change between
@@ -348,21 +348,31 @@
  * isolated to that file's tail.
  * ────────────────────────────────────────────────────────────────────────── */
 
+import { lstat } from "node:fs/promises";
 import {
-  existsSync,
   statSync,
+  lstatSync,
   readSync,
   closeSync,
   readdirSync,
-  watch as fsWatch,
-  type FSWatcher,
+  type Stats,
 } from "node:fs";
 import path from "node:path";
-import { runs, subagents as subagentsDb, tasks, type AppendedEvent } from "./db.ts";
-import { formatApiErrorDetail, mapJsonlEventToChunks } from "./claude-tmux.ts";
+import { runs, subagents as subagentsDb, tasks, type AppendedEvent } from "./db-async.ts";
+import { isDbWorkerError } from "./db-core/errors.ts";
+import { appendAndEmit } from "./run-emit-queue.ts";
+import { formatApiErrorDetail, mapParsedEventToChunks } from "./claude-transcript.ts";
+import {
+  createTranscriptClient,
+  TranscriptClientError,
+  type ParsedLine,
+  type TranscriptClient,
+} from "./transcript-client.ts";
+import { TOO_LARGE_ERROR } from "./transcript-parse.ts";
+import { transcriptWorkerFactory } from "./worker-entry.ts";
 import { beginLagLabel } from "./event-loop-lag.ts";
 import type { RunEvent, Subagent, SubagentEvent, SubagentStatus } from "../shared/types.ts";
-import { isPlainDirBelow, openReadNoFollow, readTextNoFollow } from "./no-follow.ts";
+import { isPlainDirBelow, openReadNoFollow } from "./no-follow.ts";
 
 /** Off only when explicitly disabled. The watcher is cheap when idle, but the
  *  flag lets us kill it entirely if a future claude layout change breaks the
@@ -446,17 +456,25 @@ const FAST_POLL_MS = 600;
  *  idle-throttle lesson. */
 const SLOW_POLL_MS = 4000;
 /** Deeper idle tier: once this watcher has discovered zero subagents for the
- *  task AND seen no discovery / dir-watcher event for `DEEP_IDLE_AFTER_MS`,
- *  back off further to this cadence. Covers the common case of a task whose
- *  agent never spawns a sub-agent at all — most tasks — which otherwise pays
- *  `SLOW_POLL_MS` (a `readdirSync`) forever. Any discovery or dir-watcher
- *  event drops the task back to `FAST_POLL_MS` via the normal `tick` path (a
- *  discovery makes `files.size > 0`, which permanently disqualifies this
- *  tier for the watcher's lifetime). */
+ *  task AND seen no discovery and no change on disk (`IDLE_PROBE_MS`) for
+ *  `DEEP_IDLE_AFTER_MS`, back off further to this cadence. Covers the common
+ *  case of a task whose agent never spawns a sub-agent at all — most tasks —
+ *  which otherwise pays `SLOW_POLL_MS` (a `readdirSync`) forever. */
 const DEEP_IDLE_POLL_MS = 10_000;
-/** How long with zero discovered subagents and no dir/discovery activity
- *  before backing off to `DEEP_IDLE_POLL_MS`. */
+/** How long with nothing running and nothing changed before backing off to
+ *  `DEEP_IDLE_POLL_MS`. */
 const DEEP_IDLE_AFTER_MS = 60_000;
+/** While the next pass is further away than this, two `lstat`s this often: a
+ *  moved mtime of the subagents folder (a subagent file appeared) brings the
+ *  pass forward, and a grown main transcript keeps the deep-idle tier away.
+ *
+ *  This is the whole of it on purpose: NEVER `fs.watch` a folder in the core.
+ *  On macOS Bun serves that through FSEvents and waits for the system's
+ *  `fseventsd` on the calling thread, both to open and to close it. With that
+ *  service busy, a bare script measured 23.5 s for one open and 26 s for one
+ *  close: a frozen core, at every attach and detach. (`fs.watch` on a FILE
+ *  uses kqueue and stayed under 4 ms beside it.) */
+const IDLE_PROBE_MS = 1000;
 /** After a subagent's transcript shows an end_turn and then goes quiet for this
  *  long, treat it as finished. A later append (a resumed background agent)
  *  flips it back to running. */
@@ -615,25 +633,52 @@ export function setSubagentEmitter(
  * above). The predicate itself lives on the orchestrator side — this module
  * only signals "something changed for taskId," never decides what to do.
  */
-let settleFn: ((taskId: string, runId?: string) => void) | null = null;
+/** The hook may be async (the orchestrator's release reads and writes the
+ *  database); every caller here awaits it, so a release lands before the
+ *  settle that triggered it is over. */
+/** Fork (MiguelRumbo): `runId` lets the orchestrator collect the run's token
+ *  usage when a subagent settles after the run itself ended. */
+type SubagentSettleHook = (taskId: string, runId?: string) => unknown;
+let settleFn: SubagentSettleHook | null = null;
 /** Returns the previously-registered hook, for the same save/restore reason as
  *  `setSubagentEmitter`: nulling this in a test's `afterEach` strands every
  *  later test file with no release path, so a held task never reaches `review`. */
 export function setSubagentSettleHook(
-  fn: ((taskId: string, runId?: string) => void) | null,
-): ((taskId: string, runId?: string) => void) | null {
+  fn: SubagentSettleHook | null,
+): SubagentSettleHook | null {
   const prev = settleFn;
   settleFn = fn;
   return prev;
 }
 
+/**
+ * Whether the SDK's own background-task list decides when this task's background work has ended (a Claude task on an
+ * agent host: `claude-sdk-driver.ts`). Plan §3.4 / §7.8: for such a task NO clock of this module ends a row. The
+ * 10-minute quiet-subagent, 30-minute background-shell and 60-minute monitor guesses exist for a screen that has no
+ * better signal, and each one released a card whose command or agent was still working (T33 F-D). Rows stay as the
+ * transcript says; the hold itself comes from the host's list (`orchestrator.ts` `backgroundAgentsHoldTask`).
+ * Injected by the orchestrator (cycle avoidance, as for `emitFn`); null means no task is host-owned.
+ */
+let sdkOwnedTaskFn: ((taskId: string) => boolean) | null = null;
+export function setSdkOwnedTaskPredicate(fn: ((taskId: string) => boolean) | null): ((taskId: string) => boolean) | null {
+  const prev = sdkOwnedTaskFn;
+  sdkOwnedTaskFn = fn;
+  return prev;
+}
+function sdkOwned(taskId: string): boolean {
+  try {
+    return sdkOwnedTaskFn?.(taskId) === true;
+  } catch {
+    return false;
+  }
+}
+
 /** Call the settle hook, never letting a throwing hook reach the poll timer
  *  (or any other caller in this file) — the hook runs orchestrator logic we
  *  don't control, and a bad release predicate must not take the tail down. */
-function fireSettle(taskId: string, runId?: string): void {
+async function fireSettle(taskId: string, runId?: string): Promise<void> {
   try {
-    if (runId) settleFn?.(taskId, runId);
-    else settleFn?.(taskId);
+    await (runId ? settleFn?.(taskId, runId) : settleFn?.(taskId));
   } catch (e) {
     console.error(`[claude-subagents] settle hook threw for task ${taskId}:`, e);
   }
@@ -651,24 +696,27 @@ function fireSettle(taskId: string, runId?: string): void {
  * `done`/`blocked`/`ready`) lives on the orchestrator side. This module only
  * signals "a subagent is running for taskId," never decides what to do.
  */
-let parkedDiscoveryFn: ((taskId: string) => void) | null = null;
+/** May be async (the orchestrator's pull-back reads and writes the database);
+ *  every caller here awaits it. */
+type ParkedDiscoveryHandler = (taskId: string) => unknown;
+let parkedDiscoveryFn: ParkedDiscoveryHandler | null = null;
 /** Returns the previously-registered hook, for the same save/restore reason as
  *  `setSubagentEmitter`/`setSubagentSettleHook`: a test that installs a spy
  *  here must put the real one back in `afterEach`, or every later test file
  *  loses the pull-back wiring. */
 export function setParkedDiscoveryHandler(
-  fn: ((taskId: string) => void) | null,
-): ((taskId: string) => void) | null {
+  fn: ParkedDiscoveryHandler | null,
+): ParkedDiscoveryHandler | null {
   const prev = parkedDiscoveryFn;
   parkedDiscoveryFn = fn;
   return prev;
 }
 
 /** Call the parked-discovery hook, never letting a throwing hook reach the
- *  poll timer / dir watcher callback — mirrors `fireSettle`'s posture. */
-function fireParkedDiscovery(taskId: string): void {
+ *  poll timer — mirrors `fireSettle`'s posture. */
+async function fireParkedDiscovery(taskId: string): Promise<void> {
   try {
-    parkedDiscoveryFn?.(taskId);
+    await parkedDiscoveryFn?.(taskId);
   } catch (e) {
     console.error(`[claude-subagents] parked-discovery hook threw for task ${taskId}:`, e);
   }
@@ -689,19 +737,115 @@ interface SubagentMeta {
  *  the transcript is the source of truth; the sidecar is just a nicer label
  *  (except `toolUseId`, which has no transcript equivalent — it's the only
  *  place the tool_result correlation key exists on disk). */
-function readMeta(subagentsDir: string, id: string): SubagentMeta {
+async function readMeta(dir: string, id: string, allowedRoot: string): Promise<SubagentMeta> {
   try {
-    const raw = readTextNoFollow(path.join(subagentsDir, `agent-${id}.meta.json`));
-    const o = JSON.parse(raw) as Record<string, unknown>;
-    return {
-      agentType: typeof o.agentType === "string" ? o.agentType : null,
-      description: typeof o.description === "string" ? o.description : null,
-      spawnDepth: typeof o.spawnDepth === "number" ? o.spawnDepth : 1,
-      toolUseId: typeof o.toolUseId === "string" ? o.toolUseId : null,
-    };
+    // The sidecar is read and parsed in the transcript worker (the handler
+    // validates `dir` under `allowedRoot`, caps the size and defaults on any
+    // failure), so the main thread never touches the file.
+    return await getTranscriptClient().readMeta(dir, id, allowedRoot);
   } catch {
     return { agentType: null, description: null, spawnDepth: 1, toolUseId: null };
   }
+}
+
+/** One chunk the mapper produced for a tailed line, waiting to be inserted. */
+interface PendingChunk {
+  stream: RunEvent["stream"];
+  data: string;
+  lineUuid: string | null;
+}
+
+type ChunkSink = Parameters<typeof mapParsedEventToChunks>[1];
+
+/** The mapper step for one already-parsed transcript line: exactly what
+ *  `mapJsonlEventToChunks(rawLine, ...)` did (it parsed the raw line itself),
+ *  minus the `JSON.parse`, which the transcript worker already did. */
+function mapTailedLine(
+  pl: ParsedLine,
+  onChunk: ChunkSink,
+  includeUuidForApiError: boolean,
+  lastPermissionMode: string | null,
+): { endOfTurn: boolean } {
+  if (pl.error !== undefined) {
+    onChunk("stderr", `jsonl parse error: ${pl.error}`);
+    return { endOfTurn: false };
+  }
+  // A literal `null` line has nothing to map (the old path threw on it and
+  // aborted the pass).
+  if (pl.parsed === null) return { endOfTurn: false };
+  return mapParsedEventToChunks(
+    pl.parsed as Parameters<typeof mapParsedEventToChunks>[0],
+    onChunk,
+    includeUuidForApiError,
+    lastPermissionMode,
+  );
+}
+
+/** Insert a chunk of a transcript's events with ONE `runs.appendEvents` call
+ *  (one transaction, `INSERT OR IGNORE` dedup by line uuid) and send each saved
+ *  row live, in id order, right after the insert (`appendAndEmit`).
+ *
+ *  A batch is all-or-nothing, so when it fails nothing was saved: the events
+ *  are then inserted one by one, each failure costing only its own event (as
+ *  the old per-event inserts did) instead of the whole chunk. Items without a
+ *  line uuid have no dedup key, so a batch that committed but whose reply was
+ *  lost could repeat them in that fallback; uuid-bearing items cannot repeat.
+ *
+ *  `live` runs the live sends (the only main-thread work in here), so the
+ *  watcher can attribute them to its lag label while the inserts, which it only
+ *  waits for, stay outside it. */
+async function persistSubagentChunks(
+  runId: string,
+  taskId: string,
+  subagentId: string,
+  chunks: PendingChunk[],
+  live: (send: () => void) => void,
+): Promise<void> {
+  if (chunks.length === 0) return;
+  const toItems = (list: PendingChunk[]) =>
+    list.map((c) => ({ stream: c.stream, data: c.data, lineUuid: c.lineUuid, subagentId }));
+  const emitRows = (list: PendingChunk[], rows: Array<AppendedEvent | null>): void => {
+    rows.forEach((row, i) => {
+      const c = list[i];
+      if (row && c) emitFn?.({ id: row.id, runId, taskId, stream: c.stream, data: c.data, ts: row.ts, subagentId });
+    });
+  };
+  try {
+    await appendAndEmit(
+      runId,
+      () => {
+        if (injectedBatchFailures > 0) {
+          injectedBatchFailures--;
+          return Promise.reject(new Error("injected batch failure"));
+        }
+        return runs.appendEvents(runId, toItems(chunks));
+      },
+      (rows) => live(() => emitRows(chunks, rows)),
+    );
+    return;
+  } catch (e) {
+    console.error(`[claude-subagents] batch insert of ${chunks.length} events failed for ${subagentId}; retrying one by one:`, e);
+  }
+  let failed = 0;
+  for (const c of chunks) {
+    try {
+      await appendAndEmit(runId, () => runs.appendEvents(runId, toItems([c])), (rows) => live(() => emitRows([c], rows)));
+    } catch {
+      failed++; // already logged by the queue
+    }
+  }
+  if (failed > 0) console.error(`[claude-subagents] ${failed} of ${chunks.length} events for ${subagentId} could not be saved`);
+}
+
+// ── Transcript client ─────────────────────────────────────────────────────
+// ONE client per core (a lazy module singleton): worker mode in production, in
+// process under `bun test` (the client's own default). Every transcript read
+// and every `JSON.parse` of a transcript line goes through it, so neither runs
+// on the main thread. See transcript-client.ts for the wire contract.
+let transcriptClient: TranscriptClient | null = null;
+function getTranscriptClient(): TranscriptClient {
+  transcriptClient ??= createTranscriptClient({ workerFactory: transcriptWorkerFactory });
+  return transcriptClient;
 }
 
 /** Read bytes appended to a file since `offset`. Sync (like the main stream's
@@ -849,6 +993,9 @@ interface FileState {
   /** `Date.now()` of the last byte we read — the idle clock for done-detection. */
   lastAppendAt: number;
   status: SubagentStatus;
+  /** Set once the transcript worker's refusal of `sourcePath` was logged (and the
+   *  row settled); keeps the log to one line per row. */
+  refusalLogged?: boolean;
   sourcePath: string;
   agentType: string | null;
   description: string | null;
@@ -925,7 +1072,7 @@ interface FileState {
  *  progress — and returns `true` once the job is complete. `Infinity` drains it
  *  in one synchronous call (the `manual`-mode path). */
 interface CoopJob {
-  step(deadlineMs: number): boolean;
+  step(deadlineMs: number): Promise<boolean>;
 }
 
 /** Work budget of one cooperative slice before the job yields to the event
@@ -935,28 +1082,39 @@ const JOB_SLICE_MS = 20;
 
 /** Lines of the main-JSONL scan processed between deadline checks. */
 const MAIN_SCAN_LINES_PER_CHECK = 32;
+/** How many passes in a row re-read a main-JSONL chunk that had a failing line
+ *  before the scan moves past it. Passes that failed because the database
+ *  worker was down do not count: the worker comes back, the line is fine. */
+const MAIN_CHUNK_RETRIES = 5;
+/** A `tool_use_id` value on a main-JSONL line (claude writes compact JSON; the
+ *  optional spaces cost nothing). Ids are `toolu_…`: no quotes, no escapes. */
+const TOOL_USE_ID_IN_LINE = /"tool_use_id"\s*:\s*"([^"]+)"/g;
 
 /** Most bytes one read of a subagent transcript (`tailFile`) or of the main
  *  session JSONL (the main-signal scan) pulls in before its lines are
- *  dispatched — the granularity at which the first-cycle job can yield
- *  MID-file. Before this bound, one transcript was read, split, parsed and
- *  dispatched as a single block (≈2.5 ms/MB on a dedupe-only replay, an
- *  order of magnitude more when the lines are new and every one is an
- *  INSERT + emit), so a 50 MB transcript alone held the loop well past the
- *  100 ms bar. Sized on `subagent-watcher-drift.test.ts` (3 MB transcripts
- *  whose last ~360 KB is new): the max loop gap read 75–101 ms with 1 MB
- *  chunks, 39–53 ms with 256 KB and 37–46 ms with 128 KB — below 256 KB the
- *  gap is set by the rest of the slice, not the chunk, so 256 KB takes that
- *  floor at half the reads of 128 KB (400 reads for a 100 MB file — nothing
- *  measurable). Only the cooperative first cycle checks a deadline between
- *  chunks; every other caller drains all chunks in one call, so steady-state
- *  outcomes are unchanged. A single line longer than this is still read
- *  whole (see `readAppendedLinesSync`). */
-const TAIL_READ_CHUNK_BYTES = 256 * 1024;
+ *  dispatched — the granularity at which a job can yield MID-file.
+ *
+ *  64 KB, not 256 KB: a transcript read goes through the transcript worker,
+ *  which returns the chunk's lines already `JSON.parse`d, and the main thread
+ *  pays to deserialize that reply. A 256 KB reply of parsed lines cost 127–139
+ *  ms of main-thread time under load (measured); 64 KB keeps one reply to a
+ *  few ms, so the deadline check between chunks is what bounds a slice. A
+ *  single line longer than this is still read whole (and one over the worker's
+ *  per-line cap is skipped, see `dispatchTailedLines`). */
+const TAIL_READ_CHUNK_BYTES = 64 * 1024;
 
 /** Live values of the two knobs above that tests may shrink (`__forTest`). */
 let readChunkBytes = TAIL_READ_CHUNK_BYTES;
 let jobSliceMs = JOB_SLICE_MS;
+
+/** Test seam: how many upcoming batch inserts to fail (see `__forTest`). */
+let injectedBatchFailures = 0;
+
+/** Pass counters (tests): how many passes of each kind ran, and the most that
+ *  ever ran at once (the contract is one per watcher). */
+const passStatsState = { counts: { first: 0, steady: 0 }, active: 0, maxActive: 0 };
+/** Bytes of main JSONL the scans have read, for tests (`__forTest`). */
+let mainScanBytesRead = 0;
 
 /** Test-only seams. `setReadChunkBytes` shrinks the transcript / main-JSONL
  *  read chunk so a small fixture spans many chunks; `setJobSliceMs(0)` makes
@@ -964,11 +1122,41 @@ let jobSliceMs = JOB_SLICE_MS;
  *  can observe the job between pieces deterministically. `null` restores the
  *  production value. Read at use time — affects watchers already attached. */
 export const __forTest = {
+  /** Counters of the passes run since the last `resetPassStats`. `maxActive`
+   *  is the highest number of passes running at the same instant across ALL
+   *  watchers, so a test with one watcher expects at most 1. */
+  passStats(): { first: number; steady: number; maxActive: number } {
+    return { ...passStatsState.counts, maxActive: passStatsState.maxActive };
+  },
+  /** Make the next `n` batch inserts of a transcript chunk fail, to prove the
+   *  one-by-one fallback neither drops nor duplicates events. */
+  failNextBatchInserts(n: number): void {
+    injectedBatchFailures = n;
+  },
+  resetPassStats(): void {
+    passStatsState.counts = { first: 0, steady: 0 };
+    passStatsState.maxActive = passStatsState.active;
+  },
+  /** Replace the module's transcript client (tests: an in-process or fake
+   *  client); `null` drops it so the next read builds the default one. */
+  setTranscriptClient(client: TranscriptClient | null): void {
+    transcriptClient = client;
+  },
   setReadChunkBytes(bytes: number | null): void {
     readChunkBytes = bytes === null ? TAIL_READ_CHUNK_BYTES : Math.max(1, Math.floor(bytes));
   },
   setJobSliceMs(ms: number | null): void {
     jobSliceMs = ms === null ? JOB_SLICE_MS : Math.max(0, ms);
+  },
+  /** Bytes of main JSONL read by every watcher's scan since the last reset. */
+  mainScanBytesRead(): number {
+    return mainScanBytesRead;
+  },
+  resetMainScanBytesRead(): void {
+    mainScanBytesRead = 0;
+  },
+  callsOutsideLagLabel<M extends object>(m: M, wrap: <T>(p: Promise<T>) => Promise<T>): M {
+    return callsOutsideLagLabel(m, wrap);
   },
 };
 
@@ -988,7 +1176,7 @@ export interface SubagentWatcherHandle {
    *  handle SYNCHRONOUSLY and seeds cooperatively in the background (see the
    *  job model comment inside it); callers that used to rely on "files are
    *  populated when attach returns" (the claude spawn's `ready` status,
-   *  `reattachSession`, the boot held-task re-arm) await this instead.
+   *  the boot held-task re-arm) await this instead.
    *  Never rejects — a seeding error is logged and still resolves; `detach()`
    *  mid-seed resolves it too. Already-resolved in `manual` mode (the seed
    *  runs synchronously inside attach there) and for the disabled stub. */
@@ -1023,7 +1211,7 @@ export interface SubagentWatcherHandle {
    *  to be pulled back by the orchestrator's `pullBackParkedTask` once the
    *  first cycle (or a later tick) registers the row — the same visible
    *  bounce the pump exists to avoid, confined to that start-up window. */
-  pump(now?: number): void;
+  pump(now?: number): Promise<void>;
   /** Reflect an externally-driven settle (see `settleSubagentById`) into this
    *  watcher's in-memory `FileState`, if it's tracking `id` — a no-op
    *  otherwise. The DB write already happened before this is called; this
@@ -1035,6 +1223,22 @@ export interface SubagentWatcherHandle {
    *  so `tailFile`'s flip-back narrows to user-line-only resurrection for this
    *  row; omitted/`"inferred"` leaves the row's existing flippability alone. */
   syncSettled(id: string, status: SubagentStatus, endedAt: number, source?: "receipt" | "inferred"): void;
+  /** The status this watcher holds in memory for `id`, or null when it does
+   *  not track it. */
+  trackedStatus(id: string): SubagentStatus | null;
+  /** Every id this watcher holds as `running`. */
+  runningIds(): string[];
+  /** True while the row of `id` still has to be written from memory (its last
+   *  write failed), so memory and the database may disagree. */
+  owesRow(id: string): boolean;
+  /** Write the row of `id` from memory on the next pass, and on every pass
+   *  after it until the write lands. A no-op for an id it does not track. */
+  oweRow(id: string): void;
+  /** Counts this watcher's row writes of `id`, one at the start and one at the
+   *  end of each: odd while one is in flight. A settle made outside the watcher
+   *  compares it before and after, since such a write may have put back the
+   *  status it replaced (`settleSubagent`). */
+  rowWrites(id: string): number;
   /** True when this watcher currently tracks `id` in its own `monitors` map
    *  (running or already settled) — used by `handleBackgroundTaskNotification`
    *  to decide whether to delegate to `applyMonitorNotification` below (the
@@ -1050,10 +1254,10 @@ export interface SubagentWatcherHandle {
    *  checks `hasMonitor` first — but tests may call it directly).
    *  `lineTimestampMs` (finding #5) is the enclosing JSONL line's own
    *  `timestamp` as epoch ms — the restart-safe scan reads it off the raw
-   *  line, the live dispatch forwards the one claude-tmux parsed — so both
+   *  line, the live dispatch forwards the one the session tailer parsed — so both
    *  paths bucket the same event under the same dedup key; `undefined`/
    *  `null` falls back to the hash-only key. */
-  applyMonitorNotification(id: string, body: string, lineTimestampMs?: number | null): boolean;
+  applyMonitorNotification(id: string, body: string, lineTimestampMs?: number | null): Promise<boolean>;
   /** True when this watcher tracks AT LEAST ONE monitor at all (running or
    *  already settled) — finding #8 (code review): lets
    *  `handleBackgroundTaskNotification` skip its `subagents.get(id)` DB probe
@@ -1070,7 +1274,7 @@ export interface SubagentWatcherHandle {
 }
 
 /** One live watcher per task, tops — a second `attachSubagentWatcher` for the
- *  same taskId (e.g. a re-run of `reattachSession` racing a fresh spawn)
+ *  same taskId (e.g. a boot re-arm racing a fresh spawn)
  *  would otherwise leave two timers tailing the same files with independent
  *  offsets, double-emitting everything. Keyed here instead of trusting every
  *  call site to remember to detach its previous handle first. */
@@ -1088,10 +1292,10 @@ export function detachWatcherFor(taskId: string): void {
  *  current run if one is live, else its most recent run. `task.runId` survives
  *  the resolve-to-`review` transition, so this is reliably set while the
  *  session is alive — but fall back defensively. */
-function resolveRunId(taskId: string): string | null {
-  const t = tasks.get(taskId);
+async function resolveRunId(taskId: string): Promise<string | null> {
+  const t = await tasks.get(taskId);
   if (t?.runId) return t.runId;
-  return runs.listForTask(taskId)[0]?.id ?? null;
+  return (await runs.listForTask(taskId))[0]?.id ?? null;
 }
 
 function toSubagentShape(fs: FileState, taskId: string): Subagent {
@@ -1336,8 +1540,8 @@ function toMonitorShape(m: MonitorState, taskId: string): Subagent {
  *  of the SAME event the SAME key, letting the `(run_id, line_uuid)` partial
  *  unique index collapse them to one persisted row. Reimplemented locally
  *  (rather than imported) to keep this module's only cross-import from
- *  claude-tmux.ts (`mapJsonlEventToChunks`/`formatApiErrorDetail`)
- *  unchanged — mirrors `claude-tmux.ts`'s own `syntheticNotificationUuid`. */
+ *  claude-transcript.ts (`mapJsonlEventToChunks`/`formatApiErrorDetail`)
+ *  unchanged — mirrors `claude-transcript.ts`'s own `syntheticNotificationUuid`. */
 function fnv1aHex(text: string): string {
   let hash = 0x811c9dc5; // FNV-1a 32-bit offset basis
   for (let i = 0; i < text.length; i++) {
@@ -1352,7 +1556,7 @@ function fnv1aHex(text: string): string {
  * the two shapes a caller may hand in: (1) one or more FULL
  * `<task-notification>…</task-notification>` blocks concatenated — the
  * shape `handleBackgroundTaskNotification`'s live caller hands in
- * (claude-tmux's `taskNotificationContent`, which is the JSONL line's own
+ * (`taskNotificationContent` in claude-transcript.ts, which is the JSONL line's own
  * `content`/`message.content` string verbatim, wrapper tags included, and
  * can itself carry several notifications on one batched `queue-operation`
  * enqueue line); (2) an already-unwrapped SINGLE block's inner content —
@@ -1401,7 +1605,7 @@ function parseMonitorNotificationBlock(block: string): { isTerminal: boolean; ev
  * never `JSON.parse`s whole lines) back into the string claude actually
  * wrote: the fragment is a substring of a JSON string literal, so wrapping
  * it in quotes and parsing it turns `\n` / `\"` escape sequences into the
- * real characters. The live path (`claude-tmux` → `handleBackgroundTaskNotification`)
+ * real characters. The live path (the session tailer → `handleBackgroundTaskNotification`)
  * hands over the already-parsed payload, so without this the two paths would
  * hash different bytes for the same event — two `stdout` rows per event —
  * and the scan-persisted text would carry literal backslash-n sequences into
@@ -1485,11 +1689,11 @@ function extractLineTimestampMs(line: string): number | null {
  *  the hash-only key when `lineTimestampMs` is absent/unparseable
  *  (`undefined`/`null`). Both paths normally supply it — the restart-safe
  *  scan via `extractLineTimestampMs`, the live dispatch via the parsed
- *  line's own `timestamp` that claude-tmux forwards through
+ *  line's own `timestamp` that the session tailer forwards through
  *  `handleBackgroundTaskNotification` — which is what keeps the two paths
  *  deriving the SAME key for the same line; the fallback exists only for a
  *  line with no parseable timestamp at all. */
-function persistMonitorEvent(
+async function persistMonitorEvent(
   runId: string,
   taskId: string,
   id: string,
@@ -1497,7 +1701,7 @@ function persistMonitorEvent(
   eventText: string,
   isTerminal: boolean,
   lineTimestampMs?: number | null,
-): boolean {
+): Promise<boolean> {
   const hasLineTs = typeof lineTimestampMs === "number" && Number.isFinite(lineTimestampMs);
   // Stamp the tab line, the stored row and the emitted frame with when claude
   // WROTE the notification, not when this scan happened to read it — a restart
@@ -1515,7 +1719,16 @@ function persistMonitorEvent(
       : `monitor:${id}:${hash}`;
   let inserted: AppendedEvent | null;
   try {
-    inserted = runs.appendEvent(runId, "stdout", text, lineUuid, id, at);
+    // The insert and its live send go through the per-run queue, so the frame
+    // leaves in id order right after its row exists, however many flows are
+    // appending to this run.
+    inserted = await appendAndEmit(
+      runId,
+      () => runs.appendEvent(runId, "stdout", text, lineUuid, id, at),
+      (row) => {
+        if (row !== null) emitFn?.({ id: row.id, runId, taskId, stream: "stdout", data: text, ts: row.ts, subagentId: id });
+      },
+    );
   } catch (e) {
     // A throw here (the run row cascade-deleted out from under a live scan —
     // INSERT OR IGNORE does not cover a foreign-key failure) must cost one
@@ -1525,9 +1738,7 @@ function persistMonitorEvent(
     console.error(`[claude-subagents] failed to persist monitor event for ${id}:`, e);
     return false;
   }
-  if (inserted === null) return false;
-  emitFn?.({ id: inserted.id, runId, taskId, stream: "stdout", data: text, ts: inserted.ts, subagentId: id });
-  return true;
+  return inserted !== null;
 }
 
 /**
@@ -1569,7 +1780,7 @@ function persistMonitorEvent(
  *     the exact same trailing event would resurrect an already-correctly-
  *     settled row forever.
  */
-function applyMonitorNotificationForRow(row: Subagent, body: string, lineTimestampMs?: number | null): void {
+async function applyMonitorNotificationForRow(row: Subagent, body: string, lineTimestampMs?: number | null): Promise<void> {
   // No `runId` at all — nowhere to persist the event line, regardless of
   // status. Mirrors every other kind's defensive posture in this file.
   if (!row.runId) return;
@@ -1578,14 +1789,14 @@ function applyMonitorNotificationForRow(row: Subagent, body: string, lineTimesta
   const { isTerminal, eventText } = parseMonitorNotificationBlock(block);
 
   if (row.status === "running") {
-    if (eventText) persistMonitorEvent(row.runId, row.taskId, row.id, block, eventText, isTerminal, lineTimestampMs);
-    if (isTerminal) settleSubagentById(row.id, "completed", "receipt");
+    if (eventText) await persistMonitorEvent(row.runId, row.taskId, row.id, block, eventText, isTerminal, lineTimestampMs);
+    if (isTerminal) await settleSubagentById(row.id, "completed", "receipt");
     return;
   }
 
   // Non-running, no attached watcher — the flip-back half of finding #3(c).
   if (isTerminal) {
-    if (eventText) persistMonitorEvent(row.runId, row.taskId, row.id, block, eventText, isTerminal, lineTimestampMs);
+    if (eventText) await persistMonitorEvent(row.runId, row.taskId, row.id, block, eventText, isTerminal, lineTimestampMs);
     return;
   }
   if (!eventText) return;
@@ -1596,13 +1807,13 @@ function applyMonitorNotificationForRow(row: Subagent, body: string, lineTimesta
   // reconciliation) and every other terminal status were closed by a path
   // that knows better than a stray later event, mirroring the rehydration
   // branch's "don't presume resurrectable" posture for those statuses.
-  const isNew = persistMonitorEvent(row.runId, row.taskId, row.id, block, eventText, isTerminal, lineTimestampMs);
+  const isNew = await persistMonitorEvent(row.runId, row.taskId, row.id, block, eventText, isTerminal, lineTimestampMs);
   if (row.status !== "completed" || !isNew) return; // not a ceiling settle, or a replayed line
-  if (runs.hasLineUuidPrefixForSubagent(row.taskId, row.id, `monitor:${row.id}:terminal:`)) return; // receipt-closed — never resurrect
+  if (await runs.hasLineUuidPrefixForSubagent(row.taskId, row.id, `monitor:${row.id}:terminal:`)) return; // receipt-closed — never resurrect
 
-  subagentsDb.setStatus(row.id, "running", null);
+  await subagentsDb.setStatus(row.id, "running", null);
   emitLifecycleForRow({ ...row, status: "running", endedAt: null }, "started");
-  fireParkedDiscovery(row.taskId);
+  await fireParkedDiscovery(row.taskId);
 }
 
 /** Same lifecycle-event shape `emitLifecycle` builds from a live `FileState`,
@@ -1633,16 +1844,17 @@ function emitLifecycleForRow(sub: Subagent, phase: "started" | "finished" = "fin
  * already past the stall threshold (the rare tick). A row whose file/dir
  * can't be stat'ed counts as not-fresh rather than throwing.
  */
-export function subagentActivityWithin(taskId: string, withinMs: number): boolean {
+export async function subagentActivityWithin(taskId: string, withinMs: number): Promise<boolean> {
   let rows: Subagent[];
   try {
-    rows = subagentsDb.listForTask(taskId);
+    rows = await subagentsDb.listForTask(taskId);
   } catch {
     return false;
   }
   const now = Date.now();
   for (const row of rows) {
     if (row.status !== "running" || !row.sourcePath || row.parentKind === "opencode_subagent" || row.sourcePath.startsWith("opencode-session:")) continue;
+    if (row.parentKind === "antigravity_subagent") continue; // no transcript of its own
     try {
       if (now - statSync(row.sourcePath).mtimeMs < withinMs) return true;
     } catch { /* vanished / unreadable — not fresh */ }
@@ -1652,22 +1864,29 @@ export function subagentActivityWithin(taskId: string, withinMs: number): boolea
 
 /**
  * Orphan every still-`running` subagent row for a task and settle it — the
- * counterpart to a run's own orphan path (boot reconciliation, a dead tmux
+ * counterpart to a run's own orphan path (boot reconciliation, a dead agent
  * session, …). Called when the thing those subagents were reporting into no
  * longer exists to hear from them, so their "running" status would otherwise
  * hold the task hostage forever. Safe to call with no watcher attached, no
- * rows to orphan, or mid-shutdown — this never touches tmux and never throws.
+ * rows to orphan, or mid-shutdown — this never touches the agent's process and never throws.
  */
-export function orphanRunningSubagents(taskId: string): void {
+export async function orphanRunningSubagents(taskId: string): Promise<void> {
+  const watcher = watchers.get(taskId);
   let rows: Subagent[];
   try {
-    rows = subagentsDb.orphanRunning(taskId, Date.now());
+    rows = await subagentsDb.orphanRunning(taskId, Date.now());
   } catch (e) {
     console.error(`[claude-subagents] orphanRunning failed for task ${taskId}:`, e);
+    for (const id of watcher?.runningIds() ?? []) handOverSettle(id, "orphaned", "inferred");
     return;
   }
+  // A row the watcher still owes a write can be `running` in memory only, where
+  // the UPDATE above could not see it: orphan it there too, or its next write
+  // would bring it back as running.
+  for (const id of watcher?.runningIds() ?? []) {
+    if (watcher!.owesRow(id)) handOverSettle(id, "orphaned", "inferred");
+  }
   if (rows.length === 0) return;
-  const watcher = watchers.get(taskId);
   for (const row of rows) {
     try {
       emitLifecycleForRow(row);
@@ -1686,7 +1905,7 @@ export function orphanRunningSubagents(taskId: string): void {
       console.error(`[claude-subagents] orphan sync failed for subagent ${row.id}:`, e);
     }
   }
-  fireSettle(taskId);
+  await fireSettle(taskId);
 }
 
 /**
@@ -1709,12 +1928,12 @@ export function orphanRunningSubagents(taskId: string): void {
  * before the predicate reads them. A no-op when the task has no watcher (codex,
  * grok, tracking disabled) — never an error the caller has to handle.
  */
-export function pumpWatcherForHoldCheck(taskId: string): void {
+export async function pumpWatcherForHoldCheck(taskId: string): Promise<void> {
   if (!ENABLED) return;
   const handle = watchers.get(taskId);
   if (!handle) return;
   try {
-    handle.pump();
+    await handle.pump();
   } catch (e) {
     // `pump` → `cycle` already swallows its own failures; this is the
     // belt-and-braces guard so a future throw can never reach run settlement.
@@ -1729,7 +1948,7 @@ export function pumpWatcherForHoldCheck(taskId: string): void {
  * `settleSubagentById` directly, so a Monitor id gets the terminal-vs-
  * activity receipt rule (see the module header's "Monitors" section)
  * instead of being unconditionally settled on its very first event. `body`
- * is the raw notification payload claude-tmux extracted from the JSONL line
+ * is the raw notification payload the session tailer extracted from the JSONL line
  * (`taskNotificationContent(evt)` — the line's own `content`/
  * `message.content` string, wrapper tags included; may carry SEVERAL
  * `<task-notification>` blocks on one batched `queue-operation` enqueue
@@ -1747,16 +1966,16 @@ export function pumpWatcherForHoldCheck(taskId: string): void {
  * `settleSubagentById(id, "completed", "receipt")` unconditionally, since a
  * notification for a subagent/workflow/bg-shell row is always terminal.
  */
-export function handleBackgroundTaskNotification(
+export async function handleBackgroundTaskNotification(
   taskId: string,
   id: string,
   body: string,
   lineTimestampMs: number | null = null,
-): void {
+): Promise<void> {
   const watcher = watchers.get(taskId);
   if (watcher?.hasMonitor(id)) {
     try {
-      watcher.applyMonitorNotification(id, body, lineTimestampMs);
+      await watcher.applyMonitorNotification(id, body, lineTimestampMs);
     } catch (e) {
       console.error(`[claude-subagents] monitor notification apply failed for ${id}:`, e);
     }
@@ -1777,26 +1996,58 @@ export function handleBackgroundTaskNotification(
   // `hasAnyMonitor()` true does not imply `hasMonitor(id)` true and the probe
   // still earns its keep there.
   if (watcher && !watcher.hasAnyMonitor()) {
-    settleSubagentById(id, "completed", "receipt");
+    await settleSubagentById(id, "completed", "receipt");
     return;
   }
   if (MONITORS_ENABLED) {
     let row: Subagent | null = null;
     try {
-      row = subagentsDb.get(id);
+      row = await subagentsDb.get(id);
     } catch (e) {
       console.error(`[claude-subagents] DB lookup failed for background-task id ${id}:`, e);
     }
     if (row?.parentKind === "monitor") {
       try {
-        applyMonitorNotificationForRow(row, body, lineTimestampMs);
+        await applyMonitorNotificationForRow(row, body, lineTimestampMs);
       } catch (e) {
         console.error(`[claude-subagents] monitor notification (DB fallback) failed for ${id}:`, e);
       }
       return;
     }
   }
-  settleSubagentById(id, "completed", "receipt");
+  await settleSubagentById(id, "completed", "receipt");
+}
+
+/** What `attachSubagentWatcher` waits for, under the names it uses: it shadows
+ *  each one with a copy whose calls wait outside its lag label. The database
+ *  modules, then the helpers of this file that reach the database (or a file)
+ *  through this module's own, unwrapped, imports. */
+const dbModules = { runs, subagentsDb, tasks };
+const waitingHelpers = {
+  resolveRunId,
+  fireSettle,
+  fireParkedDiscovery,
+  persistMonitorEvent,
+  settleSubagentById,
+  cascadeWorkflowAgents,
+  readMeta,
+  lstat,
+};
+
+/** `lstat`, or null when the path is not there (or cannot be read). */
+function lstatOr(p: string): Stats | null {
+  try { return lstatSync(p); } catch { return null; }
+}
+
+/** `m` with every method call wrapped in `wrap` (the watcher's `idle`). */
+function callsOutsideLagLabel<M extends object>(m: M, wrap: <T>(p: Promise<T>) => Promise<T>): M {
+  return new Proxy(m, {
+    get(target, prop, receiver) {
+      const v: unknown = Reflect.get(target, prop, receiver);
+      if (typeof v !== "function") return v;
+      return (...args: unknown[]) => wrap(Promise.resolve((v as (...a: unknown[]) => unknown).apply(target, args)));
+    },
+  });
 }
 
 /**
@@ -1821,17 +2072,35 @@ export function attachSubagentWatcher(opts: {
   /** Fired the moment a subagent's own transcript emits an API-error line
    *  (`isApiErrorMessage: true`), right after this module has already
    *  settled that subagent's row `failed`. This module has no visibility
-   *  into the parent claude-tmux `SessionState` (see the module header —
+   *  into the parent session tailer's `SessionState` (see the module header —
    *  read-only w.r.t. the agent), so it cannot itself abort the main turn;
-   *  claude-tmux wires this to `signalSubagentApiError` to do that part.
+   *  the session tailer wires this to `signalSubagentApiError` to do that part.
    *  `runId` (the subagent's OWN parent run — `FileState.runId`, captured at
-   *  discovery time and stable thereafter) lets the claude-tmux side detect
+   *  discovery time and stable thereafter) lets the session tailer side detect
    *  a stale async subagent from an OLDER run erroring while a NEWER run is
    *  in flight on the same session, and no-op instead of wrongly aborting
    *  the new run. */
   onApiError?: (info: { subagentId: string; detail: string; runId: string }) => void;
 }): SubagentWatcherHandle {
   const { taskId } = opts;
+  // Every database call this watcher waits for, its own or a helper's, waits
+  // outside its lag label: the query runs on the database worker, so a stall
+  // while it is pending is not this watcher's work. Without this, a stall that
+  // landed during any of its pending database calls was blamed on the watcher.
+  // A new helper that waits goes into `waitingHelpers`.
+  const runs = callsOutsideLagLabel(dbModules.runs, idle);
+  const subagentsDb = callsOutsideLagLabel(dbModules.subagentsDb, idle);
+  const tasks = callsOutsideLagLabel(dbModules.tasks, idle);
+  const {
+    resolveRunId,
+    fireSettle,
+    fireParkedDiscovery,
+    persistMonitorEvent,
+    settleSubagentById,
+    cascadeWorkflowAgents,
+    readMeta,
+    lstat,
+  } = callsOutsideLagLabel(waitingHelpers, idle);
   // Make double-attach for the same task structurally impossible: whatever
   // was watching this task before (a stale reattach, a leftover from a prior
   // spawn) gets torn down before we build the new one.
@@ -1842,11 +2111,16 @@ export function attachSubagentWatcher(opts: {
       ready: Promise.resolve(),
       settled: Promise.resolve(),
       detach() { /* disabled */ },
-      pump() { /* disabled */ },
+      pump() { return Promise.resolve(); },
       syncSettled() { /* disabled */ },
       hasMonitor() { return false; },
-      applyMonitorNotification() { return false; },
+      applyMonitorNotification() { return Promise.resolve(false); },
       hasAnyMonitor() { return false; },
+      trackedStatus() { return null; },
+      runningIds() { return []; },
+      owesRow() { return false; },
+      oweRow() { /* disabled */ },
+      rowWrites: () => 0,
     };
   }
 
@@ -1891,7 +2165,10 @@ export function attachSubagentWatcher(opts: {
   // Mirrors `bgShellPending` exactly, including the `MONITOR_PENDING_MAX` cap.
   const monitorPending = new Map<string, { description: string | null; timeoutMs: number | null; persistent: boolean | null }>();
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let dirWatcher: FSWatcher | null = null;
+  // What the last pass saw of the subagents folder (mtime) and of the main
+  // transcript (size): `changedSinceLastPass` compares them between passes.
+  let seenDirMtime = -1;
+  let seenMainSize = -1;
   let detached = false;
   // Byte cursor into the MAIN session JSONL for `scanMainSignals` below —
   // independent of any per-subagent `FileState.offset`. Starts at 0 so a fresh
@@ -1901,8 +2178,27 @@ export function attachSubagentWatcher(opts: {
   // rehydration loop, which bounds that first read when the only reason to
   // scan is workflow signals.
   let mainOffset = 0;
-  // `Date.now()` of the last discovery or dir-watcher event — the idle clock
-  // for the deep-idle tier (`DEEP_IDLE_POLL_MS`). Only consulted while
+  // Where the main scan has read a `tool_result` for each `tool_use_id`: the
+  // start offset of the chunk that held the earliest such line. A subagent
+  // discovered after its result was read rewinds the scan to that chunk
+  // instead of to 0 (see `discover()`). One full rescan per new subagent
+  // re-read a 30 MB transcript up to 81 times for one task (~2.4 GB), the
+  // task with the most watcher stalls in core.log.
+  const toolResultChunkAt = new Map<string, number>();
+  // The lowest offset the main scan has read from; Infinity before its first
+  // read. Above 0 when the replay window (`applyReplayWindowClamp`) skipped
+  // older history, whose results `toolResultChunkAt` never saw.
+  let mainScannedFrom = Number.POSITIVE_INFINITY;
+  // Where the replay window cut the transcript, or -1. The first line read
+  // there is likely a fragment: a result id on it is not put on record, so a
+  // late key falls back to the full rewind instead of re-reading the fragment.
+  let windowCutAt = -1;
+  // The main-scan chunk a line failed in last, and how many passes in a row it
+  // failed (`retryMainChunk`).
+  let mainFailedChunk = -1;
+  let mainFailures = 0;
+  // `Date.now()` of the last discovery or change on disk — the idle clock for
+  // the deep-idle tier (`DEEP_IDLE_POLL_MS`). Only consulted while
   // `files.size === 0` (see `tick`): once any subagent is ever discovered,
   // `files.size` never goes back to 0 for this watcher's lifetime, so the
   // deep-idle tier is permanently disqualified from then on — exactly the
@@ -1917,7 +2213,7 @@ export function attachSubagentWatcher(opts: {
   // them (one DB query + stat per row) and replaying them from offset 0 on the
   // first cycle used to run as a single synchronous block inside the spawn /
   // reattach path and froze the whole Bun main thread (every HTTP route, SSE
-  // stream, tmux op and pipeline runner) for seconds to minutes. The work is
+  // stream, host call and pipeline runner) for seconds to minutes. The work is
   // now split into two `CoopJob`s — the SEED (this block: the rehydrate loop
   // plus the replay-window clamp) and the FIRST CYCLE (`createCycleJob(true)`,
   // defined next to `cycle`) — each a resumable state machine whose
@@ -1931,8 +2227,8 @@ export function attachSubagentWatcher(opts: {
   //    large file is drained across several slices). Order: seed →
   //    resolve `handle.ready` → `FAST_POLL_MS` pause (the spawn path's "beat to
   //    settle", exactly as the first tick always had) → first cycle → resolve
-  //    `handle.settled` → arm the steady-state `tick`. `cycle()`, `discover()`
-  //    and the dir watcher never run while either job is pending, and a
+  //    `handle.settled` → arm the steady-state `tick`. `cycle()` and
+  //    `discover()` never run while either job is pending, and a
   //    production `pump()` is a no-op meanwhile (see the handle's doc).
   //  • `manual` (tests): the seed runs synchronously inside attach
   //    (`step(Infinity)`), exactly where the old inline loop ran, so anything a
@@ -1961,19 +2257,92 @@ export function attachSubagentWatcher(opts: {
   // instantly eligible for `checkStale` on the very next pass).
   const attachedAt = Date.now();
 
+  // ── Saving rows ──────────────────────────────────────────────────────────
+  //
+  // This watcher's memory decides what a row says, and the database follows. A
+  // write that fails (the database worker restarting, say) therefore loses
+  // nothing: the row is OWED, and every pass writes the owed rows from memory
+  // before anything else, until each write lands. Nothing else repairs such a
+  // row: the transcript line or the quiet period that decided it is not seen
+  // twice, and a row left `running` holds its task for good. Both statements
+  // are idempotent, so a write that landed and only lost its reply can be
+  // repeated, and that repeat is what sends the frame and fires the hook.
+  const owedRows = new Map<string, () => Subagent>();
+  const rowWriteCount = new Map<string, number>();
+  const bumpRowWrites = (id: string) => rowWriteCount.set(id, (rowWriteCount.get(id) ?? 0) + 1);
+
+  /** How to read the row of a tracked `id` from memory, or null. */
+  function rowInMemory(id: string): (() => Subagent) | null {
+    const fs = files.get(id);
+    if (fs) return () => toSubagentShape(fs, taskId);
+    const w = workflows.get(id);
+    if (w) return () => toWorkflowShape(w, taskId);
+    const b = bgShells.get(id);
+    if (b) return () => toBgShellShape(b, taskId);
+    const m = monitors.get(id);
+    if (m) return () => toMonitorShape(m, taskId);
+    return null;
+  }
+
+  /** Write a row as memory has it, then tell the app: the tab strip's frame,
+   *  then the hold (pulled back for a running row, checked for release after a
+   *  settle). `kind` is `"new"` for a row this watcher just registered (a row
+   *  that is born settled never held the card, so it fires no release check),
+   *  `"status"` after a status change. Never throws: a failed write is owed. */
+  async function saveRow(shape: () => Subagent, kind: "new" | "status"): Promise<void> {
+    const written = shape();
+    const { id } = written;
+    const owed = owedRows.has(id);
+    bumpRowWrites(id);
+    try {
+      // An owed row may be missing, out of date or both.
+      // A detached watcher writes nothing more: the session's cleanup
+      // (`orphanRunning`) has the last word on its rows.
+      if (detached) return;
+      if (kind === "new" || owed) await subagentsDb.insertIfAbsent(written);
+      if (detached) return;
+      if (kind === "status" || owed) await subagentsDb.setStatus(id, written.status, written.endedAt);
+    } catch (e) {
+      if (!owed) console.error(`[claude-subagents] saving subagent ${id} failed; every pass writes it again until it lands:`, e);
+      owedRows.set(id, shape);
+      return;
+    } finally {
+      bumpRowWrites(id);
+    }
+    const row = shape();
+    const running = row.status === "running";
+    // Settled (or resumed) while the write was in flight: the other flow's own
+    // write may have run before this one, so write what memory says now.
+    if (row.status !== written.status) owedRows.set(id, shape);
+    // An owed settle of a container has not released its agents yet.
+    else if (owed && row.parentKind === "workflow" && !running && !(await cascadeWorkflowAgents(taskId, row, 0))) return;
+    else owedRows.delete(id);
+    emitLifecycleForRow(row, running ? "started" : "finished");
+    if (running) await fireParkedDiscovery(taskId);
+    else if (kind === "status") await fireSettle(taskId, row.runId ?? undefined);
+  }
+
+  /** Write every owed row again; the first thing each pass does. */
+  async function saveOwedRows(): Promise<void> {
+    for (const shape of [...owedRows.values()]) {
+      if (detached) return;
+      await saveRow(shape, "status");
+    }
+  }
+
   /** Rehydrate ONE persisted subagent row into the in-memory maps. The body of
    *  the old synchronous `for (const row of listForTask(taskId))` loop, moved
    *  verbatim — each `return` below is the old `continue`. */
-  function seedRow(row: Subagent): void {
+  async function seedRow(row: Subagent): Promise<void> {
     // OpenCode child sessions: `sourcePath` is not a file, and
     // opencode-subagents.ts owns their status — never rehydrate them here.
     if (row.parentKind === "opencode_subagent" || row.sourcePath.startsWith("opencode-session:")) return;
-    // A GitHub Copilot subagent row belongs to the copilot driver: its events
-    // were persisted from the copilot run's own JSONL by the orchestrator's
-    // copilot sink, and it has no Claude transcript to tail. Seeding it as a
-    // JSONL subagent would, after a copilot -> claude-code harness switch,
-    // re-read (and re-map with the Claude mapper) whatever `sourcePath` named.
-    if (row.parentKind === "copilot_subagent") return;
+    // A GitHub Copilot or Antigravity subagent row belongs to its own driver:
+    // the orchestrator persists it from what that driver reports, and it has no
+    // Claude transcript to tail. Seeding it as a JSONL subagent would, after a
+    // switch to claude-code, re-read (and re-map with the Claude mapper)
+    // whatever `sourcePath` named.
+    if (row.parentKind === "copilot_subagent" || row.parentKind === "antigravity_subagent") return;
     if (row.parentKind === "workflow") {
       // Container rows are directory-backed: they must never enter `files`
       // (nothing to tail) and must never be resurrected here — a row the DB
@@ -1985,7 +2354,7 @@ export function attachSubagentWatcher(opts: {
           id: row.id,
           dir: row.sourcePath,
           description: row.description,
-          runId: row.runId ?? resolveRunId(taskId) ?? row.id,
+          runId: row.runId ?? (await resolveRunId(taskId)) ?? row.id,
           status: row.status,
           startedAt: row.startedAt,
           endedAt: row.endedAt,
@@ -2016,11 +2385,11 @@ export function attachSubagentWatcher(opts: {
         // more to tail" rather than crashing rehydration.
         let offset = 0;
         if (row.sourcePath) {
-          try { offset = statSync(row.sourcePath).size; } catch { /* offset stays 0 */ }
+          try { offset = (await lstat(row.sourcePath)).size; } catch { /* offset stays 0 */ }
         }
         bgShells.set(row.id, {
           id: row.id,
-          runId: row.runId ?? resolveRunId(taskId) ?? row.id,
+          runId: row.runId ?? (await resolveRunId(taskId)) ?? row.id,
           toolUseId: row.toolUseId ?? null,
           description: row.description,
           // Not persisted — a restart loses the specific Bash `timeout`;
@@ -2076,10 +2445,10 @@ export function attachSubagentWatcher(opts: {
         //     resurrected by a stray later event, matching this module's
         //     "don't presume resurrectable" default for a status this
         //     rule doesn't otherwise recognise.
-        const receiptSettled = runs.hasLineUuidPrefixForSubagent(taskId, row.id, `monitor:${row.id}:terminal:`);
+        const receiptSettled = await runs.hasLineUuidPrefixForSubagent(taskId, row.id, `monitor:${row.id}:terminal:`);
         monitors.set(row.id, {
           id: row.id,
-          runId: row.runId ?? resolveRunId(taskId) ?? row.id,
+          runId: row.runId ?? (await resolveRunId(taskId)) ?? row.id,
           toolUseId: row.toolUseId ?? null,
           description: row.description,
           // Neither is persisted — a restart loses the specific
@@ -2104,10 +2473,10 @@ export function attachSubagentWatcher(opts: {
     // rows too. This is what repairs already-stuck prod rows on restart.
     let toolUseId = row.toolUseId ?? null;
     if (!toolUseId) {
-      const meta = readMeta(subagentsDir, row.id);
+      const meta = await readMeta(subagentsDir, row.id, subagentsDir);
       if (meta.toolUseId) {
         toolUseId = meta.toolUseId;
-        subagentsDb.setToolUseId(row.id, meta.toolUseId);
+        await subagentsDb.setToolUseId(row.id, meta.toolUseId);
       }
     }
     // Replay floor (W1): the source file's size RIGHT NOW, before this
@@ -2130,20 +2499,22 @@ export function attachSubagentWatcher(opts: {
     // `Number.MAX_SAFE_INTEGER` makes every batch from this row read as
     // replay until a later `statSync` succeeds and the real size is used.
     let replayFloor = 0;
-    if (existsSync(row.sourcePath)) {
-      try {
-        replayFloor = statSync(row.sourcePath).size;
-      } catch {
-        replayFloor = Number.MAX_SAFE_INTEGER;
-      }
+    // One async `lstat` (off the main thread, no-follow: the file is agent
+    // writable) replaces the old `existsSync` + `statSync` pair: ENOENT is "no
+    // file", any other failure is "exists but unmeasurable".
+    try {
+      replayFloor = (await lstat(row.sourcePath)).size;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") replayFloor = Number.MAX_SAFE_INTEGER;
     }
+    const seen = await runs.seenLineUuidsForSubagent(taskId, row.id);
     files.set(row.id, {
       subagentId: row.id,
       parentKind: row.parentKind,
-      runId: row.runId ?? resolveRunId(taskId) ?? row.id,
+      runId: row.runId ?? (await resolveRunId(taskId)) ?? row.id,
       offset: 0,
       replayFloor,
-      seen: runs.seenLineUuidsForSubagent(taskId, row.id),
+      seen,
       sawEndOfTurn: false,
       lastAppendAt: attachedAt,
       status: row.status,
@@ -2183,7 +2554,7 @@ export function attachSubagentWatcher(opts: {
   // tool_result correlation), start the workflow scan `REPLAY_WINDOW_BYTES`
   // from the end instead of at 0. The tool_result path is untouched — it still
   // gets its full replay when it needs one, and `discover()` still rewinds to
-  // 0 outright when a new correlation key shows up.
+  // 0 when a new correlation key shows up while that older history is unread.
   //
   // Accepted edges: (1) the first line read is very likely a partial one; it
   // fails `JSON.parse` and is skipped, which is exactly what a truncated line
@@ -2199,7 +2570,10 @@ export function attachSubagentWatcher(opts: {
       if (!needsFullReplay) {
         try {
           const size = statSync(opts.jsonlPath).size;
-          if (size > REPLAY_WINDOW_BYTES) mainOffset = size - REPLAY_WINDOW_BYTES;
+          if (size > REPLAY_WINDOW_BYTES) {
+            mainOffset = size - REPLAY_WINDOW_BYTES;
+            windowCutAt = mainOffset;
+          }
         } catch { /* no main JSONL yet — offset 0 is already right */ }
       }
     }
@@ -2211,31 +2585,47 @@ export function attachSubagentWatcher(opts: {
    *  Runs the replay-window clamp when the last row is done (also after a
    *  logged failure, as the old inline sequence did). */
   function createSeedJob(): CoopJob {
-    let rows: Subagent[] | null = null;
+    // Ids in the order of the first `listForTask` snapshot. The snapshot can be
+    // several slices old, so each slice re-reads the task's rows ONCE (not one
+    // primary-key read per row) and seeds each row as it is NOW: a row settled
+    // (or deleted) while the seed yielded must not come back as running.
+    let order: string[] | null = null;
     let idx = 0;
     let finished = false;
+    let dbDown = false;
     return {
-      step(deadlineMs: number): boolean {
+      async step(deadlineMs: number): Promise<boolean> {
         if (finished) return true;
-        if (detached) { finished = true; return true; }
-        try {
-          if (rows === null) rows = subagentsDb.listForTask(taskId);
-          while (idx < rows.length) {
-            const listed = rows[idx++]!;
-            if (!files.has(listed.id) && !workflows.has(listed.id) && !bgShells.has(listed.id) && !monitors.has(listed.id)) {
-              // The snapshot can be several slices old: a row settled (or
-              // deleted) while the seed yielded must be seeded as it is NOW,
-              // or a receipt-closed monitor / settled subagent would come
-              // back as running. One primary-key read per row.
-              const row = subagentsDb.get(listed.id);
-              if (row && row.taskId === taskId) seedRow(row);
+        for (;;) {
+          if (detached) { finished = true; return true; }
+          try {
+            const current = await subagentsDb.listForTask(taskId);
+            if (order === null) order = current.map((r) => r.id);
+            const byId = new Map(current.map((r) => [r.id, r] as const));
+            while (idx < order.length) {
+              if (detached) { finished = true; return true; }
+              const id = order[idx]!;
+              if (!files.has(id) && !workflows.has(id) && !bgShells.has(id) && !monitors.has(id)) {
+                const row = byId.get(id);
+                if (row && row.taskId === taskId) await seedRow(row);
+              }
+              idx++;
+              if (idx < order.length && performance.now() >= deadlineMs) return false;
             }
-            if (idx < rows.length && performance.now() >= deadlineMs) return false;
+          } catch (e) {
+            // degrade gracefully — a bad rehydration row must not crash reattach —
+            // but still log so a silently-empty subagent list is diagnosable.
+            if (!dbDown) console.error(`[claude-subagents] rehydration failed for task ${taskId}:`, e);
+            if (isDbWorkerError(e)) {
+              // The database worker is restarting: a row skipped here would
+              // never be tracked again, and a running one would hold its task.
+              // Go on from the same row once it answers.
+              dbDown = true;
+              await idle(new Promise<void>((resolve) => setTimeout(resolve, FAST_POLL_MS)));
+              continue;
+            }
           }
-        } catch (e) {
-          // degrade gracefully — a bad rehydration row must not crash reattach —
-          // but still log so a silently-empty subagent list is diagnosable.
-          console.error(`[claude-subagents] rehydration failed for task ${taskId}:`, e);
+          break;
         }
         finished = true;
         applyReplayWindowClamp();
@@ -2244,21 +2634,9 @@ export function attachSubagentWatcher(opts: {
     };
   }
 
-  function emitLifecycle(fs: FileState, phase: "started" | "finished"): void {
-    const payload: SubagentEvent = { phase, subagent: toSubagentShape(fs, taskId) };
-    emitFn?.({
-      runId: fs.runId,
-      taskId,
-      stream: "subagent",
-      data: JSON.stringify(payload),
-      ts: Date.now(),
-      subagentId: fs.subagentId,
-    });
-  }
-
   /** Call the per-attach `onApiError` hook, never letting a throwing hook
    *  reach `tailFile`/`cycle` — mirrors `fireSettle`/`fireParkedDiscovery`'s
-   *  posture exactly: this hook runs orchestrator logic (claude-tmux's
+   *  posture exactly: this hook runs orchestrator logic (the session tailer's
    *  `signalSubagentApiError`, which does DB-adjacent session-state work) we
    *  don't control, and a bad handler must not take the tail (or the poll
    *  timer driving it) down. */
@@ -2271,7 +2649,7 @@ export function attachSubagentWatcher(opts: {
   }
 
   /** Pick up newly-created `agent-*.jsonl` files. */
-  function discover(): void {
+  async function discover(): Promise<void> {
     let entries: string[];
     if (!isPlainDirBelow(projectDir, subagentsDir)) return;
     try { entries = readdirSync(subagentsDir); } catch { return; }
@@ -2280,12 +2658,13 @@ export function attachSubagentWatcher(opts: {
       if (!m) continue;
       const id = m[1]!;
       if (files.has(id)) continue;
-      const runId = resolveRunId(taskId);
+      const runId = await resolveRunId(taskId);
       // Without a run to attach to we can't persist (run_events.run_id is NOT
       // NULL). In practice a live session always has a run; skip defensively
       // and retry on a later tick if that ever isn't true.
       if (!runId) continue;
-      const meta = readMeta(subagentsDir, id);
+      const meta = await readMeta(subagentsDir, id, subagentsDir);
+      if (files.has(id) || detached) continue; // registered (or torn down) while we awaited
       const startedAt = Date.now();
       const fs: FileState = {
         subagentId: id,
@@ -2315,13 +2694,39 @@ export function attachSubagentWatcher(opts: {
       };
       files.set(id, fs);
       lastChangeAt = Date.now();
-      subagentsDb.insertIfAbsent(toSubagentShape(fs, taskId));
       // A new correlation key may have a tool_result the scan already read
-      // past (its lines were consumed while only siblings were pending) —
-      // rewind for one full rescan rather than strand the row until reboot.
-      if (fs.toolUseId) mainOffset = 0;
-      emitLifecycle(fs, "started");
-      fireParkedDiscovery(taskId);
+      // past (its lines were consumed while only siblings were pending):
+      // rewind so it is read again rather than strand the row until reboot.
+      if (fs.toolUseId) rewindMainScanFor(fs.toolUseId);
+      await saveRow(() => toSubagentShape(fs, taskId), "new");
+    }
+  }
+
+  /** Rewind the main scan so a tool_result for `toolUseId` it already read past
+   *  is read again: to the chunk where it was seen, or not at all when it was
+   *  never seen (it is still ahead, and the next batch has the new key
+   *  pending). Only when the scan skipped older history (the replay window)
+   *  can an unseen result lie behind it; then the rewind is to 0, once, since
+   *  that full read makes the record complete. */
+  function rewindMainScanFor(toolUseId: string): void {
+    const at = toolResultChunkAt.get(toolUseId);
+    if (at !== undefined) {
+      if (at < mainOffset) mainOffset = at;
+    } else if (mainScannedFrom > 0) {
+      mainOffset = 0;
+    }
+  }
+
+  /** Record the `tool_use_id`s of the `tool_result` blocks on a main-JSONL
+   *  line, for `rewindMainScanFor`. A substring test and a regex, never a
+   *  parse: an id taken from a line that is not a real result only costs a
+   *  rewind, which is what every new key used to cost. */
+  function noteToolResults(line: string, chunkStart: number): void {
+    if (!line.includes('"tool_result"')) return;
+    for (const m of line.matchAll(TOOL_USE_ID_IN_LINE)) {
+      const id = m[1]!;
+      const prev = toolResultChunkAt.get(id);
+      if (prev === undefined || chunkStart < prev) toolResultChunkAt.set(id, chunkStart);
     }
   }
 
@@ -2355,13 +2760,12 @@ export function attachSubagentWatcher(opts: {
    *  flip-back guard (fix 1). Same path-normalization posture as
    *  `workflowForDir` (fix 10) — `path.resolve` both sides of the DB fallback
    *  comparison too. */
-  function containerStatusForDir(dir: string): SubagentStatus | null {
+  async function containerStatusForDir(dir: string): Promise<SubagentStatus | null> {
     const w = workflowForDir(dir);
     if (w) return w.status;
     try {
       const resolved = path.resolve(dir);
-      const row = subagentsDb
-        .listForTask(taskId)
+      const row = (await subagentsDb.listForTask(taskId))
         .find((r) => r.parentKind === "workflow" && path.resolve(r.sourcePath) === resolved);
       return row?.status ?? null;
     } catch {
@@ -2373,10 +2777,7 @@ export function attachSubagentWatcher(opts: {
    * Should this file keep being tailed even though its row is no longer
    * `running`? Only for a workflow agent whose CONTAINER is still running.
    *
-   * Steady-state tailing is restricted to `running` files, and the dir watcher
-   * that would otherwise catch a late append is armed on `subagents/` and is
-   * NOT recursive — so it never fires for writes inside
-   * `subagents/workflows/<wf>/`. A workflow agent can be settled EARLY relative
+   * Steady-state tailing is restricted to `running` files. A workflow agent can be settled EARLY relative
    * to its transcript (its `journal.jsonl` receipt lands before the last lines
    * flush — which is the whole point of the receipt), and without this its tab
    * would be permanently truncated: the missing lines are never read again.
@@ -2402,19 +2803,19 @@ export function attachSubagentWatcher(opts: {
    * Idempotent in both directions: an id we already track in memory is left
    * alone, and an id whose row already exists in the DB is rehydrated with the
    * status the DB has — so replaying the main JSONL from offset 0 on every
-   * reattach can never resurrect a settled workflow. `insertIfAbsent` is the
+   * reattach can never resurrect a settled workflow. `saveRow`'s insert is the
    * only write.
    */
-  function registerWorkflowContainer(
+  async function registerWorkflowContainer(
     id: string,
     dir: string,
     description: string | null,
     toolUseId: string | null,
-  ): void {
+  ): Promise<void> {
     if (workflows.has(id)) return;
     if (!wfJournals.has(dir)) wfJournals.set(dir, 0);
 
-    const existing = subagentsDb.get(id);
+    const existing = await subagentsDb.get(id);
     // An id that already belongs to a row of a DIFFERENT kind is left entirely
     // alone: adopting it here would let the workflow completion notification
     // settle someone else's agent. (Harness ids collide only if claude's own
@@ -2425,7 +2826,7 @@ export function attachSubagentWatcher(opts: {
         id,
         dir: existing.sourcePath || dir,
         description: existing.description,
-        runId: existing.runId ?? resolveRunId(taskId) ?? id,
+        runId: existing.runId ?? (await resolveRunId(taskId)) ?? id,
         status: existing.status,
         startedAt: existing.startedAt,
         endedAt: existing.endedAt,
@@ -2435,7 +2836,7 @@ export function attachSubagentWatcher(opts: {
       return;
     }
 
-    const runId = resolveRunId(taskId);
+    const runId = await resolveRunId(taskId);
     // No run to attach to — same defensive skip `discover()` makes; a later
     // tick re-sees the same launch line only if the offset was rewound, so
     // rather than rely on that, leave the id untracked and let the next
@@ -2460,11 +2861,9 @@ export function attachSubagentWatcher(opts: {
     };
     workflows.set(id, w);
     lastChangeAt = Date.now();
-    subagentsDb.insertIfAbsent(toWorkflowShape(w, taskId));
-    emitLifecycleForRow(toWorkflowShape(w, taskId), "started");
     // A workflow launched on a follow-up turn must pull a parked (`review`)
     // card back to `running`, exactly like a freshly-discovered subagent.
-    fireParkedDiscovery(taskId);
+    await saveRow(() => toWorkflowShape(w, taskId), "new");
   }
 
   /** Pick up workflow transcript dirs and the `agent-*.jsonl` files inside
@@ -2473,7 +2872,7 @@ export function attachSubagentWatcher(opts: {
    *  a workflow). Each agent file becomes an ordinary tailed `FileState`, so
    *  its events land subagentId-tagged and it settles through the existing
    *  end_turn-idle path with no special casing downstream. */
-  function discoverWorkflowAgents(): void {
+  async function discoverWorkflowAgents(): Promise<void> {
     if (!WORKFLOWS_ENABLED) return;
     let dirs: string[];
     if (!isPlainDirBelow(projectDir, workflowsDir)) return;
@@ -2494,7 +2893,7 @@ export function attachSubagentWatcher(opts: {
       // many agents into the same dir in one pass; the container's status
       // cannot change mid-loop (nothing in this loop settles anything), so
       // recomputing it per file was pure waste.
-      const containerStatus = containerStatusForDir(dir);
+      const containerStatus = await containerStatusForDir(dir);
       const bornSettled = containerStatus !== null && containerStatus !== "running";
       // Fix 11 — rewind this dir's journal cursor AT MOST ONCE per pass, only
       // if the pass actually discovered ≥1 new agent file here — not once per
@@ -2505,9 +2904,10 @@ export function attachSubagentWatcher(opts: {
         if (!m) continue;
         const id = m[1]!;
         if (files.has(id)) continue;
-        const runId = resolveRunId(taskId);
+        const runId = await resolveRunId(taskId);
         if (!runId) continue; // same defensive skip as `discover()`
-        const meta = readMeta(dir, id);
+        const meta = await readMeta(dir, id, workflowsDir);
+        if (files.has(id) || detached) continue; // registered (or torn down) while we awaited
         const now = Date.now();
         const filePath = path.join(dir, name);
         // W7 — settle-on-discovery under an already-settled container.
@@ -2566,21 +2966,14 @@ export function attachSubagentWatcher(opts: {
         files.set(id, fs);
         lastChangeAt = Date.now();
         discoveredAny = true;
-        subagentsDb.insertIfAbsent(toSubagentShape(fs, taskId));
-        if (bornSettled) {
-          emitLifecycle(fs, "finished");
-        } else {
-          emitLifecycle(fs, "started");
-          // Only a genuinely-running discovery should be able to pull a
-          // parked task back — a row born settled has no hold implications
-          // (W7's whole point).
-          fireParkedDiscovery(taskId);
-        }
+        // Only a genuinely-running discovery pulls a parked task back — a row
+        // born settled has no hold implications (W7's whole point).
+        await saveRow(() => toSubagentShape(fs, taskId), "new");
       }
       // W6 — journal cursor rewind. A `result` receipt naming an agent
       // discovered in THIS pass may already have been consumed by
       // `tailJournals` before that row existed — the same readdir-visibility
-      // race `discover()`'s `mainOffset = 0` rewind covers for the main-JSONL
+      // race `discover()`'s rewind (`rewindMainScanFor`) covers for the main-JSONL
       // scan, mirrored here for the per-workflow journal cursor.
       // `settleSubagentById` is idempotent, so replaying an already-applied
       // receipt costs nothing — fix 11 only trims the rewind to once per
@@ -2600,7 +2993,7 @@ export function attachSubagentWatcher(opts: {
    * `settleSubagentById` is idempotent, so a receipt for a row the idle path
    * already completed is a free no-op.
    */
-  function tailJournals(): void {
+  async function tailJournals(): Promise<void> {
     if (!WORKFLOWS_ENABLED) return;
     for (const [dir, offset] of wfJournals) {
       try {
@@ -2618,7 +3011,7 @@ export function attachSubagentWatcher(opts: {
             if (o.type !== "result" || typeof o.agentId !== "string") continue;
             // Fix 4 — this is the harness's own authoritative completion
             // receipt, so it settles with `source: "receipt"`.
-            settleSubagentById(o.agentId, "completed", "receipt");
+            await settleSubagentById(o.agentId, "completed", "receipt");
           } catch { /* one malformed receipt must not abort the rest */ }
         }
       } catch (e) {
@@ -2660,7 +3053,7 @@ export function attachSubagentWatcher(opts: {
    * `tailFile`'s "a batch straddling the replay floor is conservatively
    * treated as replay for one extra tick" trade-off.
    */
-  function tailBgShells(): void {
+  async function tailBgShells(): Promise<void> {
     for (const b of bgShells.values()) {
       if (b.status !== "running" || !b.outputPath) continue;
       const batchStart = b.offset;
@@ -2668,8 +3061,19 @@ export function attachSubagentWatcher(opts: {
       if (!text) continue;
       b.offset = next;
       b.lastAppendAt = Date.now();
-      const row = runs.appendEvent(b.runId, "stdout", text, `bgshell:${b.id}:${batchStart}`, b.id);
-      if (row) emitFn?.({ id: row.id, runId: b.runId, taskId, stream: "stdout", data: text, ts: row.ts, subagentId: b.id });
+      const runId = b.runId;
+      const bgId = b.id;
+      try {
+        await idle(appendAndEmit(
+          runId,
+          () => runs.appendEvent(runId, "stdout", text, `bgshell:${bgId}:${batchStart}`, bgId),
+          (row) => underLagLabel(() => {
+            if (row) emitFn?.({ id: row.id, runId, taskId, stream: "stdout", data: text, ts: row.ts, subagentId: bgId });
+          }),
+        ));
+      } catch (e) {
+        console.error(`[claude-subagents] failed to persist bg-shell output for ${bgId}:`, e);
+      }
     }
   }
 
@@ -2679,7 +3083,7 @@ export function attachSubagentWatcher(opts: {
    *  The delta is read in `readChunkBytes` chunks (see `TAIL_READ_CHUNK_BYTES`)
    *  and each chunk's complete lines are dispatched before the next is read.
    *  With the default `deadlineMs` (`Infinity`) every chunk is drained in this
-   *  one call — the steady-state cycle, the dir watcher and manual `pump()`
+   *  one call — the steady-state cycle and manual `pump()`
    *  see exactly the outcome of the old single read. The cooperative first
    *  cycle passes its slice deadline: once a chunk is done and the deadline
    *  has passed, this returns `false` with `fs.offset` resting on a line
@@ -2701,19 +3105,50 @@ export function attachSubagentWatcher(opts: {
    *  is judged against the drain's starting offset, so chunking (and a
    *  drain spread over several slices) never changes which bytes count as
    *  replay. */
-  function tailFile(fs: FileState, deadlineMs = Infinity, batchStart = fs.offset): boolean {
+  /** Rows whose stored path the transcript worker refused (outside the dirs
+   *  this watcher may read): logged once each, then settled `orphaned` so a row
+   *  that can never be tailed stops holding its task. `allowedRoot` stays as is. */
+  async function noteRefusedTranscriptPath(fs: FileState): Promise<void> {
+    // The "logged once" mark lives on the row's own FileState, so it is dropped
+    // with the row instead of accumulating in a separate set.
+    if (fs.refusalLogged) return;
+    fs.refusalLogged = true;
+    console.warn(
+      `[claude-subagents] transcript path refused for subagent ${fs.subagentId} of task ${taskId}: not under this session's ${fs.parentKind === "workflow_agent" ? "workflows" : "subagents"} directory; settling it as orphaned`,
+    );
+    if (fs.status === "running") await settleSubagentById(fs.subagentId, "orphaned");
+  }
+
+  async function tailFile(fs: FileState, deadlineMs = Infinity, batchStart = fs.offset): Promise<boolean> {
+    // The directory the transcript worker validates the path against: the
+    // subagents dir, or the workflows tree for a workflow agent.
+    const root = fs.parentKind === "workflow_agent" ? workflowsDir : subagentsDir;
     for (;;) {
-      const { lines, next, more } = readAppendedLinesSync(fs.sourcePath, fs.offset, readChunkBytes);
-      if (next === fs.offset) return true; // nothing complete appended
-      fs.offset = next;
-      dispatchTailedLines(fs, lines, batchStart);
-      if (!more) return true;
+      let chunk;
+      try {
+        chunk = await idle(getTranscriptClient().readChunk(fs.sourcePath, fs.offset, readChunkBytes, root));
+      } catch (e) {
+        // The worker refused the path (not a plain location under `root`: the
+        // old read treated that as "nothing here") or failed. Either way the
+        // cursor stays put and a later pass retries.
+        if (e instanceof TranscriptClientError && e.code === "EINVAL") {
+          await noteRefusedTranscriptPath(fs);
+        } else {
+          console.error(`[claude-subagents] transcript read failed for ${fs.subagentId}:`, e);
+        }
+        return true;
+      }
+      if (detached) return true; // torn down while the read was in flight: touch nothing
+      if (chunk.nextOffset === fs.offset) return true; // nothing complete appended
+      fs.offset = chunk.nextOffset;
+      await dispatchTailedLines(fs, chunk.lines, batchStart);
+      if (chunk.eof) return true;
       if (performance.now() >= deadlineMs) return false;
     }
   }
 
   /** The per-chunk half of `tailFile`: dispatch one chunk's complete lines. */
-  function dispatchTailedLines(fs: FileState, lines: string[], batchStart: number): void {
+  async function dispatchTailedLines(fs: FileState, lines: ParsedLine[], batchStart: number): Promise<void> {
     // Fix 1 (general guard) — a workflow agent whose CONTAINER is settled must
     // never flip back to `running`, independent of `replayFloor`. The floor
     // covers the discovery-time case (a row born under an already-settled
@@ -2727,14 +3162,35 @@ export function attachSubagentWatcher(opts: {
     // per drain only makes it more current when a drain spans several
     // cooperative slices. Cheap — a plain map lookup, falling back to one DB
     // scan only when this watcher never saw the launch line.
-    const containerSettled =
-      fs.parentKind === "workflow_agent" &&
-      (() => {
-        const status = containerStatusForDir(path.dirname(fs.sourcePath));
-        return status !== null && status !== "running";
-      })();
-    for (const line of lines) {
-      if (!line) continue;
+    let containerSettled = false;
+    if (fs.parentKind === "workflow_agent") {
+      const status = await containerStatusForDir(path.dirname(fs.sourcePath));
+      containerSettled = status !== null && status !== "running";
+    }
+    // The chunk's events, inserted with ONE `appendEvents` call per flush (one
+    // transaction, ids in order) instead of an autocommit insert per event.
+    // Flushed before any status write that, in the old per-event order, came
+    // AFTER the earlier lines' events and BEFORE this line's (the flip-back
+    // and the api-error settle), and once more when the chunk ends.
+    let chunks: PendingChunk[] = [];
+    const flushChunks = async (): Promise<void> => {
+      if (chunks.length === 0) return;
+      const batch = chunks;
+      chunks = [];
+      // The inserts are waited for outside the lag label; the live sends right
+      // after each one are attach work and run under it.
+      await idle(persistSubagentChunks(fs.runId, taskId, fs.subagentId, batch, underLagLabel));
+    };
+    try {
+    for (const pl of lines) {
+      if (pl.error === TOO_LARGE_ERROR) {
+        // A single line over the worker's per-line cap: skipped (the cursor is
+        // already past it), counted once here rather than read into memory.
+        tooLargeSkipped++;
+        console.error(`[claude-subagents] skipped an over-long line in ${fs.sourcePath} (${tooLargeSkipped} so far for task ${taskId})`);
+        continue;
+      }
+      if (!pl.raw) continue;
       // Line-level dedup (the mapper can fire onChunk several times per line —
       // one per content block — all sharing the line uuid, so we must gate on
       // the line, not per onChunk call). Peek the uuid + end_turn first.
@@ -2757,7 +3213,10 @@ export function attachSubagentWatcher(opts: {
       // resumed agent) may resurrect a `receiptSettled` row.
       let lineType: string | undefined;
       try {
-        const o = JSON.parse(line) as {
+        // The worker already parsed the line; a parse failure arrives as
+        // `pl.error` and falls through to the mapper's stderr chunk below.
+        if (pl.error !== undefined) throw new Error(pl.error);
+        const o = pl.parsed as {
           uuid?: unknown;
           type?: unknown;
           message?: { stop_reason?: unknown };
@@ -2783,7 +3242,7 @@ export function attachSubagentWatcher(opts: {
         }
         // Also mirror `user` lines' `permissionMode`, not just the dedicated
         // `system`/`permission-mode` marker lines: `mapParsedEventToChunks`'s
-        // `case "user"` (claude-tmux.ts) emits the SAME `permission-mode: X`
+        // `case "user"` (claude-transcript.ts) emits the SAME `permission-mode: X`
         // status chunk off a `user` line's `permissionMode` as a fallback
         // signal, gated on `lastPermissionMode`. A subagent JSONL with no
         // marker lines at all (the common case) would otherwise never advance
@@ -2890,15 +3349,13 @@ export function attachSubagentWatcher(opts: {
         fs.apiErrored = false;
         fs.staleSettled = false;
         fs.receiptSettled = false;
-        subagentsDb.setStatus(fs.subagentId, "running", null);
-        emitLifecycle(fs, "started");
-        fireParkedDiscovery(taskId);
+        await flushChunks();
+        await saveRow(() => toSubagentShape(fs, taskId), "status");
       }
-      const { endOfTurn } = mapJsonlEventToChunks(
-        line,
+      const { endOfTurn } = mapTailedLine(
+        pl,
         (stream, data, lineUuid) => {
-          const row = runs.appendEvent(fs.runId, stream, data, lineUuid ?? null, fs.subagentId);
-          if (row) emitFn?.({ id: row.id, runId: fs.runId, taskId, stream, data, ts: row.ts, subagentId: fs.subagentId });
+          chunks.push({ stream, data, lineUuid: lineUuid ?? null });
         },
         // Ask the mapper to carry this line's uuid on its own api-error
         // `status` chunk too (unlike the MAIN stream's `dispatchLine`,
@@ -2928,32 +3385,29 @@ export function attachSubagentWatcher(opts: {
       // rehydrated row must not be mistaken for a fresh failure.
       if (apiErrorInfo !== null && batchStart >= fs.replayFloor) {
         // Settle immediately — do NOT wait for `DONE_IDLE_MS`. Mirrors
-        // `checkDone`'s completed block, but `failed` instead of
-        // `completed`; DB write must land before `fireSettle` for the same
-        // reason noted there (the orchestrator's release predicate reads
-        // `subagentsDb.hasRunning`).
+        // `checkDone`'s completed block, but `failed` instead of `completed`.
         fs.status = "failed";
         fs.endedAt = fs.lastAppendAt;
         fs.apiErrored = true;
-        subagentsDb.setStatus(fs.subagentId, "failed", fs.endedAt);
-        emitLifecycle(fs, "finished");
-        fireSettle(taskId, fs.runId);
+        await flushChunks();
+        await saveRow(() => toSubagentShape(fs, taskId), "status");
         fireApiError({ subagentId: fs.subagentId, detail: apiErrorInfo.detail, runId: fs.runId });
       }
+    }
+    } finally {
+      await flushChunks();
     }
   }
 
   /** Flip subagents to `completed` once their transcript ends + goes quiet. */
-  function checkDone(now: number): void {
+  async function checkDone(now: number): Promise<void> {
     for (const fs of files.values()) {
       if (fs.status === "running" && fs.sawEndOfTurn && now - fs.lastAppendAt > DONE_IDLE_MS) {
         fs.status = "completed";
         fs.endedAt = now;
-        subagentsDb.setStatus(fs.subagentId, "completed", now);
-        emitLifecycle(fs, "finished");
-        // The DB write above must land before the orchestrator's release
-        // predicate (which reads subagentsDb.hasRunning) can see it as done.
-        fireSettle(taskId, fs.runId);
+        // `saveRow` fires the settle hook only once its write landed: the
+        // orchestrator's release predicate reads `subagentsDb.hasRunning`.
+        await saveRow(() => toSubagentShape(fs, taskId), "status");
       }
     }
   }
@@ -2976,9 +3430,9 @@ export function attachSubagentWatcher(opts: {
    * BETWEEN agent waves — so it is settled only by its completion
    * notification or the generic orphan paths, never by staleness.
    *
-   * Same DB-write-before-`fireSettle` ordering as `checkDone`, for the same
-   * reason: the orchestrator's release predicate reads `subagentsDb.hasRunning`
-   * and must see the write.
+   * Same DB-write-before-`fireSettle` ordering as `checkDone` (`saveRow`), for
+   * the same reason: the orchestrator's release predicate reads
+   * `subagentsDb.hasRunning` and must see the write.
    *
    * If the agent WAS actually still alive and later appends again, W1's
    * beyond-floor flip-back in `tailFile` returns the row to `running` — a
@@ -2987,7 +3441,8 @@ export function attachSubagentWatcher(opts: {
    * default (10 minutes) keeps that bounce rare; `AGETOR_SUBAGENT_STALE_MS`
    * exists for the operator/test who needs a different threshold.
    */
-  function checkStale(now: number): void {
+  async function checkStale(now: number): Promise<void> {
+    if (sdkOwned(taskId)) return; // the host's task list decides, never a quiet period (plan §7.8)
     for (const fs of files.values()) {
       if (
         fs.status === "running" &&
@@ -3001,9 +3456,7 @@ export function attachSubagentWatcher(opts: {
         // stale-settled synchronous subagent has no other fallback settle
         // signal left (see `FileState.staleSettled`'s doc).
         fs.staleSettled = true;
-        subagentsDb.setStatus(fs.subagentId, "completed", now);
-        emitLifecycle(fs, "finished");
-        fireSettle(taskId, fs.runId);
+        await saveRow(() => toSubagentShape(fs, taskId), "status");
       }
     }
   }
@@ -3052,7 +3505,8 @@ export function attachSubagentWatcher(opts: {
    * settle never will, so it permanently drops out of this per-tick
    * `statSync` watch instead of paying it forever.
    */
-  function checkBgShellCeiling(now: number): void {
+  async function checkBgShellCeiling(now: number): Promise<void> {
+    if (sdkOwned(taskId)) return; // the host's task list decides, never a ceiling (plan §7.8)
     for (const b of bgShells.values()) {
       if (b.status === "running") {
         const ceiling = (b.timeoutMs ?? BG_SHELL_DEFAULT_TIMEOUT_MS) + BG_SHELL_TIMEOUT_MARGIN_MS;
@@ -3060,9 +3514,7 @@ export function attachSubagentWatcher(opts: {
           b.status = "completed";
           b.endedAt = now;
           b.settleFloor = b.offset;
-          subagentsDb.setStatus(b.id, "completed", now);
-          emitLifecycleForRow(toBgShellShape(b, taskId), "finished");
-          fireSettle(taskId);
+          await saveRow(() => toBgShellShape(b, taskId), "status");
         }
         continue;
       }
@@ -3094,9 +3546,7 @@ export function attachSubagentWatcher(opts: {
         // `lastAppendAt` at its stale pre-settle value (which would make it
         // instantly re-eligible for the ceiling on the very next pass).
         b.lastAppendAt = now;
-        subagentsDb.setStatus(b.id, "running", null);
-        emitLifecycleForRow(toBgShellShape(b, taskId), "started");
-        fireParkedDiscovery(taskId);
+        await saveRow(() => toBgShellShape(b, taskId), "status");
       }
     }
   }
@@ -3106,12 +3556,13 @@ export function attachSubagentWatcher(opts: {
    * against the `tool_result` blocks whose `tool_use_id` equals a tracked
    * `running` subagent's `toolUseId` — the fallback for a synchronous
    * top-level subagent whose own transcript never gets a terminal end_turn
-   * line and gets no task-notification either (see claude-tmux.ts's
+   * line and gets no task-notification either (see claude-session-tailer.ts's
    * `fireBackgroundTaskSettled` for that other path). A subagent discovered
    * AFTER the offset has already advanced past its tool_result (a
    * readdir-visibility race while a sibling kept the scan running) is covered
-   * by `discover()` rewinding `mainOffset` to 0 for one full rescan — settles
-   * are idempotent, so re-reading old lines is harmless.
+   * by `discover()` rewinding `mainOffset` to the chunk where that result was
+   * read (`rewindMainScanFor`) — settles are idempotent, so re-reading old
+   * lines is harmless.
    *
    * W2 — async-stub guard. When `Agent(run_in_background: true)` launches a
    * subagent, claude writes an IMMEDIATE `tool_result` for the launching
@@ -3143,7 +3594,7 @@ export function attachSubagentWatcher(opts: {
    * this batch) falls through to normal settle handling instead of being
    * wrongly marked async.
    */
-  function scanLineForToolResult(line: string, pending: FileState[]): void {
+  async function scanLineForToolResult(line: string, pending: FileState[]): Promise<void> {
     // Cheap prefilter before any JSON.parse: the launching `tool_use` line
     // and a `<tool-use-id>` notification tag also contain this id string,
     // so a substring hit is NOT sufficient on its own — it only narrows
@@ -3185,7 +3636,7 @@ export function attachSubagentWatcher(opts: {
           fs.isAsync = true;
           fs.toolUseId = null;
         } else {
-          settleSubagentById(fs.subagentId, "completed");
+          await settleSubagentById(fs.subagentId, "completed");
         }
       }
     }
@@ -3198,7 +3649,7 @@ export function attachSubagentWatcher(opts: {
    * the completion notification will carry), `transcriptDir` (where its agents
    * write), and a human label (`workflowName`, falling back to `summary`).
    */
-  function scanLineForWorkflowLaunch(line: string): void {
+  async function scanLineForWorkflowLaunch(line: string): Promise<void> {
     // Two cheap substring prefilters before the parse — the overwhelming
     // majority of main-JSONL lines have neither.
     if (!line.includes("local_workflow") || !line.includes("async_launched")) return;
@@ -3239,25 +3690,25 @@ export function attachSubagentWatcher(opts: {
         }
       }
     }
-    registerWorkflowContainer(id, dir, description, toolUseId);
+    await registerWorkflowContainer(id, dir, description, toolUseId);
   }
 
   /**
    * COMPLETION notification detection — the restart-safe backstop, generalized
    * (W3) beyond just workflow containers. A live session settles a container
-   * through claude-tmux's `<task-notification>` handler (`settleSubagentById`
+   * through the session tailer's `<task-notification>` handler (`settleSubagentById`
    * by `<task-id>`, which IS the container PK, so that path needed no
    * changes); but after boot reconciliation only this watcher is armed — no
-   * tmux tailer — so the same notification has to be recognised here too.
+   * live tailer — so the same notification has to be recognised here too.
    * Both on-disk shapes (the `queue-operation` enqueue line and the synthetic
    * `user` message) embed the tag verbatim, so one regex covers both.
    *
    * Superseded rationale: earlier, a `<task-id>` naming a regular (non-
    * workflow) background subagent was deliberately left to "the existing
-   * paths" — the reasoning being that claude-tmux's own live dispatch
+   * paths" — the reasoning being that the session tailer's own live dispatch
    * (`fireBackgroundTaskSettled`) would catch it. That reasoning doesn't
-   * survive a restart: claude-tmux's dispatch is one-shot and dedup'd, never
-   * re-issued on reattach, so once the tmux tailer that originally would have
+   * survive a restart: the session tailer's dispatch is one-shot and dedup'd, never
+   * re-issued on reattach, so once the session tailer that originally would have
    * seen it is gone, NOTHING settles that row's live notification ever again
    * — this scan is the only restart-safe path left for an async agent. It is
    * now safe to widen the match to `files` (ordinary tracked rows) as well as
@@ -3318,7 +3769,7 @@ export function attachSubagentWatcher(opts: {
    * containers, plain rows, and bg shells still skip (and log) on an
    * unrecognised `<status>` exactly as before.
    */
-  function scanLineForTaskNotification(line: string): void {
+  async function scanLineForTaskNotification(line: string): Promise<void> {
     if (!line.includes("<task-notification>") || !line.includes("<task-id>")) return;
     // Finding #5 — the enclosing line's own `timestamp`, read once per line
     // (not once per notification block — every block on one batched line
@@ -3349,7 +3800,7 @@ export function attachSubagentWatcher(opts: {
       if (mon) {
         // The scan works on raw line text; decode the fragment so the hash
         // and the persisted event text match what the live path sees.
-        applyMonitorNotification(id, decodeJsonStringFragment(body), lineTimestampMs);
+        await applyMonitorNotification(id, decodeJsonStringFragment(body), lineTimestampMs);
         continue;
       }
 
@@ -3364,7 +3815,7 @@ export function attachSubagentWatcher(opts: {
 
       const w = workflows.get(id);
       if (w) {
-        if (w.status === "running") settleSubagentById(id, "completed", "receipt");
+        if (w.status === "running") await settleSubagentById(id, "completed", "receipt");
         continue;
       }
       // Not a container id this watcher knows — check whether it names an
@@ -3374,7 +3825,7 @@ export function attachSubagentWatcher(opts: {
       // the id matches neither.
       const fs = files.get(id);
       if (fs && fs.status === "running") {
-        settleSubagentById(id, "completed", "receipt");
+        await settleSubagentById(id, "completed", "receipt");
         continue;
       }
       // Nor a `files` row — check `bgShells` (a bg shell's `backgroundTaskId`
@@ -3395,7 +3846,7 @@ export function attachSubagentWatcher(opts: {
       if (b) {
         b.receiptSettled = true;
         b.settleFloor = null;
-        if (b.status === "running") settleSubagentById(id, "completed", "receipt");
+        if (b.status === "running") await settleSubagentById(id, "completed", "receipt");
       }
     }
   }
@@ -3475,7 +3926,7 @@ export function attachSubagentWatcher(opts: {
    * returns — mirrors `registerWorkflowContainer`'s idempotence posture. A
    * settled row must never be resurrected by its own replayed launch stub.
    * Review fix R7 — the correlated `tool_use_id`'s `bgShellPending` entry is
-   * now consumed BEFORE that early return, not after: a replayed stub still
+   * now consumed on that early return too: a replayed stub still
    * names a real launch's pending entry, and leaving it behind wastes one of
    * `BG_SHELL_PENDING_MAX`'s 50 slots permanently (nothing will ever consume
    * it again) and can evict a genuinely live pending launch once the cap is
@@ -3506,7 +3957,7 @@ export function attachSubagentWatcher(opts: {
    * doesn't parse to a sane past instant (defensive — not expected to fail
    * on the verified live shape).
    */
-  function scanLineForBgShellStub(line: string): void {
+  async function scanLineForBgShellStub(line: string): Promise<void> {
     if (!line.includes("backgroundTaskId")) return;
     let parsed: {
       type?: unknown;
@@ -3548,12 +3999,15 @@ export function attachSubagentWatcher(opts: {
     const toolUseId = chosen?.toolUseId ?? null;
     const contentText = chosen?.content ?? null;
 
-    // Review fix R7 — consume the pending entry BEFORE the replay
-    // early-return below, not after (see the doc above for why).
+    // Review fix R7 — the pending entry is consumed on the replay early-return
+    // below too (see the doc above for why). The lookup comes first: if it
+    // fails, this line is read again and still needs the entry.
+    const known = bgShells.has(id);
+    const runId = known ? null : await resolveRunId(taskId);
     const pending = toolUseId ? bgShellPending.get(toolUseId) : undefined;
     if (toolUseId) bgShellPending.delete(toolUseId);
 
-    if (bgShells.has(id)) return; // replay of an already-known id — see doc above
+    if (known) return; // replay of an already-known id — see doc above
 
     // Best-effort output-path parse — see the doc above for why a miss must
     // never block row creation. Review fix R8 — tolerates spaces in the
@@ -3564,7 +4018,6 @@ export function attachSubagentWatcher(opts: {
       : null;
     const outputPath = pathMatch ? pathMatch[1]! : null;
 
-    const runId = resolveRunId(taskId);
     // Same defensive skip `discover()`/`registerWorkflowContainer` make — no
     // run to attach events to. In practice a live session always has one.
     if (!runId) return;
@@ -3591,9 +4044,7 @@ export function attachSubagentWatcher(opts: {
     };
     bgShells.set(id, b);
     lastChangeAt = Date.now();
-    subagentsDb.insertIfAbsent(toBgShellShape(b, taskId));
-    emitLifecycleForRow(toBgShellShape(b, taskId), "started");
-    fireParkedDiscovery(taskId);
+    await saveRow(() => toBgShellShape(b, taskId), "new");
   }
 
   /**
@@ -3686,7 +4137,7 @@ export function attachSubagentWatcher(opts: {
    * replay early-return, so a replayed stub can't permanently strand a slot
    * of the pending map's cap.
    */
-  function scanLineForMonitorStub(line: string): void {
+  async function scanLineForMonitorStub(line: string): Promise<void> {
     if (!line.includes('"taskId"') || !line.includes("Monitor started")) return;
     let parsed: {
       type?: unknown;
@@ -3725,14 +4176,15 @@ export function attachSubagentWatcher(opts: {
       null;
     const toolUseId = chosen?.toolUseId ?? null;
 
-    // Consume the pending entry BEFORE the replay early-return below, not
-    // after — mirrors `scanLineForBgShellStub`'s review fix R7.
+    // Consume the pending entry on the replay early-return too, but only after
+    // the lookup — mirrors `scanLineForBgShellStub`'s review fix R7.
+    const known = monitors.has(id);
+    const runId = known ? null : await resolveRunId(taskId);
     const pending = toolUseId ? monitorPending.get(toolUseId) : undefined;
     if (toolUseId) monitorPending.delete(toolUseId);
 
-    if (monitors.has(id)) return; // replay of an already-known id
+    if (known) return; // replay of an already-known id
 
-    const runId = resolveRunId(taskId);
     if (!runId) return; // same defensive skip every other launch scan makes
 
     const now = Date.now();
@@ -3758,9 +4210,7 @@ export function attachSubagentWatcher(opts: {
     };
     monitors.set(id, m);
     lastChangeAt = Date.now();
-    subagentsDb.insertIfAbsent(toMonitorShape(m, taskId));
-    emitLifecycleForRow(toMonitorShape(m, taskId), "started");
-    fireParkedDiscovery(taskId);
+    await saveRow(() => toMonitorShape(m, taskId), "new");
   }
 
   /**
@@ -3777,19 +4227,19 @@ export function attachSubagentWatcher(opts: {
    *
    * `lineTimestampMs` (finding #5) — the enclosing main-JSONL line's own
    * `timestamp`: `scanLineForTaskNotification` reads it off the raw line,
-   * and the live orchestrator dispatch forwards the one claude-tmux parsed
+   * and the live orchestrator dispatch forwards the one the session tailer parsed
    * (`handleBackgroundTaskNotification`'s fourth argument), so both paths
    * bucket the same line under the same dedup key. Threaded straight
    * through to `persistMonitorEvent`; `undefined`/`null` falls back to that
    * function's hash-only key.
    */
-  function applyMonitorNotification(id: string, body: string, lineTimestampMs?: number | null): boolean {
+  async function applyMonitorNotification(id: string, body: string, lineTimestampMs?: number | null): Promise<boolean> {
     const m = monitors.get(id);
     if (!m) return false;
     const block = extractNotificationBlockForId(body, id);
     if (block === null) return false;
     const { isTerminal, eventText } = parseMonitorNotificationBlock(block);
-    if (eventText) persistMonitorEvent(m.runId, taskId, id, block, eventText, isTerminal, lineTimestampMs);
+    if (eventText) await persistMonitorEvent(m.runId, taskId, id, block, eventText, isTerminal, lineTimestampMs);
 
     if (isTerminal) {
       // Unconditional receipt latch, mirroring `scanLineForTaskNotification`'s
@@ -3798,7 +4248,7 @@ export function attachSubagentWatcher(opts: {
       // `receiptSettled` here keeps a later stray line from ever flipping it
       // back — the harness's own authoritative receipt outranks the guess.
       m.receiptSettled = true;
-      if (m.status === "running") settleSubagentById(id, "completed", "receipt");
+      if (m.status === "running") await settleSubagentById(id, "completed", "receipt");
       return true;
     }
 
@@ -3826,9 +4276,7 @@ export function attachSubagentWatcher(opts: {
       // within the same tick (the oscillation this finding is about).
       m.timeoutMs = null;
       m.persistent = null;
-      subagentsDb.setStatus(id, "running", null);
-      emitLifecycleForRow(toMonitorShape(m, taskId), "started");
-      fireParkedDiscovery(taskId);
+      await saveRow(() => toMonitorShape(m, taskId), "status");
     }
     return false;
   }
@@ -3873,7 +4321,8 @@ export function attachSubagentWatcher(opts: {
    * TIMED branch entirely on its very next check), this closes the
    * oscillation for good rather than just narrowing its window.
    */
-  function checkMonitorCeiling(now: number): void {
+  async function checkMonitorCeiling(now: number): Promise<void> {
+    if (sdkOwned(taskId)) return; // the host's task list decides, never a ceiling (plan §7.8)
     for (const m of monitors.values()) {
       if (m.status !== "running") continue;
       const timed = m.persistent === false && m.timeoutMs != null;
@@ -3885,9 +4334,7 @@ export function attachSubagentWatcher(opts: {
       m.status = "completed";
       m.endedAt = now;
       m.ceilingSettled = true;
-      subagentsDb.setStatus(m.id, "completed", now);
-      emitLifecycleForRow(toMonitorShape(m, taskId), "finished");
-      fireSettle(taskId);
+      await saveRow(() => toMonitorShape(m, taskId), "status");
     }
   }
 
@@ -3944,6 +4391,12 @@ export function attachSubagentWatcher(opts: {
     lines: string[];
     idx: number;
     more: boolean;
+    /** The file offset the current chunk (`lines`) was read from. */
+    chunkStart: number;
+    /** A line of the current chunk failed: the chunk is read again. */
+    failed: boolean;
+    /** The failure was the database worker being down. */
+    dbDown: boolean;
     /** Built once per batch and shared across its lines AND chunks (see
      *  `scanLineForToolResult`'s fix-6 note) — exactly as when the batch was
      *  one read. */
@@ -3954,12 +4407,39 @@ export function attachSubagentWatcher(opts: {
    *  past its complete lines (a partial trailing line is re-read next time).
    *  `false` = nothing complete left to read. */
   function readMainChunk(scan: MainScan): boolean {
-    const { lines, next, more } = readAppendedLinesSync(opts.jsonlPath, mainOffset, readChunkBytes);
+    const start = mainOffset;
+    const { lines, next, more } = readAppendedLinesSync(opts.jsonlPath, start, readChunkBytes);
     scan.more = more;
-    if (next === mainOffset) return false;
+    if (next === start) return false;
     mainOffset = next;
+    mainScanBytesRead += next - start;
     scan.lines = lines;
     scan.idx = 0;
+    scan.chunkStart = start;
+    scan.failed = false;
+    scan.dbDown = false;
+    if (start < mainScannedFrom) mainScannedFrom = start;
+    return true;
+  }
+
+  /** A line of `scan`'s chunk failed before it could register what it announces
+   *  (a lookup rejected while the database worker restarted, say; a failed row
+   *  WRITE never gets here, see `saveRow`): move the cursor back to the chunk's
+   *  start so the next pass reads it again, since nothing else re-reads a
+   *  consumed line. Re-reading is harmless (every signal is idempotent).
+   *  `false` once the chunk has been read again `MAIN_CHUNK_RETRIES` times,
+   *  passes that found the database worker down not counted: it is left behind,
+   *  so one bad line can't hold up every signal after it. */
+  function retryMainChunk(scan: MainScan): boolean {
+    if (scan.chunkStart !== mainFailedChunk) mainFailures = 0;
+    mainFailedChunk = scan.chunkStart;
+    if (!scan.dbDown) mainFailures++;
+    if (mainFailures > MAIN_CHUNK_RETRIES) {
+      console.error(`[claude-subagents] main transcript chunk at ${scan.chunkStart} of task ${taskId} failed ${mainFailures} times; leaving it behind`);
+      mainFailedChunk = -1;
+      return false;
+    }
+    mainOffset = Math.min(mainOffset, scan.chunkStart);
     return true;
   }
 
@@ -3972,7 +4452,7 @@ export function attachSubagentWatcher(opts: {
     const pending = [...files.values()].filter((fs) => fs.status === "running" && fs.toolUseId);
     if (pending.length === 0 && !WORKFLOWS_ENABLED && !BG_SHELLS_ENABLED && !MONITORS_ENABLED) return null;
 
-    const scan: MainScan = { lines: [], idx: 0, more: false, pending };
+    const scan: MainScan = { lines: [], idx: 0, more: false, chunkStart: mainOffset, failed: false, dbDown: false, pending };
     return readMainChunk(scan) ? scan : null;
   }
 
@@ -3982,23 +4462,41 @@ export function attachSubagentWatcher(opts: {
    *  chunk of it — is exhausted. Each call makes progress before it can
    *  return `false`: a call that finds the current chunk spent reads the next
    *  one and starts on its lines before the first deadline check. */
-  function stepMainScan(scan: MainScan, deadlineMs: number): boolean {
+  async function stepMainScan(scan: MainScan, deadlineMs: number): Promise<boolean> {
     for (;;) {
       if (scan.idx >= scan.lines.length && (!scan.more || !readMainChunk(scan))) return true;
       const { lines, pending } = scan;
       while (scan.idx < lines.length) {
+        const fragment = scan.idx === 0 && scan.chunkStart === windowCutAt;
         const line = lines[scan.idx++]!;
-        if (line) scanMainLine(line, pending);
+        if (line) {
+          if (!fragment) noteToolResults(line, scan.chunkStart);
+          try {
+            await scanMainLine(line, pending);
+          } catch (e) {
+            // The rest of the chunk is still read now; the chunk is read again
+            // on the next pass.
+            if (!scan.failed && scan.chunkStart !== mainFailedChunk) {
+              console.error(`[claude-subagents] main transcript line failed for task ${taskId}:`, e);
+            }
+            scan.failed = true;
+            if (isDbWorkerError(e)) scan.dbDown = true;
+          }
+        }
         if (scan.idx % MAIN_SCAN_LINES_PER_CHECK === 0 && scan.idx < lines.length && performance.now() >= deadlineMs) {
           return false;
         }
       }
+      // Later chunks wait for the failed one: signals are read in file order.
+      if (scan.failed && retryMainChunk(scan)) return true;
+      // Read cleanly at last, or as part of a chunk cut elsewhere.
+      if (!scan.failed && mainFailedChunk >= scan.chunkStart && mainFailedChunk < mainOffset) mainFailedChunk = -1;
       if (scan.more && performance.now() >= deadlineMs) return false;
     }
   }
 
-  function scanMainLine(line: string, pending: FileState[]): void {
-    if (pending.length > 0) scanLineForToolResult(line, pending);
+  async function scanMainLine(line: string, pending: FileState[]): Promise<void> {
+    if (pending.length > 0) await scanLineForToolResult(line, pending);
     if (WORKFLOWS_ENABLED) {
       // Launch before completion: on a replay-from-0 both lines are in this
       // same batch, and in file order the launch always precedes its
@@ -4006,59 +4504,52 @@ export function attachSubagentWatcher(opts: {
       // was down is registered and then settled within one pass, never left
       // holding the card. Same ordering argument applies to the bg-shell
       // and monitor pairs below.
-      scanLineForWorkflowLaunch(line);
+      await scanLineForWorkflowLaunch(line);
     }
     if (BG_SHELLS_ENABLED) {
       scanLineForBgShellLaunch(line);
-      scanLineForBgShellStub(line);
+      await scanLineForBgShellStub(line);
     }
     if (MONITORS_ENABLED) {
       scanLineForMonitorLaunch(line);
-      scanLineForMonitorStub(line);
+      await scanLineForMonitorStub(line);
     }
     if (
       WORKFLOWS_ENABLED ||
       (BG_SHELLS_ENABLED && bgShells.size > 0) ||
       (MONITORS_ENABLED && monitors.size > 0)
     ) {
-      scanLineForTaskNotification(line);
+      await scanLineForTaskNotification(line);
     }
   }
 
-  /** Synchronous whole-batch scan (steady-state cycles). The first cycle uses
-   *  `beginMainScan` + `stepMainScan` directly so it can yield mid-batch. */
-  function scanMainSignals(): void {
-    const scan = beginMainScan();
-    if (scan) stepMainScan(scan, Infinity);
+  /** A grown main transcript is a sign of life: every launch and every resume
+   *  of a subagent starts with a line there. */
+  function noteMainSize(): void {
+    const size = lstatOr(opts.jsonlPath)?.size ?? -1;
+    if (size === seenMainSize) return;
+    seenMainSize = size;
+    lastChangeAt = Date.now();
   }
 
-  function armDirWatcher(): void {
-    if (dirWatcher || !isPlainDirBelow(projectDir, subagentsDir)) return;
-    try {
-      dirWatcher = fsWatch(subagentsDir, { persistent: false }, () => {
-        if (detached) return;
-        // Any dir-watcher event is a life signal for the deep-idle tier,
-        // independent of whether it turns out to be a new subagent file.
-        lastChangeAt = Date.now();
-        // The watcher is armed by the first cycle's head, which is still
-        // replaying every transcript cooperatively. Tailing all files here
-        // would be one big synchronous block (and race the job's per-file
-        // pass); skip — the first cycle drains every file, and later cycles'
-        // `discover()` + never-read/settled-growth backstops pick up anything
-        // this notification announced.
-        if (!firstCycleDone) return;
-        try {
-          discover();
-          discoverWorkflowAgents();
-          for (const fs of files.values()) tailFile(fs);
-        } catch { /* never crash the watcher */ }
-      });
-    } catch { /* fs.watch unsupported on this FS — the poll backstop covers it */ }
+  /** Note what this pass is about to list, so a change from here on is the
+   *  next one's. */
+  function noteSeenOnDisk(): void {
+    noteMainSize();
+    seenDirMtime = lstatOr(subagentsDir)?.mtimeMs ?? -1;
+  }
+
+  /** Between passes (`IDLE_PROBE_MS`): whether a subagent file may have
+   *  appeared since the last pass listed the folder. */
+  function changedSinceLastPass(): boolean {
+    noteMainSize();
+    return (lstatOr(subagentsDir)?.mtimeMs ?? -1) !== seenDirMtime;
   }
 
   /** One discover → tail → done-check cycle as a resumable job. Phases, in
    *  the exact order of the old synchronous `cycle()`:
-   *   0. head — `armDirWatcher`, `discover`, `discoverWorkflowAgents`
+   *   0. head — `saveOwedRows`, `noteSeenOnDisk`, `discover`,
+   *      `discoverWorkflowAgents`
    *   1. files — tail each known file, in `readChunkBytes` chunks with a
    *      deadline check between them, so even one huge transcript is spread
    *      over several slices (`curTail` keeps the file being drained, and its
@@ -4066,13 +4557,18 @@ export function attachSubagentWatcher(opts: {
    *   2. journals + bg shells
    *   3. main-JSONL signal scan (sliced by line, read chunk by chunk)
    *   4. `checkDone` / `checkStale` / ceilings, stamped with `nowFn()`
-   *  `tailAll` marks the FIRST cycle, which tails every file (even completed
-   *  ones) to drain a reattach backlog. A throw anywhere abandons the rest of
-   *  the cycle — the old `cycle()`'s "swallow — never crash the timer" — and a
-   *  `detach()` between slices abandons it too. The files phase walks the live
-   *  `files.values()` iterator (like the old `for...of`), so a row added during
-   *  the walk is visited and a deleted one skipped. */
-  function createCycleJob(tailAll: boolean, nowFn: () => number): CoopJob {
+   *  `kind`: `"first"` is the FIRST cycle, which tails every file (even
+   *  completed ones) to drain a reattach backlog; `"steady"` is the ordinary
+   *  tick. A throw anywhere abandons the rest of the cycle — the old
+   *  `cycle()`'s "swallow — never crash the timer" — and a `detach()` between
+   *  slices abandons it too. The files phase walks the live `files.values()`
+   *  iterator (like the old `for...of`), so a row added during the walk is
+   *  visited and a deleted one skipped. */
+  type CycleKind = "first" | "steady";
+  function createCycleJob(kind: CycleKind, nowFn: () => number): CoopJob {
+    // Only the initial reattach cycle forces tailing every settled file; a
+    // steady one stats them, so only files whose size grew are opened/tailed.
+    const tailAll = kind === "first";
     let phase = 0;
     let fileIter: IterableIterator<FileState> | null = null;
     // The file phase 1 is draining, when a deadline cut its drain short:
@@ -4082,36 +4578,36 @@ export function attachSubagentWatcher(opts: {
     let mainScan: MainScan | null = null;
     let mainScanBegun = false;
     return {
-      step(deadlineMs: number): boolean {
+      async step(deadlineMs: number): Promise<boolean> {
         if (phase >= 5) return true;
         if (detached) { phase = 5; return true; }
         try {
           if (phase === 0) {
-            armDirWatcher();
-            discover();
-            discoverWorkflowAgents();
+            await saveOwedRows();
+            noteSeenOnDisk();
+            await discover();
+            await discoverWorkflowAgents();
             fileIter = files.values();
             phase = 1;
           }
           if (phase === 1) {
             // Steady-state: only re-stat/re-read `running` files (plus a couple of
             // narrow exceptions below). Completed ones keep no per-tick cost beyond
-            // fix 3's cheap `statSync` backstop; a resume also re-opens them via the
-            // dir watcher's append notification (see `armDirWatcher`, which tails
-            // ALL files) where available. The first cycle is the exception — it
-            // tails everything to drain a reattach backlog — as is a settled
-            // workflow agent whose workflow is still live (`tailPastSettle`), which
-            // the non-recursive dir watcher cannot cover.
+            // fix 3's cheap `statSync`, which is how a resume re-opens them. The first
+            // cycle is the exception — it tails everything to drain a reattach
+            // backlog — as is a settled workflow agent whose workflow is still live
+            // (`tailPastSettle`).
             for (;;) {
+              if (detached) { phase = 5; return true; }
               if (curTail) {
                 // Resume the file a previous slice's deadline cut short, with
                 // its drain's original `batchStart` (see `tailFile`).
                 const t = curTail;
                 let drained = true;
                 if (t.guarded) {
-                  try { drained = tailFile(t.fs, deadlineMs, t.batchStart); } catch { /* see fix 3 below */ }
+                  try { drained = await tailFile(t.fs, deadlineMs, t.batchStart); } catch { /* see fix 3 below */ }
                 } else {
-                  drained = tailFile(t.fs, deadlineMs, t.batchStart);
+                  drained = await tailFile(t.fs, deadlineMs, t.batchStart);
                 }
                 if (!drained) return false;
                 curTail = null;
@@ -4128,28 +4624,20 @@ export function attachSubagentWatcher(opts: {
               // tab would render permanently empty.
               if (tailAll || fs.status === "running" || tailPastSettle(fs) || fs.offset === 0) {
                 const batchStart = fs.offset;
-                if (!tailFile(fs, deadlineMs, batchStart)) {
+                if (!(await tailFile(fs, deadlineMs, batchStart))) {
                   curTail = { fs, batchStart, guarded: false };
                   return false;
                 }
               } else {
-                // Fix 3 — poll backstop for post-settle resume detection. Before
-                // this, a settled regular row's later growth was only ever seen via
-                // the `fs.watch` dir watcher (steady-state polling above only
-                // re-tails `running`/never-read/`tailPastSettle` rows), which makes
-                // resume detection watcher-only: non-deterministic under manual
-                // `pump()`-driven tests, and silently unavailable on filesystems
-                // where `fs.watch` isn't supported (the dir watcher's own `armDirWatcher`
-                // already tolerates that — "the poll backstop covers it" — but until
-                // now there wasn't one for this specific case). A `statSync` per
-                // non-running row is microsecond-cheap, so doing it every cycle for
-                // every settled row is not a meaningful cost even on a task with many
-                // subagents. Guarded: a file that vanished (or is momentarily
-                // unreadable) is skipped, not treated as an error — the dir watcher
-                // or a later tick picks it up if it reappears.
+                // Fix 3 — post-settle resume detection: a settled regular row
+                // whose transcript grew. A `statSync` per non-running row is
+                // microsecond-cheap, so doing it every cycle for every settled
+                // row is not a meaningful cost. Guarded: a file that vanished
+                // (or is momentarily unreadable) is skipped, not treated as an
+                // error — a later tick picks it up if it reappears.
                 try {
                   const batchStart = fs.offset;
-                  if (statSync(fs.sourcePath).size > batchStart && !tailFile(fs, deadlineMs, batchStart)) {
+                  if (statSync(fs.sourcePath).size > batchStart && !(await tailFile(fs, deadlineMs, batchStart))) {
                     curTail = { fs, batchStart, guarded: true };
                     return false;
                   }
@@ -4159,8 +4647,8 @@ export function attachSubagentWatcher(opts: {
             }
           }
           if (phase === 2) {
-            tailJournals();
-            if (BG_SHELLS_ENABLED) tailBgShells();
+            await tailJournals();
+            if (BG_SHELLS_ENABLED) await tailBgShells();
             phase = 3;
             if (performance.now() >= deadlineMs) return false;
           }
@@ -4169,41 +4657,92 @@ export function attachSubagentWatcher(opts: {
               mainScanBegun = true;
               mainScan = beginMainScan();
             }
-            if (mainScan && !stepMainScan(mainScan, deadlineMs)) return false;
+            if (mainScan && !(await stepMainScan(mainScan, deadlineMs))) return false;
             phase = 4;
             if (performance.now() >= deadlineMs) return false;
           }
           if (phase === 4) {
             const now = nowFn();
-            checkDone(now);
-            checkStale(now);
-            if (BG_SHELLS_ENABLED) checkBgShellCeiling(now);
-            if (MONITORS_ENABLED) checkMonitorCeiling(now);
+            await checkDone(now);
+            await checkStale(now);
+            if (BG_SHELLS_ENABLED) await checkBgShellCeiling(now);
+            if (MONITORS_ENABLED) await checkMonitorCeiling(now);
             phase = 5;
           }
-        } catch { phase = 5; /* swallow — never crash the timer */ }
+        } catch (e) {
+          phase = 5; // never crash the timer: abandon this cycle; the next pass retries
+          console.error(`[claude-subagents] watcher pass failed for task ${taskId}:`, e);
+        }
         return phase >= 5;
       },
     };
   }
 
-  /** One discover → tail → done-check pass, with no scheduling side effects.
-   *  A no-op while the seed / first cycle is still pending: those own the
-   *  watcher's state until they finish (see the cooperative-jobs comment). */
-  function cycle(now: number): void {
-    if (detached || !seedDone || !firstCycleDone) return;
-    createCycleJob(false, () => now).step(Infinity);
+  // ── Pass scheduling ──────────────────────────────────────────────────────
+  // At most ONE pass (a tick or a `pump`) runs per watcher at a time.
+  // `withPass` serializes them; a tick that finds one in flight is skipped (the
+  // next is armed when the pass ends).
+  let passTail: Promise<void> = Promise.resolve();
+  let passesInFlight = 0;
+  async function withPass<T>(fn: () => Promise<T>, kind: CycleKind = "steady"): Promise<T> {
+    const prev = passTail;
+    let release!: () => void;
+    passTail = new Promise<void>((resolve) => { release = resolve; });
+    passesInFlight++;
+    try {
+      await prev;
+      passStatsState.counts[kind]++;
+      passStatsState.active++;
+      passStatsState.maxActive = Math.max(passStatsState.maxActive, passStatsState.active);
+      try {
+        return await fn();
+      } finally {
+        passStatsState.active--;
+      }
+    } finally {
+      passesInFlight--;
+      release();
+    }
   }
 
-  function tick(): void {
+  /** Run a job to completion: one synchronous drain in `manual` (test) mode,
+   *  else in `jobSliceMs` slices with a yield to the event loop between them. */
+  async function executeJob(job: CoopJob): Promise<void> {
+    if (opts.manual) {
+      await job.step(Infinity);
+      return;
+    }
+    await runJob(job);
+  }
+
+  /** One discover → tail → done-check pass. A no-op while the seed / first
+   *  cycle is still pending: those own the watcher's state until they finish
+   *  (see the cooperative-jobs comment). Always a cooperative job in
+   *  production, queued behind any pass already running. */
+  async function cycle(now: number): Promise<void> {
+    if (detached || !seedDone || !firstCycleDone) return;
+    await withPass(() => executeJob(createCycleJob("steady", () => now)));
+  }
+
+  async function tick(): Promise<void> {
+    timer = null;
     if (detached) return;
     const now = Date.now();
-    cycle(now);
-    scheduleNext(now);
+    // A pass already in flight (a `pump`) covers this tick:
+    // skip it rather than queue a second one behind it.
+    if (passesInFlight === 0) {
+      try {
+        await cycle(now);
+      } catch (e) {
+        console.error(`[claude-subagents] tick failed for task ${taskId}:`, e);
+      }
+    }
+    if (!detached) scheduleNext(Date.now());
   }
 
   /** Arm the next steady-state tick: fast while anything is running, deep-idle
-   *  once nothing was ever discovered, else slow. */
+   *  once nothing has changed for a while, else slow. Between two ticks that
+   *  are far apart, look at the disk every `IDLE_PROBE_MS`. */
   function scheduleNext(now: number): void {
     // A live workflow CONTAINER counts as "running" for cadence purposes even
     // when no agent file is open right now: between waves it is the only thing
@@ -4217,53 +4756,112 @@ export function attachSubagentWatcher(opts: {
       [...bgShells.values()].some((b) => b.status === "running") ||
       [...monitors.values()].some((m) => m.status === "running");
     let delay: number;
-    if (anyRunning) {
+    // A row or a chunk of the main transcript that still has to be repaired is
+    // unfinished work too, even when nothing in memory runs any more.
+    if (anyRunning || owedRows.size > 0 || mainFailedChunk >= 0) {
       delay = FAST_POLL_MS;
-    } else if (files.size === 0 && workflows.size === 0 && wfJournals.size === 0 && bgShells.size === 0
-               && monitors.size === 0 && now - lastChangeAt >= DEEP_IDLE_AFTER_MS) {
-      // Never discovered a subagent, a workflow, a bg shell, OR a monitor and
-      // nothing's happened for a while — back off further than the ordinary
-      // idle cadence.
+    } else if (now - lastChangeAt >= DEEP_IDLE_AFTER_MS) {
+      // Nothing is running and nothing changed for DEEP_IDLE_AFTER_MS — drop
+      // to the 10s deep-idle cadence even when completed subagents exist.
       delay = DEEP_IDLE_POLL_MS;
     } else {
       delay = SLOW_POLL_MS;
     }
-    timer = setTimeout(tick, delay);
+    const dueAt = performance.now() + delay;
+    const arm = (): void => {
+      timer = setTimeout(() => {
+        timer = null;
+        if (detached) return;
+        if (performance.now() >= dueAt || changedSinceLastPass()) void tick();
+        else if (delay === DEEP_IDLE_POLL_MS && Date.now() - lastChangeAt < DEEP_IDLE_AFTER_MS) scheduleNext(Date.now());
+        else arm();
+      }, Math.min(Math.max(0, dueAt - performance.now()), IDLE_PROBE_MS));
+    };
+    arm();
   }
 
   // ── Job state + driver ───────────────────────────────────────────────────
   let seedDone = false;
   let firstCycleDone = false;
+  let seedPromise: Promise<void> = Promise.resolve();
   let delayResolve: (() => void) | null = null;
   let resolveReady!: () => void;
   let resolveSettled!: () => void;
   const ready = new Promise<void>((resolve) => { resolveReady = resolve; });
   const settled = new Promise<void>((resolve) => { resolveSettled = resolve; });
 
-  /** The run a stall during the cooperative seed / first pass is attributed to
-   *  (`beginLagLabel` context): the caller's, else the task's current run. */
+  /** The run a stall is attributed to (`beginLagLabel` context): the caller's,
+   *  else the task's current run, looked up once at the first job. */
+  let lagRunId: string | undefined = opts.runId;
+  let lagRunResolved = opts.runId !== undefined;
+  async function resolveLagRun(): Promise<void> {
+    if (lagRunResolved) return;
+    lagRunResolved = true;
+    try { lagRunId = (await tasks.get(taskId))?.runId ?? undefined; } catch { /* attribution is best-effort */ }
+  }
   function lagContext(): { taskId: string; runId?: string } {
-    let runId = opts.runId;
-    if (!runId) {
-      try { runId = tasks.get(taskId)?.runId ?? undefined; } catch { /* attribution is best-effort */ }
-    }
-    return runId ? { taskId, runId } : { taskId };
+    return lagRunId ? { taskId, runId: lagRunId } : { taskId };
   }
 
-  /** Step `job` in `JOB_SLICE_MS` slices, yielding to the loop between them,
-   *  until it finishes or the watcher is detached. The lag label is held for the
-   *  whole job (including the yields) on purpose: the monitor's sampler fires on
-   *  a later loop turn than the slice that stalled it, so a label disposed
-   *  before each yield would already be gone when the stall is reported and it
-   *  would read "idle". The price — a stall from unrelated code landing inside
-   *  a yield is also attributed here — is mild next to an unattributable one,
-   *  and the label names an operation that genuinely is in flight. */
-  async function runJob(job: CoopJob): Promise<void> {
-    const endLag = beginLagLabel(`attach subagent watcher · task ${taskId}`, lagContext());
+  // The lag label covers ONLY actual attach work: begun at the start of a work
+  // slice, ended when the slice ends, and also ended while the slice awaits
+  // the transcript worker (`idle`). A stall is attributed to
+  // this watcher only when it overlaps a slice, never because it landed in a
+  // yield or between ticks. The monitor's sampler reports a stall on a later
+  // loop turn, but it attributes by each label's recorded [begin, end]
+  // interval, so a label disposed before the yield still names the slice that
+  // stalled the loop.
+  let endLag: (() => void) | null = null;
+  function lagBegin(): void {
+    if (endLag === null) endLag = beginLagLabel(`attach subagent watcher · task ${taskId}`, lagContext());
+  }
+  function lagEnd(): void {
+    const end = endLag;
+    endLag = null;
+    end?.();
+  }
+  /** Await `p` outside the lag label (an `await` on the worker or the database
+   *  is not main-thread work), restoring it after when a slice is active. Never
+   *  leave the result unawaited: the label would come back at a moment when
+   *  this watcher is doing nothing. */
+  async function idle<T>(p: Promise<T>): Promise<T> {
+    const wasActive = endLag !== null;
+    lagEnd();
     try {
-      while (!detached && !job.step(performance.now() + jobSliceMs)) await yieldToLoop();
+      return await p;
     } finally {
-      endLag();
+      if (wasActive && !detached) lagBegin();
+    }
+  }
+  /** True from the start of a work slice to its end, its waits included. */
+  let inSlice = false;
+  /** Run `fn` under the lag label although the slice around it is waiting
+   *  (`idle`): the live sends right after an insert are this watcher's work. */
+  function underLagLabel(fn: () => void): void {
+    if (!inSlice) return fn();
+    lagBegin();
+    try { fn(); } finally { lagEnd(); }
+  }
+  /** Over-long transcript lines skipped by `dispatchTailedLines`. */
+  let tooLargeSkipped = 0;
+
+  /** Step `job` in `JOB_SLICE_MS` slices, yielding to the loop between them,
+   *  until it finishes or the watcher is detached. The lag label is held per
+   *  slice only (see above). */
+  async function runJob(job: CoopJob): Promise<void> {
+    await resolveLagRun();
+    while (!detached) {
+      let done: boolean;
+      inSlice = true;
+      lagBegin();
+      try {
+        done = await job.step(performance.now() + jobSliceMs);
+      } finally {
+        inSlice = false;
+        lagEnd();
+      }
+      if (done) return;
+      await yieldToLoop();
     }
   }
 
@@ -4285,7 +4883,7 @@ export function attachSubagentWatcher(opts: {
         timer = setTimeout(() => { timer = null; delayResolve = null; resolve(); }, FAST_POLL_MS);
       });
       if (detached) return;
-      await runJob(createCycleJob(true, Date.now));
+      await withPass(() => runJob(createCycleJob("first", Date.now)), "first");
       if (detached) return;
       firstCycleDone = true;
       resolveSettled();
@@ -4311,8 +4909,7 @@ export function attachSubagentWatcher(opts: {
       detached = true;
       if (timer) clearTimeout(timer);
       timer = null;
-      dirWatcher?.close();
-      dirWatcher = null;
+      lagEnd();
       // Abort a job paused between slices / the pre-first-cycle beat, and
       // release anyone awaiting `ready` / `settled`.
       delayResolve?.();
@@ -4323,26 +4920,28 @@ export function attachSubagentWatcher(opts: {
       // attach for this taskId may already have replaced (and detached) us,
       // and deleting unconditionally would drop that newer entry instead.
       if (watchers.get(taskId) === handle) watchers.delete(taskId);
-      // NB: intentionally does NOT touch tmux. Tearing down the watcher must
-      // never stop the agent — other tasks (and the user's own session) share
-      // the tmux server.
+      // NB: intentionally does NOT touch the agent's process. Tearing down the watcher must
+      // never stop the agent.
     },
-    pump(now?: number): void {
+    async pump(now?: number): Promise<void> {
       if (detached) return;
       const t = now ?? Date.now();
       if (opts.manual) {
-        // Tests: the seed already ran inside attach; the first pump IS the old
-        // first cycle (drained in one synchronous step, same phases, same order).
+        // Tests: the seed is awaited here; the first pump IS the old first
+        // cycle (drained in one step, same phases, same order).
+        await seedPromise;
+        if (detached) return;
         if (!firstCycleDone) {
-          createCycleJob(true, () => t).step(Infinity);
+          await withPass(() => createCycleJob("first", () => t).step(Infinity).then(() => undefined), "first");
           firstCycleDone = true;
           resolveSettled();
           return;
         }
       }
       // Production: `cycle` itself is a no-op while the seed / first cycle is
-      // pending (see the handle's `pump` doc).
-      cycle(t);
+      // pending (see the handle's `pump` doc). It queues behind a pass already
+      // running, so the cycle it awaits started after this call.
+      await cycle(t);
     },
     syncSettled(id: string, status: SubagentStatus, endedAt: number, source?: "receipt" | "inferred"): void {
       const fs = files.get(id);
@@ -4405,19 +5004,45 @@ export function attachSubagentWatcher(opts: {
     hasMonitor(id: string): boolean {
       return monitors.has(id);
     },
-    applyMonitorNotification(id: string, body: string, lineTimestampMs?: number | null): boolean {
+    applyMonitorNotification(id: string, body: string, lineTimestampMs?: number | null): Promise<boolean> {
       return applyMonitorNotification(id, body, lineTimestampMs);
     },
     hasAnyMonitor(): boolean {
       return !seedDone || monitors.size > 0;
     },
+    trackedStatus(id: string): SubagentStatus | null {
+      return rowInMemory(id)?.().status ?? null;
+    },
+    runningIds(): string[] {
+      return [files, workflows, bgShells, monitors].flatMap((rows) =>
+        [...rows].filter(([, row]) => row.status === "running").map(([id]) => id));
+    },
+    owesRow(id: string): boolean {
+      return owedRows.has(id);
+    },
+    oweRow(id: string): void {
+      const shape = rowInMemory(id);
+      if (shape) owedRows.set(id, shape);
+    },
+    rowWrites(id: string): number {
+      return rowWriteCount.get(id) ?? 0;
+    },
   };
   watchers.set(taskId, handle);
   if (opts.manual) {
-    // Tests: seed synchronously, exactly where the old inline loop ran.
-    createSeedJob().step(Infinity);
-    seedDone = true;
-    resolveReady();
+    // Tests: the seed runs to completion without yielding (`Infinity`); `ready`
+    // resolves when it is done, and the first `pump()` waits for it.
+    seedPromise = createSeedJob()
+      .step(Infinity)
+      .then(() => {
+        seedDone = true;
+        resolveReady();
+      })
+      .catch((e: unknown) => {
+        console.error(`[claude-subagents] seed failed for task ${taskId}:`, e);
+        seedDone = true;
+        resolveReady();
+      });
   } else {
     void runProduction();
   }
@@ -4428,7 +5053,7 @@ export function attachSubagentWatcher(opts: {
  * Settle a single subagent from OUTSIDE the watcher's own idle-detection —
  * the entry point for an externally-detected completion: a parent
  * task-notification naming the finishing agent (`setBackgroundTaskSettledHandler`
- * on the claude-tmux side), or boot reconciliation finding its session gone.
+ * on the session tailer side), or boot reconciliation finding its session gone.
  * Runs the exact same bookkeeping a naturally-detected completion runs in
  * `checkDone` (DB write → lifecycle emit → in-memory sync → settle hook), so a
  * held task releases identically regardless of which path noticed the
@@ -4438,7 +5063,7 @@ export function attachSubagentWatcher(opts: {
  * event or firing the settle hook again.
  *
  * `source` (fix 4) — `"receipt"` for a settle driven by an authoritative
- * completion receipt (a `<task-notification>`, live via claude-tmux's
+ * completion receipt (a `<task-notification>`, live via the session tailer's
  * `setBackgroundTaskSettledHandler` wiring in orchestrator.ts, or restart-safe
  * via `scanLineForTaskNotification`/`tailJournals`'s journal `result` line);
  * `"inferred"` (the default) for everything else — `checkDone`'s end-of-turn
@@ -4446,11 +5071,11 @@ export function attachSubagentWatcher(opts: {
  * `scanLineForToolResult`, and orphaning. See `FileState.receiptSettled`'s doc
  * for what the distinction buys.
  */
-export function settleSubagentById(
+export async function settleSubagentById(
   id: string,
   status: "completed" | "orphaned",
   source: "receipt" | "inferred" = "inferred",
-): boolean {
+): Promise<boolean> {
   return settleSubagent(id, status, 0, source);
 }
 
@@ -4464,7 +5089,7 @@ export function settleSubagentById(
  * belonged to is provably over.
  *
  * Runs for every path that settles a container — the watcher's own completion
- * scan, claude-tmux's live `<task-notification>` handler, boot reconciliation
+ * scan, the session tailer's live `<task-notification>` handler, boot reconciliation
  * — because they all funnel through `settleSubagent`. Orphaning is the one
  * exception that needs nothing here: `subagents.orphanRunning` already flips
  * every running row for the task in a single kind-agnostic UPDATE.
@@ -4477,19 +5102,46 @@ export function settleSubagentById(
  * but NOT its own settle-hook fire: the caller fires once, after this returns,
  * so the orchestrator's release predicate runs a single time against a
  * fully-settled workflow instead of N+1 times with siblings still running.
+ *
+ * Returns `false` when the agents could not be read, so the cascade has to run
+ * again (the container's row is then owed, see `saveRow`).
  */
-function cascadeWorkflowAgents(taskId: string, container: Subagent, depth: number): void {
-  if (!container.sourcePath) return;
+async function cascadeWorkflowAgents(taskId: string, container: Subagent, depth: number): Promise<boolean> {
+  if (!container.sourcePath) return true;
   try {
-    for (const row of subagentsDb.listForTask(taskId)) {
+    for (const row of await subagentsDb.listForTask(taskId)) {
       if (row.status !== "running") continue;
       if (row.parentKind !== "workflow_agent") continue;
       if (!isInsideDir(row.sourcePath, container.sourcePath)) continue;
-      settleSubagent(row.id, "completed", depth + 1);
+      await settleSubagent(row.id, "completed", depth + 1);
     }
+    return true;
   } catch (e) {
     console.error(`[claude-subagents] workflow cascade failed for container ${container.id}:`, e);
+    return false;
   }
+}
+
+/** Every watcher's write count for row `id` (`SubagentWatcherHandle.rowWrites`). */
+function rowWritesOf(id: string): number {
+  let n = 0;
+  for (const w of watchers.values()) n += w.rowWrites(id);
+  return n;
+}
+
+/** Settle `id` in the memory of the watcher that holds it as `running`, and
+ *  leave the database write to that watcher's passes (`oweRow`), which also
+ *  send the frame and fire the hook once it lands. For a settle whose own write
+ *  failed, or may have landed without an answer. `false` when no watcher tracks
+ *  the row as running: then nobody can finish the settle. */
+function handOverSettle(id: string, status: "completed" | "orphaned", source: "receipt" | "inferred"): boolean {
+  for (const watcher of watchers.values()) {
+    if (watcher.trackedStatus(id) !== "running") continue;
+    watcher.syncSettled(id, status, Date.now(), source);
+    watcher.oweRow(id);
+    return true;
+  }
+  return false;
 }
 
 /** Shared body of `settleSubagentById`, carrying the cascade recursion depth.
@@ -4510,23 +5162,38 @@ function cascadeWorkflowAgents(taskId: string, container: Subagent, depth: numbe
  *  invariant-driven settle (the container guard in `tailFile` independently
  *  blocks a cascaded row from flipping back for as long as its container
  *  stays settled), so it doesn't need the extra receipt latch to be safe. */
-function settleSubagent(
+async function settleSubagent(
   id: string,
   status: "completed" | "orphaned",
   depth: number,
   source: "receipt" | "inferred" = "inferred",
-): boolean {
+): Promise<boolean> {
   let result: { changed: boolean; taskId: string | null };
+  // A watcher write of this row in flight now, or started before memory is
+  // settled below, may land after this settle with the status it replaced.
+  const writesBefore = rowWritesOf(id);
   try {
-    result = subagentsDb.markSettledById(id, status);
+    result = await subagentsDb.markSettledById(id, status);
   } catch (e) {
     console.error(`[claude-subagents] markSettledById failed for subagent ${id}:`, e);
-    return false;
+    return handOverSettle(id, status, source);
   }
-  if (!result.changed || !result.taskId) return false;
+  if (!result.changed || !result.taskId) {
+    // Nothing to settle in the database. A watcher that owes the row a write
+    // may still hold it as running: its memory is ahead, so settle it there.
+    const owed = [...watchers.values()].some((w) => w.owesRow(id));
+    return owed && handOverSettle(id, status, source);
+  }
   const taskId = result.taskId;
   const now = Date.now();
-  const row = subagentsDb.get(id);
+  let row: Subagent | null = null;
+  try {
+    row = await subagentsDb.get(id);
+  } catch (e) {
+    // Settled, but the row to announce could not be read.
+    console.error(`[claude-subagents] reading settled subagent ${id} failed:`, e);
+    if (handOverSettle(id, status, source)) return true;
+  }
   if (row) {
     try {
       emitLifecycleForRow(row);
@@ -4534,11 +5201,16 @@ function settleSubagent(
       console.error(`[claude-subagents] settle lifecycle emit failed for subagent ${id}:`, e);
     }
   }
-  watchers.get(taskId)?.syncSettled(id, status, row?.endedAt ?? now, source);
+  const watcher = watchers.get(taskId);
+  watcher?.syncSettled(id, status, row?.endedAt ?? now, source);
+  // Then memory, now settled, is written again by the watcher's next pass.
+  if (watcher && (writesBefore % 2 === 1 || rowWritesOf(id) !== writesBefore)) watcher.oweRow(id);
   // Cascade BEFORE the hook (and the hook only at depth 0), so the
   // orchestrator's release predicate (`subagents.hasRunning`) runs exactly once
   // per settle event, against a workflow that is settled in full.
-  if (row?.parentKind === "workflow" && depth < 1) cascadeWorkflowAgents(taskId, row, depth);
-  if (depth === 0) fireSettle(taskId);
+  if (row?.parentKind === "workflow" && depth < 1 && !(await cascadeWorkflowAgents(taskId, row, depth))) {
+    watchers.get(taskId)?.oweRow(id);
+  }
+  if (depth === 0) await fireSettle(taskId);
   return true;
 }

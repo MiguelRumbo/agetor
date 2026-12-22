@@ -1,3 +1,4 @@
+import { answerHostPrompt, answerHostQuestions, hostCardOf, noteSdkTaskColumnChanged } from "./claude-sdk-driver.ts";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
@@ -6,14 +7,25 @@ import type { WebSocketHandler } from "bun";
 import pkg from "../../package.json" with { type: "json" };
 import { API_TOKEN, DEFAULT_API_HOST, formatHostForUrl, getApiPort, nonLoopbackBindWarning } from "./api-config.ts";
 import { removeCoreCreds } from "./core-creds.ts";
-import { applyRoutePolicy, callerOf, desktopOnlyResponse, type ApiCaller } from "./route-policy.ts";
+import { setServedRoutes, type ServedRoutes } from "./route-table.ts";
+import { openTaskEventStream, parseMaxBytesParam, type TaskEventStreamHandle } from "./task-event-stream.ts";
+import { buildPendingInbox, pendingCardsForTask } from "./pending-inbox.ts";
+import { setWebviewPresence } from "./presence.ts";
+import { applyRoutePolicy, callerOf, desktopOnlyResponse, isDbWorkerError, type ApiCaller } from "./route-policy.ts";
+import {
+  antigravityEnvHoldsKey,
+  envHasRedactedValue,
+  harnessForCaller,
+} from "./antigravity-caller.ts";
+import { antigravitySignInClass } from "../shared/antigravity-gate.ts";
 import { callerProjectTree, gateCallerPath, probePaths } from "./caller-fs.ts";
-import { readTextNoFollow } from "./no-follow.ts";
 import { openFileBytes, settleFileBytes } from "./core-file-read.ts";
 import { PROJECT_CAPABILITY_PATHSPECS } from "./ref-tree.ts";
 import { taskDirExists, writeTaskDirFileAtomic } from "./task-dir-fs.ts";
 import { DISCLAIM_PREF_KEY, isDisclaimOffValue } from "./disclaim.ts";
 import { applyDisclaimPreferenceWrite } from "./disclaim-switch.ts";
+import { applyKeepAwakePreferenceWrite } from "./keep-awake.ts";
+import { KEEP_AWAKE_PREF, parseKeepAwakePreference } from "../shared/keep-awake.ts";
 import { childEnv, coreSpawn } from "./core-spawn.ts";
 import {
   tasks,
@@ -37,13 +49,18 @@ import {
   clampWindowByBytes,
   isHiddenContinuationUserText,
   resolveAnchoredMinId,
-} from "./db.ts";
+} from "./db-async.ts";
 import { refreshOne } from "./usage/poller.ts";
 import { beginLagLabel } from "./event-loop-lag.ts";
 import { resolveResumeCursor } from "./event-resume.ts";
 import { isNotificationKind, UNBLOCKED_REMOVAL_KINDS, type NotificationKind, type TaskNotificationRemoval } from "../shared/os-notification.ts";
 import { notificationTargetTaskId } from "./notification-hooks.ts";
-import { HIDDEN_CONTINUATION_REFUSAL, activeRunCount, backgroundAgentsHoldTask, isScheduledSwitchUnderway, appendRunStatusLine, archiveTask, beginManualAccountSwitch, cancelFxAutoResume, cancelHarnessRetryForTask, cancelScheduledAccountSwitch, claimTaskForAccountSwitch, clearManualAccountSwitch, createTask, deleteOrphanWorktree, deleteTask, isOrphanedPipelineStep, listWorktrees, minCliVersionError, rearmRetriesAfterCooldownClear, releaseTaskAccountSwitch, startTask, switchTaskAccountNow, SwitchAccountRefusedError, cancelRun, reconcileTaskSession, resumeFxRecovery, sendInput, subscribe, subscribeGlobal, teardownBranchesForTask, unarchiveTask, removeTaskRepository, worktreeGitStatus } from "./orchestrator.ts";
+import { COMPANION_ENABLED } from "../shared/build-flags.ts";
+import { planApprovalFlipsToAuto } from "../shared/plan-approval.ts";
+import { MAC_NAME_PREF, validateMacName } from "./remote/mac-name.ts";
+import { DEVICE_ID_RE, buildRemoteAccessStatus, listDevices, readLog, revokeAllDevices, revokeDevice } from "./remote/remote-status.ts";
+import { legacyNoteFor } from "./legacy-tmux/index.ts";
+import { HIDDEN_CONTINUATION_REFUSAL, activeRunCount, queuedInputViews, removeQueuedInput, reorderQueuedInputs, sendQueuedInputAgain, type QueueRouteResult, answerTrustCard, backgroundTasksOf, stopBackgroundTask, stopSubagent, liveRunTaskIds, effectiveAgentProfile, backgroundAgentsHoldTask, isScheduledSwitchUnderway, appendRunStatusLine, archiveTask, beginManualAccountSwitch, cancelFxAutoResume, cancelHarnessRetryForTask, cancelScheduledAccountSwitch, claimTaskForAccountSwitch, clearManualAccountSwitch, createTask, crossKindPickReset, deleteOrphanWorktree, deleteTask, flushPendingAssistantNote, hiddenTaskNoun, invalidatePendingClaudePlanCache, isOrphanedPipelineStep, listWorktrees, minCliVersionError, rearmRetriesAfterCooldownClear, rearmRetriesAfterHarnessEnable, releaseTaskAccountSwitch, startTask, switchTaskAccountNow, SwitchAccountRefusedError, cancelRun, reconcileTaskSession, resumeFxRecovery, restartClaudeSession, sendInput, subscribe, subscribeGlobal, teardownBranchesForTask, unarchiveTask, removeTaskRepository, worktreeGitStatus } from "./orchestrator.ts";
 import { checkoutSessionBranch, importClaudeSessions, retryImport } from "./claude-session-import.ts";
 import { scanOpencodeSessions } from "./opencode-session-scan.ts";
 import { importOpencodeSessions, retryOpencodeImport } from "./opencode-session-import.ts";
@@ -57,13 +74,15 @@ import {
   requestRetentionPass,
   runArchivedHistoryRetentionPass,
 } from "./retention.ts";
-import { advancePipeline, cancelPipelineRun, isPipelineStepTask, retryPipelineStep, reviewHumanStep, startPipelineRun } from "./pipeline-runner.ts";
-import { approvePlan, effectiveContent, planSlug, setEditedContent } from "./task-plans.ts";
+import { advancePipeline, cancelPipelineRun, helperStatus, isPipelineStepTask, requestDelegation, retryPipelineStep, reviewHumanStep, startPipelineRun } from "./pipeline-runner.ts";
+import { handlePipelineMcp, MAX_BODY_BYTES, verifyStepToken, type PipelineMcpDeps } from "./pipeline-mcp.ts";
+import { effectiveContent, planSlug } from "./task-plans.ts";
 import { checkAllHarnesses } from "./agent-status.ts";
 import { claudeJsonDirFor, effectiveHome, expandHomePath, harnessStacks, StackChangedError, StackInputError, validateInput as validateStackInput } from "./harness-stacks.ts";
 import { claudeConfigDirFor } from "./harness-config-root.ts";
 import { clearFailoverState, failoverTaskIdsForStack, repointTaskStatesAwayFromStack } from "./harness-failover.ts";
-import { harnessIdsWithProvenance } from "./harness-mirror-provenance.ts";
+import { harnessIdsWithProvenance, mirrorProvenance } from "./harness-mirror-provenance.ts";
+import { op as dbOp } from "./db-async.ts";
 import {
   deleteMirrorStateForHarness,
   describeMirrorEditDrop,
@@ -89,9 +108,11 @@ import { cancelClone, cloneAuthHeader, cloneRepo, defaultCloneDest, resolveClone
 import { buildEli5Prompt, eli5TaskTitle } from "../shared/clone-eli5.ts";
 import { CLONE_PROVIDERS, isGitProvider } from "../shared/clone-input.ts";
 import { stalledSince } from "./stall-registry.ts";
+import { buildTaskDelta } from "./task-delta-route.ts";
 import { readDragPasteboardPaths } from "./drag-pasteboard.ts";
 import { listGitHubTokens, setGitHubToken, deleteGitHubToken } from "./github-tokens.ts";
 import {
+  answerFakeClaudeAsk,
   buildHarnessTerminalCommand,
   harnessEnv,
   isValidEnvKey,
@@ -100,36 +121,23 @@ import {
 } from "./agents.ts";
 import type { UpdaterSnapshot } from "./updater.ts";
 import {
-  bundledTmuxAvailable,
-  bundledTmuxPath,
-  getTmuxSource,
-  isBundledTmuxBin,
-  resolveTmuxBin,
-  setTmuxSource,
-  terminfoDirsFor,
-  TMUX_SOURCE_KEY,
-  tmuxSocketArgs,
-  type TmuxSource,
-} from "./tmux-resolution.ts";
-import { buildTmuxAttachCommand } from "./tmux-attach.ts";
+  awaitTerminalLaunch,
+  NoLinuxTerminalError,
+  spawnLinuxTerminal,
+  spawnWindowsTerminal,
+  terminalLaunchErrorMessage,
+  usesLinuxTerminalLauncher,
+  usesWindowsTerminalLauncher,
+} from "./terminal-launch.ts";
 import { launchLinuxHarnessTerminal, resolveLinuxTerminalArgv } from "./linux-terminal.ts";
-import { awaitTerminalLaunch, terminalLaunchErrorMessage } from "./terminal-launch.ts";
+import { rebuildEventsFromJsonlFile, rebuildWindowFromJsonlFile, type JsonlRebuildResult } from "./jsonl-rebuild.ts";
+import { getDbRpc } from "./db-rpc.ts";
+import { CORE_HEARTBEAT_MS, CORE_HEARTBEAT_PARAM, type CoreHeartbeatFrame } from "../shared/core-heartbeat.ts";
+import { questionAnswer } from "./claude-cards.ts";
+import { jsonlPathFor, rememberClaudeCwd } from "./claude-session-path.ts";
+import { CURSOR_ASK_SKIP_FOLLOWUP, cursorAskAnswersFromLabels, cursorAskReply, formatCursorAskFollowup } from "../shared/cursor-ask.ts";
 import {
-  dismissAskModalForMessage,
-  dismissTmuxPrompt,
-  driveAskAnswers,
-  healWindowSize,
-  jsonlPathFor,
-  rebuildEventsFromJsonl,
-  markTmuxPromptAnswered,
-  resolveAskCard,
-  sendModalKeys,
-  sessionExists,
-  sessionNameFor,
-} from "./claude-tmux.ts";
-import { formatAnswersMessage, planAskAnswers } from "./claude-questions.ts";
-import { CURSOR_ASK_SKIP_FOLLOWUP, cursorAskAnswersFromLabels, formatCursorAskFollowup } from "../shared/cursor-ask.ts";
-import {
+  GitAccessError,
   MULTI_REPO_CONCURRENCY,
   getAheadCount,
   getTaskDiff,
@@ -141,6 +149,7 @@ import {
   headBranchState,
   listBranches,
   remoteSyncState,
+  repoMetadataPaths,
   repoRoot,
 } from "./worktree.ts";
 import { isMultiRepoTask } from "../shared/multi-repo.ts";
@@ -153,6 +162,7 @@ import {
   listTerminals,
   writeTerminal,
   resizeTerminal,
+  terminalCountsByTask,
   type TerminalSocketData,
 } from "./terminals.ts";
 import { listAgentCapabilities } from "./commands.ts";
@@ -232,6 +242,7 @@ import {
 } from "./model-discovery.ts";
 import { getMainWindow } from "./window.ts";
 import {
+  answerAntigravityAsk,
   answerCursorAsk,
   answerFxPermission,
   answerOpencodeAsk,
@@ -241,11 +252,11 @@ import {
   normalizeReplyText,
   opencodeAskAnswerFromBody,
   recordCursorAskToolResult,
-  answerTmuxPrompt,
   findFxPermissionById,
   findTmuxPromptById,
   getAskQuestionsById,
   listPendingForTask,
+  pendingCountsByTask,
   type AskQuestionsAnswer,
 } from "./interactions.ts";
 import {
@@ -261,11 +272,16 @@ import {
   MIN_REPLAY_EVENTS,
   PIPELINE_LIMITS,
   TASK_EVENTS_REPLAY_META_EVENT,
+  TASK_LIST_ARCHIVED_VALUES,
+  TASK_LIST_KEEP_MAX,
   TASK_TYPES,
+  type TaskListArchived,
   normalizeArchivedHistoryRetentionValue,
   parseArchivedHistoryRetentionDays,
   supportedEfforts,
+  tightenedModeForHarnessMove,
   validateBranchConfig,
+  isArchiveUncommittedChanges,
 } from "../shared/types.ts";
 import type {
   AgentKind,
@@ -281,6 +297,7 @@ import type {
   GitHubReactionSubject,
   GlobalEvent,
   Handoff,
+  Harness,
   Pipeline,
   PipelineInput,
   PipelineJoinArrival,
@@ -303,10 +320,17 @@ import type {
   MirrorRestoreResult,
   SwitchAccountRefusal,
   SwitchAccountResult,
+  QuitTasksChoice,
 } from "../shared/types.ts";
-import { REMOTE_ACCESS_PREF_KEY, validateBranchName } from "../shared/types.ts";
-import { armForceQuit, broadcastAppEvent, hasAppEventListeners, requestQuitCompletely, subscribeAppEvents } from "./quit-guard.ts";
+import { QUIT_TASKS_CHOICES, REMOTE_ACCESS_PREF_KEY, validateBranchName } from "../shared/types.ts";
+import { armForceQuit, broadcastAppEvent, hasAppEventListeners, requestQuitCompletely, requestQuitStopTasks, subscribeAppEvents } from "./quit-guard.ts";
 import { BOOT_GATE_EXEMPT_ALWAYS, BOOT_GATE_EXEMPT_HEADLESS, gateRoutesUntilReady } from "./boot-gate.ts";
+import { DICTATION_MAX_BODY_BYTES, createDictationService, dictationFailure, type DictationService } from "./dictation/service.ts";
+import { DRAFT_TEXT_MAX_LENGTH, type DraftAppendRefused } from "./db-core/ops/backlog-ops.ts";
+import { isDictationPreferenceKey } from "../shared/dictation.ts";
+import type { ClaudeExtRoute } from "../shared/claude-ext.ts";
+import { claudeExtAccountSwitchedOff, claudeExtForgetHarness, claudeExtTaskChanged, getClaudeExt } from "./claude-ext/index.ts";
+import { CLAUDE_EXT_PREF_PREFIX, makeClaudeExtRoutes } from "./claude-ext/routes.ts";
 import {
   BackgroundStartError,
   getBackgroundStatus,
@@ -318,13 +342,15 @@ import {
   turnOffBackground,
   turnOnBackground,
 } from "./background.ts";
-import { consumePendingOpenTask } from "./pending-open.ts";
+import { consumePendingMenuAction, consumePendingOpenTask } from "./pending-open.ts";
 import {
   binaryPreviewKind,
   contentTypeForPreviewPath,
   isImagePath,
+  isScreenshotUploadablePath,
   MAX_FILE_PREVIEW_BYTES,
 } from "../shared/attachments.ts";
+import { previewTwinPath, writePreviewTwinsForRefs } from "./preview-twins.ts";
 import { AGENT_PROFILE_LIMITS, normalizeSkillName } from "../shared/agent-profile.ts";
 import { LONE_SURROGATE_RE, PIPELINE_CONTROL_CHAR_RE, validatePipelineGraph } from "../shared/pipeline.ts";
 import { BUNDLE_MAX_BYTES, findInvisibleChar } from "../shared/bundle.ts";
@@ -346,12 +372,12 @@ import {
   type BundleImportError,
 } from "./bundle.ts";
 import { pickedPaths, singlePickedPath } from "./native-pick.ts";
-import type { AgentProfilePatch } from "./db.ts";
+import type { AgentProfilePatch } from "./db-async.ts";
 import { duplicateAgentName } from "../shared/duplicate-name.ts";
 import { resolveSpeedInput } from "../shared/speed.ts";
 import { parseOpencodeServerInput } from "../shared/opencode.ts";
 import { duplicateAgentProfile } from "./duplicate-agent-profile.ts";
-import { ct } from "./i18n.ts";
+import { ct, setCoreLocale } from "./i18n.ts";
 
 // Re-export so existing call sites (index.ts → webview URL) keep working.
 // `API_PORT` is a module-load snapshot for index.ts's BrowserWindow URL.
@@ -388,7 +414,10 @@ function translateErrorBody(data: unknown): unknown {
   return data;
 }
 
-const json = (data: unknown, init?: ResponseInit) =>
+// `data` rejects a PromiseLike at compile time: `json(tasks.get(id))` with a
+// missed `await` would serialize `{}`. Exported for the compile-time proof.
+export type NotPromise<T> = T extends PromiseLike<unknown> ? never : T;
+const json = <T,>(data: NotPromise<T>, init?: ResponseInit) =>
   new Response(JSON.stringify(translateErrorBody(data)), {
     headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
     status: init?.status,
@@ -410,12 +439,37 @@ function blobContentType(relPath: string, kind: "image" | "pdf"): string {
 // filter over `listForTask` (already exported, already indexed by task_id)
 // is fine here; `/tasks` itself uses the grouped `runningCountsByTask()`
 // query instead of calling this per row.
-function withRunningSubagents(t: Task): Task & { runningSubagents: number } {
-  const runningSubagents = subagents.listForTask(t.id).filter((s) => s.status === "running").length;
+async function withRunningSubagents(t: Task): Promise<Task & { runningSubagents: number }> {
+  const runningSubagents = (await subagents.listForTask(t.id)).filter((s) => s.status === "running").length;
   // `stalledSince` rides the same decoration: transient in-memory server
   // state (the turn-stall watchdog's mark) that the DB-derived Task can't
   // carry — see stall-registry.ts.
-  return { ...t, runningSubagents, stalledSince: stalledSince(t.id) };
+  return { ...t, runningSubagents, stalledSince: stalledSince(t.id), queuedInputs: await queuedInputViews(t.id) };
+}
+
+/** `GET /tasks`'s `archived` and `keep` params (`TaskListArchived`). An
+ *  absent `archived` is `include`, the route's original answer, so an older
+ *  CLI or webview gets every task as before. `keep` is a comma-separated id
+ *  list, at most `TASK_LIST_KEEP_MAX` ids; empty entries are dropped. */
+export function parseTaskListQuery(
+  params: URLSearchParams,
+): { archived: TaskListArchived; keepIds: string[] } | { error: string } {
+  const rawArchived = params.get("archived");
+  let archived: TaskListArchived = "include";
+  if (rawArchived !== null) {
+    if (!(TASK_LIST_ARCHIVED_VALUES as readonly string[]).includes(rawArchived)) {
+      return { error: `archived must be one of ${TASK_LIST_ARCHIVED_VALUES.join(", ")}` };
+    }
+    archived = rawArchived as TaskListArchived;
+  }
+  const rawKeep = params.get("keep");
+  const keepIds = rawKeep === null
+    ? []
+    : [...new Set(rawKeep.split(",").map((s) => s.trim()).filter((s) => s.length > 0))];
+  if (keepIds.length > TASK_LIST_KEEP_MAX) {
+    return { error: `keep names at most ${TASK_LIST_KEEP_MAX} task ids` };
+  }
+  return { archived, keepIds };
 }
 
 // Turn raw path strings into references: keep only existing absolute paths,
@@ -461,6 +515,13 @@ async function taskGitStatusForDir(
     branch: headState.branch,
     isDefaultBranch: headState.isDefaultBranch,
   };
+}
+
+/** The basenames of the `File`s a drop or paste carried, as the webview sent
+ *  them (`names`): strings only, at most 256. A preview twin is written only
+ *  for a path one of these vouches for. */
+function fileNameSet(raw: unknown): Set<string> {
+  return new Set(Array.isArray(raw) ? raw.filter((n): n is string => typeof n === "string").slice(0, 256) : []);
 }
 
 function refsFromPaths(rawPaths: unknown[]): TaskReference[] {
@@ -644,6 +705,14 @@ function unauthorized(req: Request): Response {
   );
 }
 
+/** `runs` with the note of any run an earlier build started that this core still follows (`legacyNote`, never stored). */
+export function withLegacyNotes<T extends { id: string }>(list: T[]): Array<T & { legacyNote?: string }> {
+  return list.map((r) => {
+    const note = legacyNoteFor(r.id);
+    return note === null ? r : { ...r, legacyNote: note };
+  });
+}
+
 // Who may call what is decided ONCE, before any handler runs, by the route
 // policy walker (`applyRoutePolicy` over `ROUTE_POLICY`, route-policy.ts): it
 // resolves the caller from the Authorization header (master → "app", CLI token
@@ -677,6 +746,13 @@ function authed<F extends (req: any) => Response | Promise<Response>>(fn: F): F 
 // bound to one terminal id, valid for 30 s and consumed by its first use — it
 // is a lookup key, not a derivation of any credential, so a URL that leaks into
 // a log or history is dead before anyone can replay it.
+/** Cards (`TmuxPromptRequest.id`) an answer is being delivered to right now.
+ *  A second answer for the same card while the first is in flight (the app and
+ *  `agetor answer` at once) is refused before it can type into the pane: the
+ *  drive's identity check can't tell an Enter-only or code screen from the
+ *  same screen still on the pane a moment after the first answer. */
+const cardAnswersInFlight = new Set<string>();
+
 const WS_TICKET_TTL_MS = 30_000;
 const wsTickets = new Map<string, { terminalId: string; expiresAt: number }>();
 
@@ -840,8 +916,8 @@ function filterPatch(raw: unknown): { patch: Partial<Task> } | { error: string }
  *  null when the caller may proceed. Mirrors the archived-freeze that the
  *  task PATCH route enforces so a direct API caller can't stash/edit drafts on
  *  a frozen task the UI has already made read-only. */
-function backlogGuard(req: { params: { id: string } } & Request): Response | null {
-  const task = tasks.get(req.params.id);
+async function backlogGuard(req: { params: { id: string } } & Request): Promise<Response | null> {
+  const task = await tasks.get(req.params.id);
   if (!task) {
     return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
   }
@@ -854,11 +930,18 @@ function backlogGuard(req: { params: { id: string } } & Request): Response | nul
   return null;
 }
 
+/** The answer of a queue route: the queue after the change, or the refusal's status and text. */
+function queueRouteResponse(req: Request, result: QueueRouteResult): Response {
+  return result.ok
+    ? json({ queuedInputs: result.queuedInputs }, { headers: corsHeaders(req) })
+    : json({ error: result.error }, { status: result.status, headers: corsHeaders(req) });
+}
+
 /** Shared precondition for the cursor-plan-mutation routes (PATCH edit,
  *  approve): the task must exist and not be archived. Mirrors `backlogGuard`
  *  — same archived-freeze policy applied to the `plans` JSON column. */
-function planGuard(req: { params: { id: string } } & Request): Response | null {
-  const task = tasks.get(req.params.id);
+async function planGuard(req: { params: { id: string } } & Request): Promise<Response | null> {
+  const task = await tasks.get(req.params.id);
   if (!task) {
     return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
   }
@@ -877,8 +960,8 @@ function planGuard(req: { params: { id: string } } & Request): Response | null {
  *  tool_use). Identical check, identical 400 shape, in both the PATCH edit
  *  route and the approve route — factored out so they can't drift. Returns
  *  the harness kind alongside so the approve route can branch on it. */
-function planKindGuard(req: Request, task: Task): Response | null {
-  const kind = harnesses.getByIdOrKind(task.agent)?.kind;
+async function planKindGuard(req: Request, task: Task): Promise<Response | null> {
+  const kind = (await harnesses.getByIdOrKind(task.agent))?.kind;
   if (kind !== "cursor" && kind !== "copilot") {
     return json(
       { error: "plan approval is only supported for cursor or GitHub Copilot tasks" },
@@ -1011,6 +1094,24 @@ function agentProfileOptionalField(value: unknown): string | null {
   return value.trim() || null;
 }
 
+/** An edit or copy across harness kinds must not inherit picks Rovo cannot launch.
+ *  A profile needs a concrete model even though a task can default to null. */
+async function rovoProfileReset(from: string, to: Harness | null) {
+  if (to?.kind !== "rovo" || from === to.id || (await harnesses.getByIdOrKind(from))?.kind === "rovo") return null;
+  return { ...crossKindPickReset(to), model: DEFAULT_MODEL.rovo };
+}
+
+function rovoProfileError(harness: Harness | null, picks: AgentProfilePatch): string | null {
+  if (harness?.kind !== "rovo") return null;
+  const defaults = crossKindPickReset(harness);
+  if (
+    (picks.model !== undefined && picks.model !== DEFAULT_MODEL.rovo) ||
+    (picks.mode != null && picks.mode !== defaults.mode) ||
+    picks.effort != null || (picks.speed !== undefined && picks.speed !== defaults.speed) || picks.maxMode
+  ) return "Rovo CLI requires model auto and Ask mode with no effort, speed or Max overrides";
+  return null;
+}
+
 /**
  * Validate + normalize an agent profile's `skills` field for the
  * `POST`/`PATCH /agent-profiles` routes (docs/plans/agent-profiles.md). Unlike
@@ -1055,11 +1156,11 @@ function parseSkillsBody(raw: unknown): { skills: string[] } | { error: string }
  * route never issues N queries for N profiles. A profile with no bound tasks
  * simply isn't a key in the map, hence the `?? 0` default.
  */
-function withTaskCount(p: AgentProfile): AgentProfile {
-  return { ...p, taskCount: agentProfiles.taskCount(p.id) };
+async function withTaskCount(p: AgentProfile): Promise<AgentProfile> {
+  return { ...p, taskCount: await agentProfiles.taskCount(p.id) };
 }
-function withTaskCounts(list: AgentProfile[]): AgentProfile[] {
-  const counts = agentProfiles.taskCounts();
+async function withTaskCounts(list: AgentProfile[]): Promise<AgentProfile[]> {
+  const counts = await agentProfiles.taskCounts();
   return list.map((p) => ({ ...p, taskCount: counts.get(p.id) ?? 0 }));
 }
 
@@ -1092,12 +1193,20 @@ const inFlightCloneIds = new Set<string>();
  * `withPipelineTaskCounts` uses one grouped `pipelines.taskCounts()` map so
  * `GET /pipelines` never issues N queries for N pipelines.
  */
-function withPipelineTaskCount(p: Pipeline): Pipeline {
-  return { ...p, taskCount: pipelines.taskCount(p.id) };
+async function withPipelineTaskCount(p: Pipeline): Promise<Pipeline> {
+  return { ...p, taskCount: await pipelines.taskCount(p.id) };
 }
-function withPipelineTaskCounts(list: Pipeline[]): Pipeline[] {
-  const counts = pipelines.taskCounts();
+async function withPipelineTaskCounts(list: Pipeline[]): Promise<Pipeline[]> {
+  const counts = await pipelines.taskCounts();
   return list.map((p) => ({ ...p, taskCount: counts.get(p.id) ?? 0 }));
+}
+
+const pipelineMcpDeps: PipelineMcpDeps = { requestDelegation, helperStatus };
+
+/** `GET` and `DELETE` on the MCP route: it offers no server stream and keeps no
+ *  session to end (docs/architecture/security.md). */
+function mcpMethodNotAllowed(req: Request): Response {
+  return new Response(null, { status: 405, headers: { ...corsHeaders(req), allow: "POST" } });
 }
 
 /** Most bytes of a refused request body read and thrown away before the
@@ -1190,6 +1299,46 @@ async function readBodyCapped(req: Request, maxBytes: number): Promise<string | 
 }
 
 /**
+ * The request body as bytes, or null once it passes `maxBytes`: from there the
+ * rest is drained and thrown away instead of buffered. A body that can't be
+ * read reads as empty. Voice dictation's audio is held only in this array.
+ */
+async function readBytesCapped(req: Request, maxBytes: number): Promise<Uint8Array | null> {
+  if (!req.body) return new Uint8Array(0);
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await drainRefusedBody(reader);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return new Uint8Array(0);
+  }
+  return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
+}
+
+/** Every dictation service of this process (one per `startApiServer`; a test may start several). */
+const dictationServices = new Set<DictationService>();
+
+/**
+ * Quit path of both cores: stop the model downloads (their `.partial` files
+ * stay), then close the dictation helper so it frees its model and exits.
+ * Models first, helper second: a download waiting on the helper's `verify`
+ * is let go of before the helper goes. Safe to call when nothing started.
+ */
+export async function closeDictation(): Promise<void> {
+  await Promise.all([...dictationServices].map((service) => service.close()));
+}
+
+/**
  * Read and validate a `POST /bundle/import[/preview]` body — `{ text,
  * options?, planFingerprint? }` (docs/plans/agents-pipelines-import-export.md
  * K4; `planFingerprint`, the previewed plan's, only matters to the commit,
@@ -1254,7 +1403,7 @@ async function readBundleImportBody(
  *  for a plan with blocking issues. */
 function bundleImportErrorResponse(req: Request, r: BundleImportError): Response {
   if (r.status === 400) {
-    return json({ error: r.error, code: r.code }, { status: 400, headers: corsHeaders(req) });
+    return json({ error: r.error, code: r.code }, { status: r.status, headers: corsHeaders(req) });
   }
   return json({ error: r.error, plan: r.plan }, { status: 409, headers: corsHeaders(req) });
 }
@@ -1348,6 +1497,20 @@ function trimPipelineRunForList(run: PipelineRunState): PipelineRunState {
   };
 }
 
+/** One `GET /tasks` row: the stored task with the trimmed `pipelineRun` and the
+ *  two decorations the database row cannot carry (`runningSubagents`,
+ *  `stalledSince`). Shared by the legacy list and `?delta=1`, so they cannot drift. */
+function toTaskListRow(t: Task, runningSubagents: number): Task {
+  return {
+    ...t,
+    // M-S3: the list route ships the trimmed pipelineRun variant
+    // (no handoffs, no profile snapshots) — see the field's doc.
+    ...(t.pipelineRun ? { pipelineRun: trimPipelineRunForList(t.pipelineRun) } : {}),
+    runningSubagents,
+    stalledSince: stalledSince(t.id),
+  };
+}
+
 /**
  * Validate + normalize the `POST /pipelines` / `PATCH /pipelines/:id` body's
  * `maxSteps` field: omitted is fine (the db layer defaults it via
@@ -1373,9 +1536,9 @@ function parsePipelineMaxSteps(body: Record<string, unknown>): { value: number |
  * precedence: a resolvable `agentProfileId` wins and the seven manual fields
  * (`opencodeServer` included) are not forwarded to it.
  */
-function validateCloneLaunch(
+async function validateCloneLaunch(
   body: Record<string, unknown>,
-): { agentProfileId?: string; agent?: string; mode?: string; model?: string; effort?: string | null; speed?: Speed; maxMode?: boolean; opencodeServer?: OpencodeServerMode } | { error: string } {
+): Promise<{ agentProfileId?: string; agent?: string; mode?: string; model?: string; effort?: string | null; speed?: Speed; maxMode?: boolean; opencodeServer?: OpencodeServerMode } | { error: string }> {
   let agentProfileId: string | undefined;
   if (body.agentProfileId !== undefined && body.agentProfileId !== null) {
     if (typeof body.agentProfileId !== "string") {
@@ -1383,13 +1546,13 @@ function validateCloneLaunch(
     }
     const trimmed = body.agentProfileId.trim();
     if (trimmed) {
-      const profile = agentProfiles.get(trimmed);
+      const profile = await agentProfiles.get(trimmed);
       if (!profile) {
         return { error: `unknown agent profile "${trimmed}"` };
       }
       // `createTask` resolves the profile's own harness and fails on a
       // dangling one — catch that here too, before anything is cloned.
-      if (!harnesses.getByIdOrKind(profile.harness)) {
+      if (!await harnesses.getByIdOrKind(profile.harness)) {
         return { error: `unknown harness "${profile.harness}"` };
       }
       agentProfileId = trimmed;
@@ -1419,7 +1582,7 @@ function validateCloneLaunch(
 
   if (agentProfileId) return { agentProfileId };
 
-  if (typeof body.agent === "string" && !harnesses.getByIdOrKind(body.agent)) {
+  if (typeof body.agent === "string" && !await harnesses.getByIdOrKind(body.agent)) {
     return { error: `unknown harness "${body.agent}"` };
   }
 
@@ -1527,14 +1690,28 @@ const notAvailableHeadless = (req: Request) =>
     { status: 501, headers: corsHeaders(req) },
   );
 
+/**
+ * Whether the text in this request was typed by the person (migration 104): the body says so (`claimed`), and the caller is
+ * the desktop app (master token) or the phone (a device the router authenticated). The claim is needed because the app also
+ * sends text it wrote itself (Commit & push, Resolve conflicts with a PR's title, quoted diff lines, saved drafts). It is
+ * ignored from the CLI token, which any program running as the user can read and use. Claude gets such text as the person's
+ * own (`origin: {kind: "human"}`).
+ */
+function typedByPerson(req: Request, claimed: unknown): boolean {
+  if (claimed !== true) return false;
+  const caller = callerOf(req);
+  return caller === "app" || caller === "device";
+}
+
 // A Claude session's folder comes from the transcript, not the request, so the
 // route table can't gate it up front (`pathParamsExempt` on the import route).
 // For a CLI-token caller the importer calls this before its first in-process
 // touch of the folder: the folder is probed in a disclaimed child and a
 // refusal message comes back (D24). The app caller passes no gate.
-function sessionCwdGate(req: Request): { gateCwd?: (cwd: string) => Promise<string | null> } {
+// `createdByCli` goes with it: the tasks an import makes are the CLI's.
+function sessionCwdGate(req: Request): { gateCwd?: (cwd: string) => Promise<string | null>; createdByCli?: boolean } {
   if (callerOf(req) !== "cli") return {};
-  return { gateCwd: async (cwd) => (await gateCallerPath(cwd, "cli", "exists"))?.error ?? null };
+  return { createdByCli: true, gateCwd: async (cwd) => (await gateCallerPath(cwd, "cli", "exists"))?.error ?? null };
 }
 
 // Env keys whose value is an account's config root: the core resolves it
@@ -1577,11 +1754,12 @@ function validateHarnessPath(value: string, field: string): { value: string } | 
  * gate as the path a consumer will touch. Refused for every caller. Other
  * keys pass unchecked.
  */
-function validateHarnessEnv(env: Record<string, string>): { env: Record<string, string> } | { error: string } {
+function validateHarnessEnv(env: Record<string, string>, kind: AgentKind): { env: Record<string, string> } | { error: string } {
   for (const [key, value] of Object.entries(env)) {
     if (!HARNESS_ENV_ROOT_KEYS.has(key)) continue;
     const trimmed = value.trim();
     if (trimmed === "") continue;
+    if (kind === "rovo" && key === "HOME") return { error: "Rovo CLI does not support a custom home" };
     if (hasParentSegment(trimmed)) return { error: `env ${key} must not contain ".." path segments` };
     // Checked on the value as given: one with leading whitespace is absolute
     // only after trimming, but the spawn and every consumer use it untrimmed.
@@ -1590,6 +1768,55 @@ function validateHarnessEnv(env: Record<string, string>): { env: Record<string, 
     }
   }
   return { env: { ...env } };
+}
+
+/** The env variables that pick which credential an Antigravity turn spends:
+ *  the two API keys, and the two that turn on and point at Application Default
+ *  Credentials. */
+const ANTIGRAVITY_CREDENTIAL_ENV_KEYS = [
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "AGY_ADC_AUTH",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+] as const;
+
+/** True when `next` adds or changes a credential variable relative to `prev`.
+ *  On an Antigravity account that is a credential write, which only the app may
+ *  make, whether or not it changes the sign-in class: the built-in row and any
+ *  account without a `home` stay `google-account` by class while `agy` still
+ *  receives these variables (docs/architecture/security.md). Removing one is
+ *  not a write. */
+function writesAntigravityCredential(next: Record<string, string>, prev: Record<string, string>): boolean {
+  return ANTIGRAVITY_CREDENTIAL_ENV_KEYS.some((k) => next[k] !== undefined && next[k] !== prev[k]);
+}
+
+/** Where `agy` and Application Default Credentials look credentials up, besides
+ *  the account's `home`. */
+const ANTIGRAVITY_CREDENTIAL_LOCATION_KEYS = [
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "CLOUDSDK_CONFIG",
+  "HOME",
+  "XDG_CONFIG_HOME",
+] as const;
+
+/** True when an account that carries a credential variable is pointed somewhere
+ *  else for it: its `home` or a location variable added, changed or removed.
+ *  Removing `GOOGLE_APPLICATION_CREDENTIALS` counts, as the lookup then falls to
+ *  whatever the home holds. App-only, like writing the credential itself. */
+function repointsAntigravityCredentials(
+  next: Pick<Harness, "home" | "env">,
+  prev: Pick<Harness, "home" | "env">,
+): boolean {
+  if (!ANTIGRAVITY_CREDENTIAL_ENV_KEYS.some((k) => prev.env[k] !== undefined)) return false;
+  return (next.home ?? null) !== (prev.home ?? null)
+    || ANTIGRAVITY_CREDENTIAL_LOCATION_KEYS.some((k) => next.env[k] !== prev.env[k]);
+}
+
+/** {@link tightenedModeForHarnessMove} for two harness refs as stored. */
+async function modeAfterHarnessMove(mode: string | null, fromRef: string, toRef: string): Promise<string | null> {
+  if (mode !== "yolo" || fromRef === toRef) return null;
+  const [from, to] = await Promise.all([harnesses.getByIdOrKind(fromRef), harnesses.getByIdOrKind(toRef)]);
+  return from && to ? tightenedModeForHarnessMove(mode, from, to) : null;
 }
 
 function gateRefusalResponse(req: Request, refusal: { status: 403; error: string; code: string }): Response {
@@ -1655,7 +1882,7 @@ async function gateStackMemberRoots(req: Request, memberIds: readonly string[]):
     if (expanded !== root) roots.add(path.resolve(expanded));
   };
   for (const id of memberIds) {
-    const harness = harnesses.getByIdOrKind(id);
+    const harness = await harnesses.getByIdOrKind(id);
     if (!harness || (harness.kind !== "claude-code" && harness.kind !== "codex")) continue;
     addRoot(effectiveHome(harness));
     if (harness.kind === "claude-code") addRoot(claudeJsonDirFor(harness));
@@ -1672,6 +1899,125 @@ async function gateStackMemberRoots(req: Request, memberIds: readonly string[]):
 type RouteHandler = (req: any) => Response | Promise<Response>;
 type ServerRoutes = Record<string, RouteHandler | Record<string, RouteHandler>>;
 
+/**
+ * The image preview both preview routes serve: `GET /files/preview` (the desktop app, which follows symlinks and may fall back to the
+ * preview twin) and `GET /tasks/:id/files/preview` (a phone or the CLI, which never follows one and never reads a twin: a phone asks
+ * for a file the agent named, and a symlink the agent planted must not widen what it can read). Same content types, same 50 MB cap.
+ */
+async function previewFile(req: Request, opts: { followSymlinks: boolean; twin: boolean }): Promise<Response> {
+  const url = new URL(req.url);
+  const raw = url.searchParams.get("path") ?? "";
+  if (!raw) {
+    return json({ error: "path required" }, { status: 400, headers: corsHeaders(req) });
+  }
+  if (!path.isAbsolute(raw)) {
+    return json(
+      { error: `path must be absolute: ${raw}` },
+      { status: 400, headers: corsHeaders(req) },
+    );
+  }
+  if (!isImagePath(raw)) {
+    return json(
+      { error: `not an image path: ${raw}` },
+      { status: 400, headers: corsHeaders(req) },
+    );
+  }
+  // The path is the agent's (its markdown, its SendUserFile call), so
+  // while disclaiming the file is opened by a disclaimed child, never
+  // in the core's own process under Agetor's TCC identity (D26(j)).
+  // Only regular files (a FIFO named `*.png` would hang the stream).
+  // `maxBytes` bounds the memory `settleFileBytes` holds below.
+  let opened = await openFileBytes(raw, {
+    followSymlinks: opts.followSymlinks,
+    ifNoneMatch: req.headers.get("if-none-match"),
+    maxBytes: MAX_FILE_PREVIEW_BYTES,
+  });
+  // Only when the original is DENIED (on macOS, a TCC-protected
+  // folder the disclaimed reader may not enter) fall back to the
+  // preview twin written when the user picked, dropped or pasted this
+  // path (preview-twins.ts). A readable original always wins, and a
+  // missing, too-large or errored one never falls back. The twin read
+  // is the same disclaimed reader and never follows a symlink, so a
+  // twin an agent planted can only show a regular, non-protected file.
+  if (opened.kind === "denied" && opts.twin) {
+    const twin = previewTwinPath(dataDir, raw);
+    if (twin !== null) {
+      const viaTwin = await openFileBytes(twin, {
+        followSymlinks: false,
+        ifNoneMatch: req.headers.get("if-none-match"),
+        maxBytes: MAX_FILE_PREVIEW_BYTES,
+      });
+      if (viaTwin.kind === "ok" || viaTwin.kind === "not-modified") opened = viaTwin;
+    }
+  }
+  if (opened.kind === "missing") {
+    return json({ error: `not found: ${raw}` }, { status: 404, headers: corsHeaders(req) });
+  }
+  if (opened.kind === "denied") {
+    return json({ error: `not readable: ${raw}` }, { status: 403, headers: corsHeaders(req) });
+  }
+  if (opened.kind === "too-large") {
+    return json(
+      { error: `image exceeds ${MAX_FILE_PREVIEW_BYTES} bytes: ${raw}` },
+      { status: 413, headers: corsHeaders(req) },
+    );
+  }
+  if (opened.kind === "error") {
+    return json({ error: `could not read ${raw}: ${opened.message}` }, { status: 500, headers: corsHeaders(req) });
+  }
+  const ext = raw.slice(raw.lastIndexOf(".") + 1).toLowerCase();
+  // Shared canonical map (../shared/attachments.ts) — behavior is
+  // unchanged from the old inline map + `image/<ext>` fallback: every
+  // extension reachable here already passed `isImagePath`, so the
+  // shared lookup always hits and the fallback is never exercised.
+  const contentType = contentTypeForPreviewPath(raw) ?? `image/${ext}`;
+  // ETag derived from size+mtime so a re-saved file at the same path
+  // (e.g. a screenshot overwritten in place) is detected as changed.
+  const etag = opened.etag;
+  if (opened.kind === "not-modified") {
+    return new Response(null, {
+      status: 304,
+      headers: { ...corsHeaders(req), etag },
+    });
+  }
+  // A streamed body is read whole before the 200: Bun ends a chunked
+  // response cleanly when its stream errors, so a short read would
+  // otherwise reach the webview as a complete, truncated image.
+  const settled = await settleFileBytes(opened, req.signal);
+  if (settled.kind === "error") {
+    return json({ error: `could not read ${raw}: ${settled.message}` }, { status: 500, headers: corsHeaders(req) });
+  }
+  return new Response(settled.body, {
+    headers: {
+      ...corsHeaders(req),
+      "content-type": contentType,
+      // This route serves agent-writable content (e.g. SVG, which can
+      // carry <script>) on the API origin; nosniff + img-only
+      // consumption (the webview fetches it with its Authorization
+      // header and shows a blob: URL) keeps active-content risk down.
+      // The CSP header below makes that img-only mitigation
+      // self-enforcing: a browser ignores CSP on an <img> fetch, but
+      // if this URL were ever navigated to or framed
+      // instead, `sandbox` + `default-src 'none'` block script
+      // execution in an SVG. Agent-authored markdown can now point
+      // this route anywhere (plan
+      // docs/plans/markdown-image-rendering.md D9).
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "sandbox; default-src 'none'",
+      // Content at a given path can change (a screenshot re-saved in
+      // place), so don't let the browser serve stale bytes without
+      // asking; the ETag makes the revalidation cheap (304, no body).
+      "cache-control": "private, max-age=0, must-revalidate",
+      etag,
+    },
+  });
+}
+
+/** The device, log and preview routes answer this when the build ships without the Companion. */
+function companionUnavailable(req: Request): Response {
+  return json({ error: "the Companion is not available in this build", code: "companion-unavailable" }, { status: 404, headers: corsHeaders(req) });
+}
+
 export function startApiServer(
   deps: {
     native?: ApiNative;
@@ -1687,7 +2033,7 @@ export function startApiServer(
      *  core, `"handoff"` is the app taking the port over (a login-item core
      *  parks instead of exiting). Without it the route keeps its original
      *  remove-creds-and-exit behavior. */
-    onShutdownRequest?: (mode: "stop" | "handoff") => void;
+    onShutdownRequest?: (mode: "stop" | "handoff", opts?: { stopTasks?: boolean }) => void;
     /** Resolves once the caller's boot restore is done (boot-gate.ts). Until
      *  then every route but the ownership probes waits, so a core can bind —
      *  claim the port, take it over from a live core — before it restores. */
@@ -1839,28 +2185,58 @@ export function startApiServer(
     },
   };
 
-  const server = Bun.serve({
-    port: PORT,
-    hostname: HOST,
-    development: false,
-    // Bun's default idleTimeout is 10s, which is far too short here: it closes
-    // idle pooled keep-alive sockets that WKWebView then reuses for a POST
-    // (CFNetwork never auto-retries on a dropped reused connection, so the
-    // webview surfaces "cannot reach agetor API"), and it kills any handler
-    // that awaits >10s before writing bytes. 255 is Bun's max; some handlers
-    // below opt out entirely via server.timeout(req, 0).
-    idleTimeout: 255,
-    // Bun refuses a larger Content-Length body itself (413) and keeps the
-    // keep-alive socket usable; see REFUSED_BODY_DRAIN_MAX_BYTES.
-    maxRequestBodySize: REFUSED_BODY_DRAIN_MAX_BYTES,
-    websocket: terminalWebSocket,
-    // Every route goes through the policy walker (route-policy.ts): it resolves
-    // the caller, refuses the CLI token on desktop-only routes, gates
-    // CLI-supplied paths, and THROWS HERE — the server won't start — when a route
-    // has no ROUTE_POLICY entry (or an entry has no route). The explicit type
-    // keeps the handlers' contextual `req` typing, which a bare generic would
-    // lose; the cast hands Bun its own route typing back.
-    routes: gateRoutesUntilReady(applyRoutePolicy<ServerRoutes>({
+  // Voice dictation: one helper client and one model manager for this core, built
+  // here but doing nothing until a route asks (no spawn, no download, no disk read
+  // at boot). Model progress goes out on the existing app-event stream. Both quit
+  // paths call `closeDictation()`.
+  const dictation = createDictationService({
+    dataDir,
+    emit: (event) => broadcastAppEvent(event),
+    prefs: preferences,
+  });
+  dictationServices.add(dictation);
+  /** A dictation route's failure is `{ error, code }` with a fixed text per code (never a message, transcript or word); a database worker failure keeps its own 503 mapping. */
+  const dictationGuard = async (req: Request, run: () => Promise<Response>): Promise<Response> => {
+    try {
+      return await run();
+    } catch (err) {
+      if (isDbWorkerError(err)) throw err;
+      const failure = dictationFailure(err);
+      return json(failure.body, { status: failure.status, headers: corsHeaders(req) });
+    }
+  };
+  /** The transcribe and detect body: bytes up to 20 MB, or null (already drained, answer 413). Checked against Content-Length before a byte is buffered, and again while streaming for a body that declares none. */
+  const readDictationBody = async (req: Request): Promise<Uint8Array | null> => {
+    const declared = Number(req.headers.get("content-length") ?? "");
+    if (Number.isFinite(declared) && declared > DICTATION_MAX_BODY_BYTES) {
+      if (req.body) await drainRefusedBody(req.body.getReader());
+      return null;
+    }
+    return readBytesCapped(req, DICTATION_MAX_BODY_BYTES);
+  };
+  const dictationTooLarge = (req: Request) =>
+    json({ error: "the recording is too large", code: "too-long" }, { status: 413, headers: corsHeaders(req) });
+
+  // Claude's MCP servers, plugins, skills, rules, hooks and account. Nothing is built or started before the first request.
+  const claudeExtRoutes = makeClaudeExtRoutes({
+    ext: getClaudeExt,
+    gateAccounts: gateStackMemberRoots,
+    restartSession: restartClaudeSession,
+    taskChanged: claudeExtTaskChanged,
+    tell: broadcastAppEvent,
+    headers: corsHeaders,
+  });
+  const claudeExt = (route: ClaudeExtRoute) => authed((req: Request) => claudeExtRoutes.handle(route, req));
+
+  // The routes object is built first and registered in route-table.ts, so the in-process remote router calls the very
+  // handlers Bun serves (docs/specs/remote-readiness-spec.md "Remote router and route policy").
+  // Every route goes through the policy walker (route-policy.ts): it resolves
+  // the caller, refuses the CLI token on desktop-only routes, gates
+  // CLI-supplied paths, and THROWS HERE — the server won't start — when a route
+  // has no ROUTE_POLICY entry (or an entry has no route). The explicit type
+  // keeps the handlers' contextual `req` typing, which a bare generic would
+  // lose; the cast hands Bun its own route typing back.
+  const servedRoutesObject = gateRoutesUntilReady(applyRoutePolicy<ServerRoutes>({
       // Unauthenticated liveness probe — never returns data (`callers:
       // "public"` in ROUTE_POLICY). `app: "agetor"` is a self-identifier for
       // its callers (the CLI's creds/daemon probes, the webview's busy-banner
@@ -1878,7 +2254,7 @@ export function startApiServer(
       },
 
       "/projects": {
-        GET: authed((req) => json(projects.list(), { headers: corsHeaders(req) })),
+        GET: authed(async (req) => json(await projects.list(), { headers: corsHeaders(req) })),
         // Register a project by absolute path — the headless/CLI equivalent of
         // the native folder picker at /projects/pick.
         POST: authed(async (req) => {
@@ -1900,12 +2276,12 @@ export function startApiServer(
             typeof body.name === "string" && body.name.trim()
               ? body.name.trim()
               : path.basename(p) || p;
-          return json(projects.upsert(p, name), { headers: corsHeaders(req) });
+          return json(await projects.upsert(p, name), { headers: corsHeaders(req) });
         }),
         DELETE: authed(async (req) => {
           const { path: p } = (await req.json().catch(() => ({}))) as { path?: string };
           if (!p) return json({ error: "path required" }, { status: 400, headers: corsHeaders(req) });
-          projects.delete(p);
+          await projects.delete(p);
           return new Response(null, { status: 204, headers: corsHeaders(req) });
         }),
       },
@@ -1991,7 +2367,7 @@ export function startApiServer(
           }
 
           const shorthandProvider = isGitProvider(body.provider) ? body.provider : "github";
-          const resolvedInput = resolveCloneRepo(url, shorthandProvider);
+          const resolvedInput = await resolveCloneRepo(url, shorthandProvider);
           if (!resolvedInput.ok) {
             return json({ error: resolvedInput.error, cloneId }, { status: 400, headers: corsHeaders(req) });
           }
@@ -2008,8 +2384,8 @@ export function startApiServer(
           // see validateCloneLaunch's doc comment. Only checked when eli5 is
           // actually going to run.
           const runEli5 = body.eli5 !== false;
-          const launch: ReturnType<typeof validateCloneLaunch> =
-            runEli5 ? validateCloneLaunch(body) : {};
+          const launch: Awaited<ReturnType<typeof validateCloneLaunch>> =
+            runEli5 ? await validateCloneLaunch(body) : {};
           if ("error" in launch) {
             return json({ error: launch.error, cloneId }, { status: 400, headers: corsHeaders(req) });
           }
@@ -2022,7 +2398,7 @@ export function startApiServer(
           // to prevent.
           let launchProfile: AgentProfile | null = null;
           if (runEli5 && launch.agentProfileId) {
-            launchProfile = agentProfiles.get(launch.agentProfileId);
+            launchProfile = await agentProfiles.get(launch.agentProfileId);
             if (!launchProfile) {
               return json({ error: `unknown agent profile "${launch.agentProfileId}"`, cloneId }, { status: 400, headers: corsHeaders(req) });
             }
@@ -2036,7 +2412,7 @@ export function startApiServer(
           // start-time check; validateCloneLaunch already proved the
           // harness ids resolve.
           if (runEli5) {
-            const launchHarness = harnesses.getByIdOrKind(launchProfile ? launchProfile.harness : (launch.agent ?? "claude-code"));
+            const launchHarness = await harnesses.getByIdOrKind(launchProfile ? launchProfile.harness : (launch.agent ?? "claude-code"));
             if (launchHarness) {
               const launchModel = launchProfile ? launchProfile.model : (launch.model ?? DEFAULT_MODEL[launchHarness.kind]);
               const floorError = await minCliVersionError(launchHarness, launchModel);
@@ -2080,7 +2456,7 @@ export function startApiServer(
             if (!cloned.ok) {
               return json({ error: cloned.error, cloneId }, { status: 502, headers: corsHeaders(req) });
             }
-            const project = projects.upsert(dest, resolved.repo);
+            const project = await projects.upsert(dest, resolved.repo);
 
             // The explainer task runs with isolation "none" so ELI5.md lands
             // directly in the clone the user just registered, not on a branch in
@@ -2099,6 +2475,7 @@ export function startApiServer(
                 // The profile validated before the clone, not a post-clone
                 // re-read — an internal argument, never a body field.
                 ...(launchProfile ? { resolvedAgentProfile: launchProfile } : {}),
+                createdByCli: callerOf(req) === "cli",
               });
               if ("error" in created) {
                 eli5Error = created.error;
@@ -2178,7 +2555,7 @@ export function startApiServer(
           if (!picked) {
             return json({ project: null }, { headers: corsHeaders(req) });
           }
-          const project = projects.upsert(picked, path.basename(picked) || picked);
+          const project = await projects.upsert(picked, path.basename(picked) || picked);
           return json({ project }, { headers: corsHeaders(req) });
         }),
         // Removal-by-path lives on `DELETE /projects` (used by both the webview
@@ -2212,13 +2589,45 @@ export function startApiServer(
           // the scalar column (that is null by design) — omitting them left
           // every task branch of a multi task visible here.
           const managed = new Set<string>();
-          for (const t of tasks.list()) {
+          for (const t of await tasks.list()) {
             if (t.branch) managed.add(t.branch);
             for (const repo of t.repositories ?? []) {
               if (repo.branch) managed.add(repo.branch);
             }
           }
-          return json(await listBranches(dir, { exclude: managed }), { headers: corsHeaders(req) });
+          try {
+            const caller = callerOf(req);
+            let metadata: Awaited<ReturnType<typeof repoMetadataPaths>> = null;
+            if (caller !== "app") {
+              // A linked worktree's .git pointer can name a protected backing
+              // repository. Resolve its metadata under caller authority (no
+              // AgetorGit grant), probe every path the caller would read, then
+              // pin ref enumeration to those checked dirs.
+              metadata = await repoMetadataPaths(dir, { gitHelper: false });
+              if (metadata) {
+                for (const p of new Set([metadata.root, metadata.gitDir, metadata.commonDir])) {
+                  const refusal = await gateCallerPath(p, caller ?? "cli", "exists");
+                  if (refusal) return gateRefusalResponse(req, refusal);
+                }
+              }
+            }
+            return json(
+              await listBranches(metadata ? metadata.root : dir, {
+                exclude: managed,
+                ...(metadata ? { repo: metadata } : {}),
+                gitHelper: caller === "app",
+              }),
+              { headers: corsHeaders(req) },
+            );
+          } catch (err) {
+            if (err instanceof GitAccessError) {
+              return json(
+                { error: err.message, code: "git-access-denied" },
+                { status: 403, headers: corsHeaders(req) },
+              );
+            }
+            throw err;
+          }
         }),
       },
 
@@ -2226,11 +2635,11 @@ export function startApiServer(
       // when the project has no stored config (or isn't registered), so the
       // client always renders a usable form. PUT persists a validated config.
       "/projects/settings": {
-        GET: authed((req) => {
+        GET: authed(async (req) => {
           const url = new URL(req.url);
           const p = url.searchParams.get("path");
           if (!p) return json({ error: "path required" }, { status: 400, headers: corsHeaders(req) });
-          const config = projects.get(p)?.branchConfig ?? DEFAULT_BRANCH_CONFIG;
+          const config = (await projects.get(p))?.branchConfig ?? DEFAULT_BRANCH_CONFIG;
           return json(config, { headers: corsHeaders(req) });
         }),
         PUT: authed(async (req) => {
@@ -2242,7 +2651,7 @@ export function startApiServer(
           if ("error" in coerced) {
             return json({ error: coerced.error }, { status: 400, headers: corsHeaders(req) });
           }
-          const updated = projects.setBranchConfig(body.path, coerced.config);
+          const updated = await projects.setBranchConfig(body.path, coerced.config);
           if (!updated) {
             return json({ error: "project not found" }, { status: 404, headers: corsHeaders(req) });
           }
@@ -2257,7 +2666,7 @@ export function startApiServer(
         POST: authed(async (req) => {
           const { path: p } = (await req.json().catch(() => ({}))) as { path?: string };
           if (!p) return json({ error: "path required" }, { status: 400, headers: corsHeaders(req) });
-          const result = await gitFetch(p);
+          const result = await gitFetch(p, { caller: callerOf(req) });
           if (!result.ok) {
             return json({ error: result.error ?? "git fetch failed" }, { status: 400, headers: corsHeaders(req) });
           }
@@ -2274,7 +2683,7 @@ export function startApiServer(
           const { path: p, branch } = (await req.json().catch(() => ({}))) as { path?: string; branch?: string };
           if (!p) return json({ error: "path required" }, { status: 400, headers: corsHeaders(req) });
           if (!branch) return json({ error: "branch required" }, { status: 400, headers: corsHeaders(req) });
-          const result = await gitPull(p, branch);
+          const result = await gitPull(p, branch, { caller: callerOf(req) });
           if (!result.ok) {
             return json({ error: result.error ?? "git pull failed" }, { status: 400, headers: corsHeaders(req) });
           }
@@ -2291,7 +2700,7 @@ export function startApiServer(
           const { path: p, branch } = (await req.json().catch(() => ({}))) as { path?: string; branch?: string };
           if (!p) return json({ error: "path required" }, { status: 400, headers: corsHeaders(req) });
           if (!branch) return json({ error: "branch required" }, { status: 400, headers: corsHeaders(req) });
-          const result = await gitPush(p, branch);
+          const result = await gitPush(p, branch, { caller: callerOf(req) });
           if (!result.ok) {
             return json({ error: result.error ?? "git push failed" }, { status: 400, headers: corsHeaders(req) });
           }
@@ -3115,6 +3524,23 @@ export function startApiServer(
         }),
       },
 
+      "/github/pull-reviews": {
+        GET: authed(async (req) => {
+          const url = new URL(req.url);
+          const dir = url.searchParams.get("path");
+          const number = Number(url.searchParams.get("number"));
+          if (!dir) return json({ error: "path required" }, { status: 400, headers: corsHeaders(req) });
+          if (!Number.isInteger(number) || number <= 0) {
+            return json({ error: "valid pull request number required" }, { status: 400, headers: corsHeaders(req) });
+          }
+          const result = await gitHost.pullReviews({ dir, number });
+          if (!result.ok) {
+            return json({ error: result.error }, { status: 400, headers: corsHeaders(req) });
+          }
+          return json(result, { headers: corsHeaders(req) });
+        }),
+      },
+
       "/github/pull-review-threads": {
         GET: authed(async (req) => {
           const url = new URL(req.url);
@@ -3406,6 +3832,7 @@ export function startApiServer(
             storedBaseSha,
             liveHead,
             listBranches: url.searchParams.get("branches") !== "none",
+            caller: callerOf(req),
           });
           if (!result.ok) return json({ error: result.error }, { status: 400, headers: corsHeaders(req) });
           return json(result, { headers: corsHeaders(req) });
@@ -3463,7 +3890,7 @@ export function startApiServer(
           // on top of a request that already succeeded.
           if (typeof body.taskId === "string" && body.taskId) {
             try {
-              const task = tasks.get(body.taskId);
+              const task = await tasks.get(body.taskId);
               // Guards: archived tasks are frozen (same contract as PATCH /
               // backlog), and the task must actually belong to the project the
               // PR was created from — a stale/mistargeted taskId must not stamp
@@ -3486,9 +3913,9 @@ export function startApiServer(
                   const repo = (task.repositories ?? []).find(
                     (r) => r.worktreePath === dir || r.path === dir,
                   );
-                  if (repo) tasks.appendRepositoryPr(task.id, repo.name, entry);
+                  if (repo) await tasks.appendRepositoryPr(task.id, repo.name, entry);
                 } else if (task.workdir === dir || task.worktreePath === dir) {
-                  tasks.appendPr(task.id, entry);
+                  await tasks.appendPr(task.id, entry);
                 }
               }
             } catch (err) {
@@ -4306,7 +4733,7 @@ export function startApiServer(
       "/github/tokens": {
         GET: authed(async (req) => {
           const tokens = listGitHubTokens().map(sanitizedTokenInfo);
-          const detectedHosts = await remoteHostsForDirs(projects.list().map((p) => p.path));
+          const detectedHosts = await remoteHostsForDirs((await projects.list()).map((p) => p.path));
           return json({ tokens, detectedHosts }, { headers: corsHeaders(req) });
         }),
         PUT: authed(async (req) => {
@@ -4318,7 +4745,7 @@ export function startApiServer(
           const label = typeof body.label === "string" && body.label.trim() ? body.label.trim() : null;
           setGitHubToken(host, token, label);
           const tokens = listGitHubTokens().map(sanitizedTokenInfo);
-          const detectedHosts = await remoteHostsForDirs(projects.list().map((p) => p.path));
+          const detectedHosts = await remoteHostsForDirs((await projects.list()).map((p) => p.path));
           return json({ tokens, detectedHosts }, { headers: corsHeaders(req) });
         }),
       },
@@ -4335,12 +4762,19 @@ export function startApiServer(
       // `lastEffort:<agent>`). Values are opaque strings — the meaning
       // lives in whichever caller writes them.
       "/preferences": {
-        GET: authed((req) => {
+        GET: authed(async (req) => {
           // `modelCatalog:*` rows are the core's own persisted discovery
           // catalogs (model-discovery.ts): server-managed, never listed.
-          const all = preferences.list();
+          // `dictation.*` rows hold the user's vocabulary (`dictation.words`
+          // may name clients and projects) and the CLI token is readable by
+          // an agent, so only the app caller lists them; the app itself reads
+          // its dictation settings through `GET /dictation`.
+          const all = await preferences.list();
+          const app = callerOf(req) === "app";
           for (const key of Object.keys(all)) {
-            if (key.startsWith(MODEL_CATALOG_PREF_PREFIX)) delete all[key];
+            // `claudeExt:*` rows are the extensions manager's own records, which name servers and connectors.
+            if (key.startsWith(MODEL_CATALOG_PREF_PREFIX) || key.startsWith(CLAUDE_EXT_PREF_PREFIX)) delete all[key];
+            else if (!app && isDictationPreferenceKey(key)) delete all[key];
           }
           return json(all, { headers: corsHeaders(req) });
         }),
@@ -4351,11 +4785,30 @@ export function startApiServer(
           if (typeof body.value !== "string") {
             return json({ error: "value (string) required" }, { status: 400, headers: corsHeaders(req) });
           }
+          if (isDictationPreferenceKey(req.params.key)) {
+            // Dictation's settings (the model, the language, the expected
+            // words) are written only by `PUT /dictation/settings`, which is
+            // desktop-only and validates every field. This route is `app+cli`
+            // and the CLI token is readable by an agent, so it must not be a
+            // way to change what the helper loads or is primed with; refused
+            // for every caller so there is one writer.
+            return json(
+              { error: "this preference is managed by the server", code: "server-managed" },
+              { status: 403, headers: corsHeaders(req) },
+            );
+          }
           if (req.params.key.startsWith(MODEL_CATALOG_PREF_PREFIX)) {
             // The discovered catalogs are written only by the core's own
             // probes: this route is `app+cli` and the CLI token is readable
             // by an agent, so letting it plant rows would let it shape the
             // model pickers (and the effort ids they offer) for every surface.
+            return json(
+              { error: "this preference is managed by the server", code: "server-managed" },
+              { status: 403, headers: corsHeaders(req) },
+            );
+          }
+          if (req.params.key.startsWith(CLAUDE_EXT_PREF_PREFIX)) {
+            // Which connectors a launch denies is read from here, and an agent can read the CLI token.
             return json(
               { error: "this preference is managed by the server", code: "server-managed" },
               { status: 403, headers: corsHeaders(req) },
@@ -4371,7 +4824,7 @@ export function startApiServer(
             if (normalized === null) {
               return json({ error: ARCHIVED_HISTORY_RETENTION_INVALID_ERROR }, { status: 400, headers: corsHeaders(req) });
             }
-            preferences.set(req.params.key, normalized);
+            await preferences.set(req.params.key, normalized);
             // Turning retention on (or changing its age) asks for a pass soon
             // — debounced inside `requestRetentionPass`, so a user stepping
             // through the Settings select doesn't start one per click. "off"
@@ -4390,7 +4843,7 @@ export function startApiServer(
             if (isDisclaimOffValue(body.value) && callerOf(req) === "cli") {
               return desktopOnlyResponse(req, corsHeaders);
             }
-            preferences.set(req.params.key, body.value);
+            await preferences.set(req.params.key, body.value);
             // Apply the stored value to the in-memory switch (app: immediately,
             // D5; headless: stays on, logs when the value is off, D6).
             applyDisclaimPreferenceWrite(native ? "app" : "headless", body.value, (m) => console.log(m));
@@ -4409,26 +4862,31 @@ export function startApiServer(
                 { status: 403, headers: corsHeaders(req) },
               );
             }
-            setRemoteAccessOff();
+            await setRemoteAccessOff();
             return new Response(null, { status: 204, headers: corsHeaders(req) });
           }
-          if (req.params.key === TMUX_SOURCE_KEY) {
-            // Which tmux binary the core runs belongs to the desktop-only
-            // `POST /tmux-source`; this generic key route must not be a way
-            // around that for the CLI token. The app caller goes through the
-            // same validation and `setTmuxSource`, so the in-memory cache
-            // `resolveTmuxBin()` reads never disagrees with the stored value.
-            if (callerOf(req) === "cli") return desktopOnlyResponse(req, corsHeaders);
-            if (body.value !== "system" && body.value !== "bundled") {
-              return json({ error: "source must be 'system' or 'bundled'" }, { status: 400, headers: corsHeaders(req) });
+          if (req.params.key === MAC_NAME_PREF) {
+            // The name phones show for this Mac: cleaned of control and invisible characters, at most 40, never empty.
+            const cleaned = validateMacName(body.value);
+            if (cleaned === null) {
+              return json({ error: "the Mac's name must be 1 to 40 visible characters" }, { status: 400, headers: corsHeaders(req) });
             }
-            if (body.value === "bundled" && !bundledTmuxAvailable()) {
-              return json({ error: "bundled tmux is not available in this build" }, { status: 409, headers: corsHeaders(req) });
-            }
-            setTmuxSource(body.value);
+            await preferences.set(req.params.key, cleaned);
             return new Response(null, { status: 204, headers: corsHeaders(req) });
           }
-          preferences.set(req.params.key, body.value);
+          if (req.params.key === KEEP_AWAKE_PREF) {
+            // Validated and normalized rather than stored opaquely: the value
+            // selects a behavior, and the in-memory controller applies it now
+            // (the setting's hint promises "no relaunch needed"). An unknown
+            // value falls back to the default instead of pinning the machine
+            // awake or asleep by accident.
+            const next = parseKeepAwakePreference(body.value);
+            await preferences.set(KEEP_AWAKE_PREF, next);
+            applyKeepAwakePreferenceWrite(next, (m) => console.log(m));
+            return new Response(null, { status: 204, headers: corsHeaders(req) });
+          }
+          await preferences.set(req.params.key, body.value);
+          if (req.params.key === "locale") setCoreLocale(body.value);
           return new Response(null, { status: 204, headers: corsHeaders(req) });
         }),
       },
@@ -4436,17 +4894,17 @@ export function startApiServer(
       // Database size / maintenance (docs/plans/non-blocking-session-restore.md
       // §2.4): Settings → General "Archived task history", `agetor compact`.
       "/db/stats": {
-        GET: authed((req) => json(dbStats(activeRunCount()), { headers: corsHeaders(req) })),
+        GET: authed(async (req) => json(await dbStats(activeRunCount()), { headers: corsHeaders(req) })),
       },
-      // `VACUUM` rewrites the whole file synchronously on the single main
-      // thread, so every other request stalls for its duration (the stats'
-      // `compactEstimateSec`). It is refused while any run is live — a stalled
-      // loop would freeze the streaming transcripts and miss tmux/JSONL
-      // events — and while a retention pass is mid-yield (its writes would
-      // interleave with the rebuild). Opts out of the idle timeout: a large
-      // database can take minutes.
+      // `VACUUM` rewrites the whole file in one call on the database worker,
+      // so every other database call (nearly every request) waits for its
+      // duration (the stats' `compactEstimateSec`). It is refused while any
+      // run is live — a stalled writer would freeze the streaming transcripts
+      // and miss transcript events — and while a retention pass is mid-yield
+      // (its writes would interleave with the rebuild). Opts out of the idle
+      // timeout: a large database can take minutes.
       "/db/compact": {
-        POST: authed((req) => {
+        POST: authed(async (req) => {
           // A retention pass is checked first: it is the database's own
           // maintenance (and ends on its own), so it names the more specific
           // reason when both hold.
@@ -4465,8 +4923,10 @@ export function startApiServer(
           }
           server.timeout(req, 0);
           try {
-            return json({ ok: true, ...compactDatabase() }, { headers: corsHeaders(req) });
+            return json({ ok: true, ...(await compactDatabase()) }, { headers: corsHeaders(req) });
           } catch (err) {
+            // A worker crash or restart is the routes layer's 503, not a failed VACUUM.
+            if (isDbWorkerError(err)) throw err;
             return json(
               { error: err instanceof Error ? err.message : String(err) },
               { status: 500, headers: corsHeaders(req) },
@@ -4485,11 +4945,19 @@ export function startApiServer(
               { status: 409, headers: corsHeaders(req) },
             );
           }
-          const days = configuredRetentionDays();
+          const days = await configuredRetentionDays();
           if (days === null) {
             return json(
               { error: "archived-history retention is off" },
               { status: 400, headers: corsHeaders(req) },
+            );
+          }
+          // Checked again after the preference read: a pass another request
+          // started meanwhile is still a 409, not a zero-result 200.
+          if (isRetentionRunning()) {
+            return json(
+              { error: "archived-history retention is already running" },
+              { status: 409, headers: corsHeaders(req) },
             );
           }
           server.timeout(req, 0);
@@ -4512,7 +4980,7 @@ export function startApiServer(
           json({ version: pkg.version }, { headers: corsHeaders(req) })),
       },
 
-      // Double-clicking the custom app bar in App.tsx hits this route to
+      // Double-clicking the custom app bar (components/app-bar/AppBar.tsx) hits this route to
       // toggle the macOS "zoom" affordance. Electrobun's drag region only
       // wires startWindowMove/stopWindowMove on mousedown/mouseup, so the
       // native double-click-to-zoom gesture never reaches AppKit — the
@@ -4534,6 +5002,26 @@ export function startApiServer(
           }
           if (win.isMaximized()) win.unmaximize();
           else win.maximize();
+          return json({ ok: true, maximized: win.isMaximized() }, { headers: corsHeaders(req) });
+        }),
+      },
+
+      // Windows/Linux draw their own window controls in the app bar because
+      // `titleBarStyle: "hidden"` removes the native caption buttons.
+      "/window/minimize": {
+        POST: authed((req) => {
+          const win = getMainWindow();
+          if (!win) return json({ error: "no main window" }, { status: 503, headers: corsHeaders(req) });
+          win.minimize();
+          return json({ ok: true }, { headers: corsHeaders(req) });
+        }),
+      },
+
+      "/window/close": {
+        POST: authed((req) => {
+          const win = getMainWindow();
+          if (!win) return json({ error: "no main window" }, { status: 503, headers: corsHeaders(req) });
+          win.close();
           return json({ ok: true }, { headers: corsHeaders(req) });
         }),
       },
@@ -4606,45 +5094,6 @@ export function startApiServer(
         }),
       },
 
-      // tmux source: which binary drives the claude-code harness. The UI
-      // reads this to render the install dialog + settings toggle. Writing
-      // here flips the preference; the next `checkAllHarnesses()` call
-      // (polled on `/agents` every 2s) reflects the change.
-      "/tmux-source": {
-        GET: authed((req) =>
-          json(
-            {
-              source: getTmuxSource(),
-              bundledAvailable: bundledTmuxAvailable(),
-              bundledPath: bundledTmuxPath(),
-              resolvedBin: resolveTmuxBin(),
-            },
-            { headers: corsHeaders(req) },
-          )),
-        POST: authed(async (req) => {
-          const body = (await req.json().catch(() => ({}))) as { source?: unknown };
-          if (body.source !== "system" && body.source !== "bundled") {
-            return json(
-              { error: "source must be 'system' or 'bundled'" },
-              { status: 400, headers: corsHeaders(req) },
-            );
-          }
-          // Reject if bundled is requested but the binary isn't present in
-          // this build. The dialog already disables that option client-side,
-          // so this is belt-and-suspenders: prevents the preference from
-          // falling out of sync with reality if any future client misses the
-          // disabled check.
-          if (body.source === "bundled" && !bundledTmuxAvailable()) {
-            return json(
-              { error: "bundled tmux is not available in this build" },
-              { status: 409, headers: corsHeaders(req) },
-            );
-          }
-          setTmuxSource(body.source as TmuxSource);
-          return json({ ok: true, source: body.source }, { headers: corsHeaders(req) });
-        }),
-      },
-
       // Boot-seed endpoint for the topbar usage tracker
       // (docs/plans/harness-usage-tracker.md, Wave C1): every persisted
       // `HarnessQuota` snapshot, one per harness that's ever been polled.
@@ -4655,7 +5104,7 @@ export function startApiServer(
       // `/harnesses/:id/usage` below, which is the unrelated task-count
       // blast-radius probe.
       "/usage": {
-        GET: authed((req) => json(harnessUsage.getAll(), { headers: corsHeaders(req) })),
+        GET: authed(async (req) => json(await harnessUsage.getAll(), { headers: corsHeaders(req) })),
       },
 
       // Per-harness availability + version. Replaces the per-kind `/agents`
@@ -4664,13 +5113,16 @@ export function startApiServer(
       // their own status independently.
       "/harnesses": {
         GET: authed(async (req) => {
-          const statuses = await checkAllHarnesses();
+          // `?fresh=1` (onboarding's Check again, a user who just signed in)
+          // bypasses the cached login probes; the polls read from cache.
+          const fresh = new URL(req.url).searchParams.get("fresh") === "1";
+          const statuses = await checkAllHarnesses(fresh ? { freshAuth: true } : undefined);
           // D-14: turn on a disabled built-in harness the first time its CLI
           // shows up installed, BEFORE the response is built, so the
           // `harnesses.list()` read below already shows the flipped rows.
-          // Synchronous db writes; off under `bun test` unless the seam is on.
+          // Off under `bun test` unless the seam is on.
           try {
-            applyHarnessAutoEnable(statuses);
+            await applyHarnessAutoEnable(statuses);
           } catch (err) {
             console.error("[agetor] harness auto-enable failed:", err);
           }
@@ -4680,14 +5132,14 @@ export function startApiServer(
           // bump) schedules a debounced model-catalog refresh without this
           // request waiting on it — never throws, so it can't affect the
           // response below either way.
-          noteHarnessStatuses(statuses);
+          void noteHarnessStatuses(statuses);
           return json(
             {
-              harnesses: harnesses.list(),
+              harnesses: (await harnesses.list()).map((h) => harnessForCaller(h, callerOf(req))),
               statuses,
-              stacks: harnessStacks.list(),
-              limitStates: harnessStacks.listLimitStates(),
-              mirrorRestorable: harnessIdsWithProvenance(),
+              stacks: await harnessStacks.list(),
+              limitStates: await harnessStacks.listLimitStates(),
+              mirrorRestorable: await harnessIdsWithProvenance(),
             },
             { headers: corsHeaders(req) },
           );
@@ -4708,12 +5160,12 @@ export function startApiServer(
           if (
             body.kind !== "claude-code" && body.kind !== "codex" &&
             body.kind !== "cursor" && body.kind !== "gemini" && body.kind !== "fx" &&
-            body.kind !== "antigravity" && body.kind !== "opencode" && body.kind !== "copilot"
+            body.kind !== "antigravity" && body.kind !== "opencode" && body.kind !== "copilot" && body.kind !== "rovo"
           ) {
             return json(
               {
                 error:
-                  "kind must be 'claude-code', 'codex', 'cursor', 'gemini', 'fx', 'antigravity', 'opencode', or 'copilot'",
+                  "kind must be 'claude-code', 'codex', 'cursor', 'gemini', 'fx', 'antigravity', 'opencode', 'copilot', or 'rovo'",
               },
               { status: 400, headers: corsHeaders(req) },
             );
@@ -4745,6 +5197,9 @@ export function startApiServer(
           // No `..` components (M7); stored as given (R-S7) — see
           // `validateHarnessPath`.
           const homeNorm = home ? validateHarnessPath(home, "home") : null;
+          if (body.kind === "rovo" && home) {
+            return json({ error: "Rovo CLI does not support a custom home" }, { status: 400, headers: corsHeaders(req) });
+          }
           if (homeNorm && "error" in homeNorm) {
             return json({ error: homeNorm.error }, { status: 400, headers: corsHeaders(req) });
           }
@@ -4765,7 +5220,7 @@ export function startApiServer(
               rawEnv[k] = v;
             }
           }
-          const envNorm = validateHarnessEnv(rawEnv);
+          const envNorm = validateHarnessEnv(rawEnv, body.kind);
           if ("error" in envNorm) return json({ error: envNorm.error }, { status: 400, headers: corsHeaders(req) });
           const env = envNorm.env;
           const envRefusal = await gateHarnessEnvPaths(req, env);
@@ -4776,11 +5231,23 @@ export function startApiServer(
           if (body.profileMcpServers !== undefined && typeof body.profileMcpServers !== "boolean") {
             return json({ error: "profileMcpServers must be a boolean" }, { status: 400, headers: corsHeaders(req) });
           }
-          if (harnesses.get(body.id)) {
+          if (await harnesses.get(body.id)) {
             return json({ error: `harness "${body.id}" already exists` }, { status: 409, headers: corsHeaders(req) });
           }
+          // An Antigravity account's key and sign-in class decide which
+          // credential its turns spend, so both are set in the app only: the CLI
+          // token (which an agent can read) can't add one with a key or an
+          // Enterprise setting (docs/architecture/security.md).
+          if (
+            callerOf(req) !== "app"
+            && body.kind === "antigravity"
+            && (writesAntigravityCredential(env, {})
+              || antigravitySignInClass({ kind: "antigravity", home: homeNorm ? homeNorm.value : null, env }) !== "google-account")
+          ) {
+            return desktopOnlyResponse(req, corsHeaders);
+          }
           try {
-            const created = harnesses.insert({
+            const created = await harnesses.insert({
               id: body.id.trim(),
               kind: body.kind,
               label: body.label.trim(),
@@ -4794,8 +5261,9 @@ export function startApiServer(
             // periodic sweep. Fire-and-forget: never blocks the response,
             // never throws (see model-discovery.ts's contract).
             void refreshHarnessModels(created.id);
-            return json(created, { headers: corsHeaders(req) });
+            return json(harnessForCaller(created, callerOf(req)), { headers: corsHeaders(req) });
           } catch (e) {
+            if (isDbWorkerError(e)) throw e; // the routes layer's 503
             return json({ error: (e as Error).message }, { status: 400, headers: corsHeaders(req) });
           }
         }),
@@ -4806,9 +5274,9 @@ export function startApiServer(
       // no bundle export, no global flag; deleting the stack makes failover
       // inert at the task's next selection.
       "/harness-stacks": {
-        GET: authed((req) =>
+        GET: authed(async (req) =>
           json(
-            { stacks: harnessStacks.list(), limitStates: harnessStacks.listLimitStates() },
+            { stacks: await harnessStacks.list(), limitStates: await harnessStacks.listLimitStates() },
             { headers: corsHeaders(req) },
           )),
         POST: authed(async (req) => {
@@ -4817,17 +5285,19 @@ export function startApiServer(
           const rootRefusal = await gateStackMemberRoots(req, (body.input as StackInput).members);
           if (rootRefusal) return rootRefusal;
           try {
-            const stack = harnessStacks.create(body.input as StackInput);
+            const stack = await harnessStacks.create(body.input as StackInput);
             // The mirror copies the primary's whole config tree (plugins alone
             // can be thousands of files). Keep the request alive so a slow
             // volume cannot trip Bun's 255 s idle cap after the stack is saved.
             server.timeout(req, 0);
-            const mirror = await mirrorStack(stack, {});
+            // Nothing else of the result leaves the core: `replaced` holds hashes of the accounts' own values.
+            const { copied, warnings } = await mirrorStack(stack, {});
             return json(
-              { stack: harnessStacks.get(stack.id, { warnings: true }) ?? stack, warnings: stack.warnings, mirror },
+              { stack: (await harnessStacks.get(stack.id, { warnings: true })) ?? stack, warnings: stack.warnings, mirror: { copied, warnings } },
               { status: 201, headers: corsHeaders(req) },
             );
           } catch (err) {
+            if (isDbWorkerError(err)) throw err; // the routes layer's 503
             if (err instanceof StackInputError) {
               return json({ error: err.message, blockers: err.blockers }, { status: 400, headers: corsHeaders(req) });
             }
@@ -4859,7 +5329,7 @@ export function startApiServer(
             return json({ error: "stackId must be a string" }, { status: 400, headers: corsHeaders(req) });
           }
           const members = body.members as string[];
-          const existing = typeof body.stackId === "string" ? harnessStacks.get(body.stackId) : null;
+          const existing = typeof body.stackId === "string" ? await harnessStacks.get(body.stackId) : null;
           if (typeof body.stackId === "string" && !existing) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
@@ -4870,7 +5340,7 @@ export function startApiServer(
           // and `stackWarnings` reads login evidence inside them, in-process.
           const rootRefusal = await gateStackMemberRoots(req, members);
           if (rootRefusal) return rootRefusal;
-          const validation = validateStackInput(
+          const validation = await validateStackInput(
             { label: existing?.label ?? "preview", kind: body.kind, members, mirrorMode },
             existing?.id,
           );
@@ -4889,6 +5359,7 @@ export function startApiServer(
             );
             return json(preview, { headers: corsHeaders(req) });
           } catch (err) {
+            if (isDbWorkerError(err)) throw err; // the routes layer's 503
             return json({ error: (err as Error).message }, { status: 400, headers: corsHeaders(req) });
           }
         }),
@@ -4896,8 +5367,8 @@ export function startApiServer(
 
       // Newest-first swap history of one stack, paged by an opaque cursor.
       "/harness-stacks/:id/history": {
-        GET: authed((req) => {
-          if (!harnessStacks.get(req.params.id)) {
+        GET: authed(async (req) => {
+          if (!(await harnessStacks.get(req.params.id))) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
           const params = new URL(req.url).searchParams;
@@ -4906,7 +5377,7 @@ export function startApiServer(
           const before = params.get("before");
           // The store clamps the limit to its own bounds and treats a
           // malformed cursor as "first page".
-          const page: HarnessSwapHistoryPage = harnessSwapEvents.page(req.params.id, {
+          const page: HarnessSwapHistoryPage = await harnessSwapEvents.page(req.params.id, {
             ...(limit !== undefined && Number.isFinite(limit) ? { limit } : {}),
             before: before || null,
           });
@@ -4915,16 +5386,16 @@ export function startApiServer(
       },
 
       "/harness-stacks/:id": {
-        GET: authed((req) => {
+        GET: authed(async (req) => {
           // The detail read is what `agetor harness stack show` prints, so it
           // carries the member warnings; the runtime lookups skip them.
-          const stack = harnessStacks.get(req.params.id, { warnings: true });
+          const stack = await harnessStacks.get(req.params.id, { warnings: true });
           return stack
-            ? json({ stack, limitStates: harnessStacks.listLimitStates() }, { headers: corsHeaders(req) })
+            ? json({ stack, limitStates: await harnessStacks.listLimitStates() }, { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
         }),
         PATCH: authed(async (req) => {
-          const current = harnessStacks.get(req.params.id);
+          const current = await harnessStacks.get(req.params.id);
           if (!current) return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           const body = await parseStackBody(req, { partial: true });
           if ("error" in body) return json({ error: body.error }, { status: 400, headers: corsHeaders(req) });
@@ -4936,7 +5407,7 @@ export function startApiServer(
           );
           if (rootRefusal) return rootRefusal;
           try {
-            const stack = harnessStacks.update(req.params.id, body.input);
+            const stack = await harnessStacks.update(req.params.id, body.input);
             // A label-only rename changes nothing the mirror reads. Re-running
             // the full config copy (hundreds of files, possibly hooks) for a
             // cosmetic edit is wasted work and a needless write window.
@@ -4945,14 +5416,16 @@ export function startApiServer(
               || body.input.kind !== undefined
               || body.input.mirrorMode !== undefined;
             if (mirrorRelevant) server.timeout(req, 0);
-            const mirror = mirrorRelevant
+            // Only these two leave the core, as after POST.
+            const { copied, warnings } = mirrorRelevant
               ? await mirrorStack(stack, {})
               : { copied: [], warnings: [] };
             return json(
-              { stack: harnessStacks.get(stack.id, { warnings: true }) ?? stack, warnings: stack.warnings, mirror },
+              { stack: (await harnessStacks.get(stack.id, { warnings: true })) ?? stack, warnings: stack.warnings, mirror: { copied, warnings } },
               { headers: corsHeaders(req) },
             );
           } catch (err) {
+            if (isDbWorkerError(err)) throw err; // the routes layer's 503
             if (err instanceof StackChangedError) {
               const changed: HarnessStackChanged = {
                 error: "This stack changed elsewhere",
@@ -4967,8 +5440,8 @@ export function startApiServer(
             return json({ error: (err as Error).message }, { status: 400, headers: corsHeaders(req) });
           }
         }),
-        DELETE: authed((req) => {
-          const stack = harnessStacks.get(req.params.id);
+        DELETE: authed(async (req) => {
+          const stack = await harnessStacks.get(req.params.id);
           if (!stack) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
@@ -4979,24 +5452,24 @@ export function startApiServer(
           // Resolved BEFORE the delete: a task whose account was edited into
           // this stack after its last state write still names the old stack
           // id, so the stored-id filter alone would miss it (review S10).
-          const affected = failoverTaskIdsForStack(stack.id);
+          const affected = await failoverTaskIdsForStack(stack.id);
           // A task whose account has since moved into another stack still
           // records this id until its next write: re-point it first, so the
           // delete neither cancels its retry or scheduled switch nor wipes the
           // state it now carries for the other stack.
-          repointTaskStatesAwayFromStack(stack.id);
+          await repointTaskStatesAwayFromStack(stack.id);
           // An armed quota-reset retry or an all-exhausted block would
           // otherwise lose its countdown silently: cancel it first so the card
           // says why (the cancel also hands held follow-ups back to the
           // backlog), then drop the rest of the failover state.
           for (const taskId of affected) {
-            if (tasks.get(taskId)?.harnessState?.scheduledSwitch) {
-              cancelScheduledAccountSwitch(taskId, "scheduled account switch cancelled — the stack was deleted");
+            if ((await tasks.get(taskId))?.harnessState?.scheduledSwitch) {
+              await cancelScheduledAccountSwitch(taskId, "scheduled account switch cancelled — the stack was deleted");
             }
-            cancelHarnessRetryForTask(taskId, "automatic account retry cancelled — the stack was deleted");
+            await cancelHarnessRetryForTask(taskId, "automatic account retry cancelled — the stack was deleted");
           }
-          harnessStacks.delete(stack.id);
-          for (const taskId of affected) clearFailoverState(taskId);
+          await harnessStacks.delete(stack.id);
+          for (const taskId of affected) await clearFailoverState(taskId);
           return json({ removed: true }, { headers: corsHeaders(req) });
         }),
       },
@@ -5006,11 +5479,11 @@ export function startApiServer(
       // Add-harness picker renders these as one-click "use existing account"
       // entries. Identity fields only; never tokens or account uuids.
       "/harness-discovery": {
-        GET: authed((req) => {
+        GET: authed(async (req) => {
           // The directory each registered account's claude actually reads
           // (claudeConfigDirFor), not the spawn pin: an account with only an
           // env-map HOME pins nothing yet reads `<HOME>/.claude`.
-          const registeredHomes = harnesses.list()
+          const registeredHomes = (await harnesses.list())
             .filter((h) => h.kind === "claude-code")
             .map((h) => claudeConfigDirFor(h));
           return json(
@@ -5021,14 +5494,14 @@ export function startApiServer(
       },
 
       "/harnesses/:id": {
-        GET: authed((req) => {
-          const h = harnesses.get(req.params.id);
+        GET: authed(async (req) => {
+          const h = await harnesses.get(req.params.id);
           return h
-            ? json(h, { headers: corsHeaders(req) })
+            ? json(harnessForCaller(h, callerOf(req)), { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
         }),
         PATCH: authed(async (req) => {
-          const current = harnesses.get(req.params.id);
+          const current = await harnesses.get(req.params.id);
           if (!current) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
@@ -5064,9 +5537,11 @@ export function startApiServer(
               { status: 400, headers: corsHeaders(req) },
             );
           }
-          const applyEnabled = () => {
+          const applyEnabled = async () => {
             if (typeof body.enabled !== "boolean") return;
-            harnesses.setEnabled(req.params.id, body.enabled);
+            await harnesses.setEnabled(req.params.id, body.enabled);
+            // Once, when it is switched off: the manager may be opened for it again on purpose.
+            if (!body.enabled && current.enabled && current.kind === "claude-code") claudeExtAccountSwitchedOff(current.id);
             // Re-enabling a harness that was previously excluded from every
             // discovery sweep (disabled harnesses are skipped — see
             // model-discovery.ts's discoveryTargets) needs its own probe now
@@ -5074,19 +5549,40 @@ export function startApiServer(
             // Disabling needs no such trigger: getHarnessModelMap already
             // skips disabled harnesses, so it drops out of the picker
             // immediately with no probe required.
-            if (body.enabled) void refreshHarnessModels(req.params.id);
+            if (body.enabled) {
+              void refreshHarnessModels(req.params.id);
+              // A stack task blocked because this account was disabled (or
+              // because the retry cap was reached while it was away) can run
+              // again now: re-arm its countdown instead of leaving it parked
+              // until another member's reset or a manual Run.
+              void rearmRetriesAfterHarnessEnable(req.params.id).catch((err) => {
+                console.warn(`[agetor] re-arming stack retries after enabling ${req.params.id} failed:`, err);
+              });
+            }
           };
           if (!hasConfigPatch) {
-            applyEnabled();
+            await applyEnabled();
             if (typeof body.profileMcpServers === "boolean") {
-              harnesses.update(req.params.id, { profileMcpServers: body.profileMcpServers });
+              await harnesses.update(req.params.id, { profileMcpServers: body.profileMcpServers });
             }
-            return json(harnesses.get(req.params.id), { headers: corsHeaders(req) });
+            const toggled = await harnesses.get(req.params.id);
+            return json(toggled ? harnessForCaller(toggled, callerOf(req)) : null, { headers: corsHeaders(req) });
+          }
+          // A CLI caller reads every env value redacted; one that echoes the
+          // placeholder back would overwrite the real value with it.
+          if (envHasRedactedValue(body.env)) {
+            return json(
+              { error: "env contains a redacted value — send the real value, or leave the variable out", code: "redacted-env" },
+              { status: 400, headers: corsHeaders(req) },
+            );
           }
           const patch: Parameters<typeof harnesses.update>[1] = {};
           if (typeof body.profileMcpServers === "boolean") patch.profileMcpServers = body.profileMcpServers;
           if (typeof body.label === "string") patch.label = body.label.trim();
           if ("home" in body) {
+            if (current.kind === "rovo" && body.home) {
+              return json({ error: "Rovo CLI does not support a custom home" }, { status: 400, headers: corsHeaders(req) });
+            }
             if (body.home == null || body.home === "") patch.home = null;
             else if (typeof body.home === "string" && path.isAbsolute(body.home)) {
               const norm = validateHarnessPath(body.home, "home");
@@ -5114,11 +5610,33 @@ export function startApiServer(
               }
               rawEnv[k] = v;
             }
-            const envNorm = validateHarnessEnv(rawEnv);
+            const envNorm = validateHarnessEnv(rawEnv, current.kind);
             if ("error" in envNorm) return json({ error: envNorm.error }, { status: 400, headers: corsHeaders(req) });
             const envRefusal = await gateHarnessEnvPaths(req, envNorm.env);
             if (envRefusal) return envRefusal;
             patch.env = envNorm.env;
+          }
+          // Same rule as add: the CLI token can't write a key on an Antigravity
+          // account, change its sign-in class (by `env` or by `home` alone, as
+          // the class reads both) or point a credential somewhere else, so all
+          // three are judged on the whole resulting row.
+          if (
+            callerOf(req) !== "app"
+            && current.kind === "antigravity"
+            && (patch.home !== undefined || patch.env !== undefined)
+          ) {
+            const next = {
+              ...current,
+              home: patch.home !== undefined ? patch.home : current.home,
+              env: patch.env !== undefined ? patch.env : current.env,
+            };
+            if (
+              writesAntigravityCredential(next.env, current.env)
+              || antigravitySignInClass(next) !== antigravitySignInClass(current)
+              || repointsAntigravityCredentials(next, current)
+            ) {
+              return desktopOnlyResponse(req, corsHeaders);
+            }
           }
           // A stack member may not be re-pointed at another member's config
           // root (realpath compare): a later swap would copy a transcript
@@ -5126,7 +5644,7 @@ export function startApiServer(
           // stack save checks this once; a later edit is checked here
           // (docs/architecture/harness-stacks.md).
           if (patch.home !== undefined || patch.env !== undefined) {
-            const rootError = harnessStacks.validateMemberRoot(req.params.id, {
+            const rootError = await harnessStacks.validateMemberRoot(req.params.id, {
               kind: current.kind,
               home: patch.home !== undefined ? patch.home : current.home,
               env: patch.env ?? current.env,
@@ -5137,10 +5655,16 @@ export function startApiServer(
           // keeps records and saved originals for makes the next mirror into
           // it drop them (they describe the old folder), so the edit is
           // refused until the caller confirms, like a stack save whose
-          // preview overwrites (docs/architecture/harness-stacks.md). Checked
-          // synchronously right before the write, so nothing lands between.
+          // preview overwrites (docs/architecture/harness-stacks.md). The check
+          // reads the account's mirror records, and the write below is one op
+          // that re-verifies a fingerprint of them taken BEFORE the check, in
+          // the same transaction as the update: a mirror run that lands in
+          // between fails the save (409 `mirror-changed`) instead of slipping
+          // past the confirmation.
+          let mirrorSignature: string | null = null;
           if ((patch.home !== undefined || patch.env !== undefined) && body.confirmMirrorDrop !== true) {
-            const drops = mirrorRecordsAffectedByEdit(current, {
+            mirrorSignature = await mirrorProvenance.signature(req.params.id);
+            const drops = await mirrorRecordsAffectedByEdit(current, {
               ...current,
               home: patch.home !== undefined ? patch.home : current.home,
               env: patch.env ?? current.env,
@@ -5154,9 +5678,16 @@ export function startApiServer(
               return json(refusal, { status: 409, headers: corsHeaders(req) });
             }
           }
-          applyEnabled();
+          await applyEnabled();
           try {
-            const updated = harnesses.update(req.params.id, patch);
+            const saved = await dbOp("harnesses.updateGuarded", [req.params.id, patch, mirrorSignature]);
+            if (!saved.ok) {
+              return json(
+                { error: "this account's mirror records changed while saving; review and save again", code: "mirror-changed" },
+                { status: 409, headers: corsHeaders(req) },
+              );
+            }
+            const updated = saved.harness;
             // A changed config root may bring orphaned handoff copies kept
             // because they were outside the old one back in reach (or put
             // them out of reach, which the sweep just keeps). Not awaited.
@@ -5171,8 +5702,9 @@ export function startApiServer(
             // edit actually change what gets probed, not just what gets
             // spawned.
             void refreshHarnessModels(updated.id);
-            return json(updated, { headers: corsHeaders(req) });
+            return json(harnessForCaller(updated, callerOf(req)), { headers: corsHeaders(req) });
           } catch (e) {
+            if (isDbWorkerError(e)) throw e; // the routes layer's 503
             if (e instanceof HarnessBuiltinError) {
               return json({ error: e.message }, { status: 400, headers: corsHeaders(req) });
             }
@@ -5186,8 +5718,10 @@ export function startApiServer(
             // succeeded. `harnesses.delete` re-checks in-use atomically with
             // the row delete, so a task assigned in this window still gets a
             // 409 with its conversation untouched (review R13-S2).
-            const copies = collectHarnessSessionCopies(req.params.id);
-            harnesses.delete(req.params.id);
+            const copies = await collectHarnessSessionCopies(req.params.id);
+            await harnesses.delete(req.params.id);
+            // Only now, or a check under way writes its record back. It waits for that check, so the answer does not wait for it.
+            void claudeExtForgetHarness(req.params.id);
             await removeHarnessSessionCopies(copies);
             // The row (and, with it, its provenance rows) is gone, so the
             // account's mirror backups and records can never be restored. Best effort:
@@ -5204,9 +5738,10 @@ export function startApiServer(
             // pruning-by-absence logic in agent-discovery.ts's runRefresh;
             // that path still exists as a backstop for any harness removal
             // that doesn't route through this DELETE handler).
-            noteHarnessRemoved(req.params.id);
+            await noteHarnessRemoved(req.params.id);
             return new Response(null, { status: 204, headers: corsHeaders(req) });
           } catch (e) {
+            if (isDbWorkerError(e)) throw e; // the routes layer's 503
             if (e instanceof HarnessInUseError) {
               return json(
                 { error: e.message, taskIds: e.taskIds, profileIds: e.profileIds },
@@ -5223,7 +5758,7 @@ export function startApiServer(
 
       // User-global reusable prompt snippets — not tied to any task/project.
       "/saved-prompts": {
-        GET: authed((req) => json(savedPrompts.list(), { headers: corsHeaders(req) })),
+        GET: authed(async (req) => json(await savedPrompts.list(), { headers: corsHeaders(req) })),
         POST: authed(async (req) => {
           const raw = await req.json().catch(() => null);
           const body = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as {
@@ -5234,14 +5769,14 @@ export function startApiServer(
           const content = typeof body.content === "string" ? body.content.trim() : "";
           if (!name) return json({ error: "name required" }, { status: 400, headers: corsHeaders(req) });
           if (!content) return json({ error: "content required" }, { status: 400, headers: corsHeaders(req) });
-          const created = savedPrompts.insert({ name, content });
+          const created = await savedPrompts.insert({ name, content });
           return json(created, { headers: corsHeaders(req) });
         }),
       },
 
       "/saved-prompts/:id": {
         PATCH: authed(async (req) => {
-          const current = savedPrompts.get(req.params.id);
+          const current = await savedPrompts.get(req.params.id);
           if (!current) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
@@ -5261,13 +5796,13 @@ export function startApiServer(
             if (!content) return json({ error: "content required" }, { status: 400, headers: corsHeaders(req) });
             patch.content = content;
           }
-          const updated = savedPrompts.update(req.params.id, patch);
+          const updated = await savedPrompts.update(req.params.id, patch);
           return updated
             ? json(updated, { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
         }),
-        DELETE: authed((req) => {
-          const removed = savedPrompts.delete(req.params.id);
+        DELETE: authed(async (req) => {
+          const removed = await savedPrompts.delete(req.params.id);
           return removed
             ? json({ ok: true }, { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
@@ -5289,7 +5824,7 @@ export function startApiServer(
       // its own defensive normalize+cap for the parse path (direct DB writes,
       // migrations), but the HTTP route now rejects instead of mangling.
       "/agent-profiles": {
-        GET: authed((req) => json(withTaskCounts(agentProfiles.list()), { headers: corsHeaders(req) })),
+        GET: authed(async (req) => json(await withTaskCounts(await agentProfiles.list()), { headers: corsHeaders(req) })),
         POST: authed(async (req) => {
           const raw = await req.json().catch(() => null);
           if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -5303,7 +5838,7 @@ export function startApiServer(
 
           const harnessRef = typeof body.harness === "string" ? body.harness.trim() : "";
           if (!harnessRef) return json({ error: "harness required" }, { status: 400, headers: corsHeaders(req) });
-          const harness = harnesses.getByIdOrKind(harnessRef);
+          const harness = await harnesses.getByIdOrKind(harnessRef);
           if (!harness) {
             return json({ error: `unknown harness "${harnessRef}"` }, { status: 400, headers: corsHeaders(req) });
           }
@@ -5339,22 +5874,27 @@ export function startApiServer(
           if (typeof opencodeServer === "object") {
             return json({ error: opencodeServer.error }, { status: 400, headers: corsHeaders(req) });
           }
-
+          const picks = {
+            model,
+            effort: agentProfileOptionalField(body.effort),
+            mode: agentProfileOptionalField(body.mode),
+            speed: speedInput.speed ?? "off",
+            maxMode: body.maxMode === true,
+          } satisfies AgentProfilePatch;
+          const pickError = rovoProfileError(harness, picks);
+          if (pickError) return json({ error: pickError }, { status: 400, headers: corsHeaders(req) });
           try {
-            const created = agentProfiles.insert({
+            const created = await agentProfiles.insert({
               name,
               harness: harness.id,
-              model,
-              effort: agentProfileOptionalField(body.effort),
-              mode: agentProfileOptionalField(body.mode),
-              speed: speedInput.speed ?? "off",
-              maxMode: body.maxMode === true,
+              ...picks,
               ...(opencodeServer !== undefined ? { opencodeServer } : {}),
               instructions,
               skills,
             });
-            return json(withTaskCount(created), { headers: corsHeaders(req) });
+            return json(await withTaskCount(created), { headers: corsHeaders(req) });
           } catch (e) {
+            if (isDbWorkerError(e)) throw e; // the routes layer's 503
             if (e instanceof AgentProfileNameError) {
               return json({ error: e.message }, { status: 409, headers: corsHeaders(req) });
             }
@@ -5370,7 +5910,7 @@ export function startApiServer(
         POST: authed(async (req) => {
           const bad = (error: string, status = 400) =>
             json({ error }, { status, headers: corsHeaders(req) });
-          const source = agentProfiles.get(req.params.id);
+          const source = await agentProfiles.get(req.params.id);
           if (!source) return bad("not found", 404);
           const raw = await req.json().catch(() => null);
           if (!raw || typeof raw !== "object" || Array.isArray(raw)) return bad("invalid body");
@@ -5392,20 +5932,17 @@ export function startApiServer(
               ? typeof body.name === "string"
                 ? body.name.trim()
                 : ""
-              : duplicateAgentName(source.name, agentProfiles.list().map((p) => p.name));
+              : duplicateAgentName(source.name, (await agentProfiles.list()).map((p) => p.name));
           const nameError = agentProfileNameError(name);
           if (nameError) return bad(nameError);
 
-          let harnessId = source.harness;
-          if ("harness" in body) {
-            const harnessRef = typeof body.harness === "string" ? body.harness.trim() : "";
-            if (!harnessRef) return bad("harness required");
-            const harness = harnesses.getByIdOrKind(harnessRef);
-            if (!harness) return bad(`unknown harness "${harnessRef}"`);
-            harnessId = harness.id;
-          }
-
-          const model = "model" in body ? (typeof body.model === "string" ? body.model.trim() : "") : source.model;
+          const harnessRef = "harness" in body ? (typeof body.harness === "string" ? body.harness.trim() : "") : source.harness;
+          if (!harnessRef) return bad("harness required");
+          const harness = await harnesses.getByIdOrKind(harnessRef);
+          if (!harness && "harness" in body) return bad(`unknown harness "${harnessRef}"`);
+          const harnessId = harness?.id ?? source.harness;
+          const inherited = await rovoProfileReset(source.harness, harness) ?? source;
+          const model = "model" in body ? (typeof body.model === "string" ? body.model.trim() : "") : inherited.model;
           const modelError = agentProfileModelError(model);
           if (modelError) return bad(modelError);
 
@@ -5428,6 +5965,19 @@ export function startApiServer(
             skills = parsedSkills.skills;
           }
 
+          const picks = {
+            model,
+            effort: "effort" in body ? agentProfileOptionalField(body.effort) : inherited.effort,
+            mode: "mode" in body
+              ? agentProfileOptionalField(body.mode)
+              : await modeAfterHarnessMove(inherited.mode, source.harness, harnessId) ?? inherited.mode,
+            speed: speedInput.speed ?? inherited.speed,
+            maxMode: "maxMode" in body ? body.maxMode === true : inherited.maxMode,
+            opencodeServer: opencodeServer ?? inherited.opencodeServer,
+          };
+          const pickError = rovoProfileError(harness, picks);
+          if (pickError) return bad(pickError);
+
           // Each copied worktree task resolves a git ref inside createTask.
           // A profile with many of those can outlast Bun's 255s idle ceiling,
           // which would kill the handler after the profile row already exists.
@@ -5441,27 +5991,24 @@ export function startApiServer(
               {
                 name,
                 harness: harnessId,
-                model,
-                effort: "effort" in body ? agentProfileOptionalField(body.effort) : source.effort,
-                mode: "mode" in body ? agentProfileOptionalField(body.mode) : source.mode,
-                speed: speedInput.speed ?? source.speed,
-                maxMode: "maxMode" in body ? body.maxMode === true : source.maxMode,
-                opencodeServer: opencodeServer ?? source.opencodeServer,
+                ...picks,
                 instructions,
                 skills,
               },
               body.copyTasks === true,
+              { createdByCli: callerOf(req) === "cli" },
             );
             if ("notFound" in result) return bad("not found", 404);
             return json(
               {
-                profile: withTaskCount(result.profile),
+                profile: await withTaskCount(result.profile),
                 copiedTasks: result.copiedTasks,
                 taskCopyErrors: result.taskCopyErrors,
               },
               { status: 201, headers: corsHeaders(req) },
             );
           } catch (e) {
+            if (isDbWorkerError(e)) throw e; // the routes layer's 503
             if (e instanceof AgentProfileNameError) return bad(e.message, 409);
             return bad((e as Error).message);
           }
@@ -5469,14 +6016,14 @@ export function startApiServer(
       },
 
       "/agent-profiles/:id": {
-        GET: authed((req) => {
-          const p = agentProfiles.get(req.params.id);
+        GET: authed(async (req) => {
+          const p = await agentProfiles.get(req.params.id);
           return p
-            ? json(withTaskCount(p), { headers: corsHeaders(req) })
+            ? json(await withTaskCount(p), { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
         }),
         PATCH: authed(async (req) => {
-          const current = agentProfiles.get(req.params.id);
+          const current = await agentProfiles.get(req.params.id);
           if (!current) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
@@ -5485,7 +6032,8 @@ export function startApiServer(
             return json({ error: "invalid body" }, { status: 400, headers: corsHeaders(req) });
           }
           const body = raw as Record<string, unknown>;
-          const patch: AgentProfilePatch = {};
+          let patch: AgentProfilePatch = {};
+          let targetHarness: Harness | null = null;
 
           if ("name" in body) {
             const name = typeof body.name === "string" ? body.name.trim() : "";
@@ -5496,11 +6044,11 @@ export function startApiServer(
           if ("harness" in body) {
             const harnessRef = typeof body.harness === "string" ? body.harness.trim() : "";
             if (!harnessRef) return json({ error: "harness required" }, { status: 400, headers: corsHeaders(req) });
-            const harness = harnesses.getByIdOrKind(harnessRef);
-            if (!harness) {
+            targetHarness = await harnesses.getByIdOrKind(harnessRef);
+            if (!targetHarness) {
               return json({ error: `unknown harness "${harnessRef}"` }, { status: 400, headers: corsHeaders(req) });
             }
-            patch.harness = harness.id;
+            patch.harness = targetHarness.id;
           }
           if ("model" in body) {
             const model = typeof body.model === "string" ? body.model.trim() : "";
@@ -5525,6 +6073,17 @@ export function startApiServer(
           }
           if (speedInput.speed !== undefined) patch.speed = speedInput.speed;
           if ("maxMode" in body) patch.maxMode = body.maxMode === true;
+          const editingPicks = "model" in patch || "mode" in patch || "effort" in patch || "speed" in patch || "maxMode" in patch;
+          if (!targetHarness && editingPicks) targetHarness = await harnesses.getByIdOrKind(current.harness);
+          const pickError = rovoProfileError(targetHarness, patch);
+          if (pickError) return json({ error: pickError }, { status: 400, headers: corsHeaders(req) });
+          const defaults = await rovoProfileReset(current.harness, targetHarness);
+          if (defaults) {
+            patch = { ...defaults, ...patch };
+          } else if (patch.harness !== undefined && patch.harness !== current.harness && !("mode" in body)) {
+            const mode = await modeAfterHarnessMove(current.mode, current.harness, patch.harness);
+            if (mode) patch.mode = mode;
+          }
           const opencodeServer = parseOpencodeServerInput(body.opencodeServer);
           if (typeof opencodeServer === "object") {
             return json({ error: opencodeServer.error }, { status: 400, headers: corsHeaders(req) });
@@ -5545,25 +6104,25 @@ export function startApiServer(
             }
             patch.skills = parsedSkills.skills;
           }
-
           try {
-            const updated = agentProfiles.update(req.params.id, patch);
+            const updated = await agentProfiles.update(req.params.id, patch);
             return updated
-              ? json(withTaskCount(updated), { headers: corsHeaders(req) })
+              ? json(await withTaskCount(updated), { headers: corsHeaders(req) })
               : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           } catch (e) {
+            if (isDbWorkerError(e)) throw e; // the routes layer's 503
             if (e instanceof AgentProfileNameError) {
               return json({ error: e.message }, { status: 409, headers: corsHeaders(req) });
             }
             return json({ error: (e as Error).message }, { status: 400, headers: corsHeaders(req) });
           }
         }),
-        DELETE: authed((req) => {
+        DELETE: authed(async (req) => {
           // Deleting a profile always succeeds — a task already launched from
           // it keeps its own frozen snapshot (D7), so there's nothing to
           // guard against the way `/harnesses/:id` DELETE must guard against
           // in-use tasks/profiles.
-          const removed = agentProfiles.delete(req.params.id);
+          const removed = await agentProfiles.delete(req.params.id);
           return removed
             ? json({ ok: true }, { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
@@ -5578,7 +6137,7 @@ export function startApiServer(
       // always 400s with the parser's own message rather than a generic db
       // error; a name clash surfaces as 409 via `PipelineNameError`.
       "/pipelines": {
-        GET: authed((req) => json(withPipelineTaskCounts(pipelines.list()), { headers: corsHeaders(req) })),
+        GET: authed(async (req) => json(await withPipelineTaskCounts(await pipelines.list()), { headers: corsHeaders(req) })),
         POST: authed(async (req) => {
           const raw = await req.json().catch(() => null);
           if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -5615,9 +6174,10 @@ export function startApiServer(
               graph: graphResult.graph,
               ...(maxStepsResult.value !== undefined ? { maxSteps: maxStepsResult.value } : {}),
             };
-            const created = pipelines.insert(input);
-            return json(withPipelineTaskCount(created), { status: 201, headers: corsHeaders(req) });
+            const created = await pipelines.insert(input);
+            return json(await withPipelineTaskCount(created), { status: 201, headers: corsHeaders(req) });
           } catch (e) {
+            if (isDbWorkerError(e)) throw e; // the routes layer's 503
             if (e instanceof PipelineNameError) {
               return json({ error: e.message }, { status: 409, headers: corsHeaders(req) });
             }
@@ -5627,14 +6187,14 @@ export function startApiServer(
       },
 
       "/pipelines/:id": {
-        GET: authed((req) => {
-          const p = pipelines.get(req.params.id);
+        GET: authed(async (req) => {
+          const p = await pipelines.get(req.params.id);
           return p
-            ? json(withPipelineTaskCount(p), { headers: corsHeaders(req) })
+            ? json(await withPipelineTaskCount(p), { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
         }),
         PATCH: authed(async (req) => {
-          const current = pipelines.get(req.params.id);
+          const current = await pipelines.get(req.params.id);
           if (!current) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
@@ -5675,24 +6235,25 @@ export function startApiServer(
           }
 
           try {
-            const updated = pipelines.update(req.params.id, patch);
+            const updated = await pipelines.update(req.params.id, patch);
             return updated
-              ? json(withPipelineTaskCount(updated), { headers: corsHeaders(req) })
+              ? json(await withPipelineTaskCount(updated), { headers: corsHeaders(req) })
               : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           } catch (e) {
+            if (isDbWorkerError(e)) throw e; // the routes layer's 503
             if (e instanceof PipelineNameError) {
               return json({ error: e.message }, { status: 409, headers: corsHeaders(req) });
             }
             return json({ error: (e as Error).message }, { status: 400, headers: corsHeaders(req) });
           }
         }),
-        DELETE: authed((req) => {
+        DELETE: authed(async (req) => {
           // Deleting a pipeline always succeeds — a parent task already
           // launched from it keeps its own frozen `pipelineRun.snapshot`
           // (D8, docs/plans/pipelines.md), so there's nothing to guard
           // against the way `/harnesses/:id` DELETE must guard against
           // in-use harnesses/profiles.
-          const removed = pipelines.delete(req.params.id);
+          const removed = await pipelines.delete(req.params.id);
           return removed
             ? json({ ok: true }, { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
@@ -5709,7 +6270,7 @@ export function startApiServer(
         POST: authed(async (req) => {
           const sel = parseBundleSelection(await req.json().catch(() => null));
           if ("error" in sel) return json({ error: sel.error }, { status: 400, headers: corsHeaders(req) });
-          const built = exportBundleFor(sel.selection);
+          const built = await exportBundleFor(sel.selection);
           if (!built.ok) return json({ error: built.error }, { status: 400, headers: corsHeaders(req) });
           return json(
             { text: built.text, filename: built.filename, warnings: built.warnings, counts: built.counts },
@@ -5731,7 +6292,7 @@ export function startApiServer(
           }
           // Built up front so a selection that can't export fails before any
           // panel opens; Choose folder builds again after the pick (below).
-          let built = exportBundleFor(sel.selection);
+          let built = await exportBundleFor(sel.selection);
           if (!built.ok) return json({ error: built.error }, { status: 400, headers: corsHeaders(req) });
 
           let dir: string;
@@ -5759,7 +6320,7 @@ export function startApiServer(
               dir = picked;
               // The panel can stay up for minutes: write what the Agents and
               // Pipelines hold now, not what they held when it opened.
-              built = exportBundleFor(sel.selection);
+              built = await exportBundleFor(sel.selection);
               if (!built.ok) return json({ error: built.error }, { status: 400, headers: corsHeaders(req) });
             }
           }
@@ -5824,6 +6385,7 @@ export function startApiServer(
           try {
             r = await commitBundleImport(body.text, body.options, body.planFingerprint);
           } catch (e) {
+            if (isDbWorkerError(e)) throw e; // the routes layer's 503
             return json(
               { error: `import failed — nothing was imported: ${(e as Error).message}` },
               { status: 500, headers: corsHeaders(req) },
@@ -5844,19 +6406,19 @@ export function startApiServer(
       // Clear an account's cooldown rows (D13): all of them, or just the one
       // for `?model=`. Touches no files, so no path gate.
       "/harnesses/:id/limit-state": {
-        DELETE: authed((req) => {
-          const harness = harnesses.getByIdOrKind(req.params.id);
+        DELETE: authed(async (req) => {
+          const harness = await harnesses.getByIdOrKind(req.params.id);
           if (!harness) return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           const params = new URL(req.url).searchParams;
           const model = params.get("model")?.trim().toLowerCase();
-          if (model) harnessStacks.clearLimitState(harness.id, { model });
-          else if (params.get("scope") === "account") harnessStacks.clearLimitState(harness.id, { accountWideOnly: true });
-          else harnessStacks.clearLimitState(harness.id);
+          if (model) await harnessStacks.clearLimitState(harness.id, { model });
+          else if (params.get("scope") === "account") await harnessStacks.clearLimitState(harness.id, { accountWideOnly: true });
+          else await harnessStacks.clearLimitState(harness.id);
           // A task waiting out the cooldown must not keep waiting for a reset
           // that no longer applies.
-          const rearmed = rearmRetriesAfterCooldownClear(harness.id);
+          const rearmed = await rearmRetriesAfterCooldownClear(harness.id);
           return json(
-            { cleared: true, rearmed, limitStates: harnessStacks.listLimitStates() },
+            { cleared: true, rearmed, limitStates: await harnessStacks.listLimitStates() },
             { headers: corsHeaders(req) },
           );
         }),
@@ -5866,7 +6428,7 @@ export function startApiServer(
       // account's config root, so a CLI-token caller is path-gated.
       "/harnesses/:id/mirror-restore": {
         POST: authed(async (req) => {
-          const harness = harnesses.getByIdOrKind(req.params.id);
+          const harness = await harnesses.getByIdOrKind(req.params.id);
           if (!harness) return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           const rootRefusal = await gateStackMemberRoots(req, [harness.id]);
           if (rootRefusal) return rootRefusal;
@@ -5875,6 +6437,7 @@ export function startApiServer(
             const result: MirrorRestoreResult = await restoreMirror(harness.id);
             return json(result, { headers: corsHeaders(req) });
           } catch (err) {
+            if (isDbWorkerError(err)) throw err; // the routes layer's 503
             return json({ error: (err as Error).message }, { status: 400, headers: corsHeaders(req) });
           }
         }),
@@ -5884,12 +6447,12 @@ export function startApiServer(
       // running task ids (so we can warn "N tasks are still using this")
       // plus the total task count for context.
       "/harnesses/:id/usage": {
-        GET: authed((req) => {
-          const h = harnesses.get(req.params.id);
+        GET: authed(async (req) => {
+          const h = await harnesses.get(req.params.id);
           if (!h) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
-          return json(harnesses.usage(req.params.id), { headers: corsHeaders(req) });
+          return json(await harnesses.usage(req.params.id), { headers: corsHeaders(req) });
         }),
       },
 
@@ -5898,8 +6461,8 @@ export function startApiServer(
       // above, which reports task counts — do not overload that route.
       // claude-code only: other kinds have no local usage source wired yet.
       "/harnesses/:id/account-usage": {
-        GET: authed((req) => {
-          const h = harnesses.getByIdOrKind(req.params.id);
+        GET: authed(async (req) => {
+          const h = await harnesses.getByIdOrKind(req.params.id);
           if (!h) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
@@ -5913,7 +6476,7 @@ export function startApiServer(
           // env-map HOME included), which is what the rollup reads.
           const configDir = claudeConfigDirFor(h);
           return json(
-            { configDir, days: accountUsageDays(configDir) },
+            { configDir, days: await accountUsageDays(configDir) },
             { headers: corsHeaders(req) },
           );
         }),
@@ -5926,10 +6489,18 @@ export function startApiServer(
       // harness id is unknown/disabled, or when its kind has no registered
       // usage provider (gemini, grok) — in every such case there is nothing
       // to show beyond the existing availability dot, so we 404 rather than
-      // synthesize an empty snapshot.
+      // synthesize an empty snapshot. A bare POST is forced; `?force=0` is an
+      // on-demand read (the Harnesses panel opening), which keeps the
+      // provider's freshness floor.
       "/harnesses/:id/usage/refresh": {
         POST: authed(async (req) => {
-          const quota = await refreshOne(req.params.id, { force: true });
+          const force = new URL(req.url).searchParams.get("force");
+          // Forced is the stronger call (it skips the freshness floor), so an
+          // unknown value never falls into it.
+          if (force !== null && force !== "0" && force !== "1") {
+            return json({ error: "force must be 0 or 1" }, { status: 400, headers: corsHeaders(req) });
+          }
+          const quota = await refreshOne(req.params.id, { force: force !== "0" });
           if (!quota) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
@@ -5941,10 +6512,15 @@ export function startApiServer(
       // execs a shell with this env applied (drift-free: reuses harnessEnv).
       // Headless-safe (no native bridge), unlike open-terminal below.
       "/harnesses/:id/shell-env": {
-        GET: authed((req) => {
-          const harness = harnesses.getByIdOrKind(req.params.id);
+        GET: authed(async (req) => {
+          const harness = await harnesses.getByIdOrKind(req.params.id);
           if (!harness) {
             return json({ error: "harness not found" }, { status: 404, headers: corsHeaders(req) });
+          }
+          // The shell env carries the account's API key in the clear: an
+          // Antigravity harness that holds one stays in the desktop app.
+          if (callerOf(req) !== "app" && antigravityEnvHoldsKey(harness)) {
+            return desktopOnlyResponse(req, corsHeaders);
           }
           return json(
             {
@@ -5967,11 +6543,11 @@ export function startApiServer(
       // interactive prompt. This is the supported way to authenticate or
       // inspect a multi-account alias: `claude /login` run in this shell
       // writes credentials against the alias's own config dir, exactly as a
-      // real run would. macOS-only (osascript + Terminal.app), same as
-      // `/tasks/:id/open-tmux`.
+      // real run would. macOS uses osascript + Terminal.app, Windows Windows
+      // Terminal or cmd.exe, Linux the desktop's terminal emulator.
       "/harnesses/:id/open-terminal": {
         POST: authed(async (req) => {
-          const harness = harnesses.getByIdOrKind(req.params.id);
+          const harness = await harnesses.getByIdOrKind(req.params.id);
           if (!harness) {
             return json({ error: "harness not found" }, { status: 404, headers: corsHeaders(req) });
           }
@@ -5999,7 +6575,7 @@ export function startApiServer(
               return json({ ok: true }, { headers: corsHeaders(req) });
             } catch (e) {
               return json(
-                { error: `Couldn't open Windows Terminal (wt.exe): ${e instanceof Error ? e.message : e}` },
+                { error: `Couldn't open Windows Terminal (wt.exe): ${e instanceof Error ? e.message : String(e)}` },
                 { status: 502, headers: corsHeaders(req) },
               );
             }
@@ -6025,23 +6601,50 @@ export function startApiServer(
             }
             return json({ ok: true }, { headers: corsHeaders(req) });
           }
-          if (process.platform !== "darwin") {
+          if (process.platform !== "darwin" && !usesWindowsTerminalLauncher()) {
             return json(
               {
                 error:
-                  "Opening a terminal from the UI is only available on macOS. " +
+                  "Opening a terminal from the UI is only available on macOS, Windows and Linux. " +
                   `In your own terminal run: agetor harness shell ${harness.id}`,
               },
               { status: 501, headers: corsHeaders(req) },
             );
           }
-          const script = toTerminalAppleScript(buildHarnessTerminalCommand(harness));
-          // spawn-exempt(osascript): Terminal.app automation is Agetor's own Automation grant; /usr/bin/osascript is SIP-protected and spawned by absolute path so PATH can't swap it.
-          const proc = Bun.spawn(["/usr/bin/osascript", "-e", script], {
-            stdout: "ignore",
-            stderr: "pipe",
-            env: childEnv(),
-          });
+          let proc: ReturnType<typeof Bun.spawn>;
+          if (usesWindowsTerminalLauncher()) {
+            // Windows: a new cmd.exe window with the harness env already in
+            // the process environment, running the agent's own interactive
+            // command (no POSIX `VAR=val cmd` prefix to parse).
+            const env: Record<string, string | undefined> = {
+              ...childEnv(),
+              ...harnessEnv(harness),
+            };
+            if (harness.bin && path.isAbsolute(harness.bin)) {
+              env.PATH = `${path.dirname(harness.bin)};${process.env.PATH ?? ""}`;
+            }
+            proc = spawnWindowsTerminal(
+              [process.env.COMSPEC || "cmd.exe", "/d", "/k", resolveBin(harness)],
+              { env },
+            );
+          } else if (usesLinuxTerminalLauncher()) {
+            // Linux: the desktop's terminal emulator runs the same POSIX command
+            // line Terminal.app gets on macOS, then the user's shell.
+            try {
+              proc = spawnLinuxTerminal(buildHarnessTerminalCommand(harness));
+            } catch (e) {
+              if (!(e instanceof NoLinuxTerminalError)) throw e;
+              return json({ error: e.message }, { status: 502, headers: corsHeaders(req) });
+            }
+          } else {
+            const script = toTerminalAppleScript(buildHarnessTerminalCommand(harness));
+            // spawn-exempt(osascript): Terminal.app automation is Agetor's own Automation grant; /usr/bin/osascript is SIP-protected and spawned by absolute path so PATH can't swap it.
+            proc = Bun.spawn(["/usr/bin/osascript", "-e", script], {
+              stdout: "ignore",
+              stderr: "pipe",
+              env: childEnv(),
+            });
+          }
           // Await the launch so the UI gets real feedback. `do script` returns
           // as soon as Terminal accepts the command (it does NOT wait for the
           // shell command to finish), so this resolves in well under a second
@@ -6082,6 +6685,7 @@ export function startApiServer(
               "cursor": getDiscoveredModels("cursor"),
               "gemini": getDiscoveredModels("gemini"),
               "antigravity": getDiscoveredModels("antigravity"),
+              "rovo": getDiscoveredModels("rovo"),
               "fx": getDiscoveredModels("fx"),
               "opencode": getDiscoveredModels("opencode"),
               "copilot": getDiscoveredModels("copilot"),
@@ -6105,7 +6709,7 @@ export function startApiServer(
           // (keyed by harness id, not kind).
           const harnessId = new URL(req.url).searchParams.get("harness");
           if (harnessId) {
-            if (!harnesses.get(harnessId)) {
+            if (!await harnesses.get(harnessId)) {
               return json({ error: "unknown harness" }, { status: 404, headers: corsHeaders(req) });
             }
             await refreshHarnessModels(harnessId);
@@ -6119,6 +6723,7 @@ export function startApiServer(
               "cursor": getDiscoveredModels("cursor"),
               "gemini": getDiscoveredModels("gemini"),
               "antigravity": getDiscoveredModels("antigravity"),
+              "rovo": getDiscoveredModels("rovo"),
               "fx": getDiscoveredModels("fx"),
               "opencode": getDiscoveredModels("opencode"),
               "copilot": getDiscoveredModels("copilot"),
@@ -6141,7 +6746,7 @@ export function startApiServer(
       // itself stays byte-compatible (kind-keyed) for the CLI and existing
       // tests — this is strictly additive.
       "/agent-models/harnesses": {
-        GET: authed((req) => json(getHarnessModelMap(), { headers: corsHeaders(req) })),
+        GET: authed(async (req) => json(await getHarnessModelMap(), { headers: corsHeaders(req) })),
       },
 
       // Slash commands/skills (for the `/…` autocomplete) and MCP/skill/plugin
@@ -6162,10 +6767,11 @@ export function startApiServer(
           const agentParam = url.searchParams.get("agent");
           const workdir = url.searchParams.get("workdir");
           const branch = url.searchParams.get("branch")?.trim() || null;
+          const taskId = url.searchParams.get("task")?.trim() || null;
           if (!agentParam) {
             return json({ error: "agent required" }, { status: 400, headers: corsHeaders(req) });
           }
-          const harness = harnesses.getByIdOrKind(agentParam);
+          const harness = await harnesses.getByIdOrKind(agentParam);
           if (!harness) {
             return json({ error: "agent required" }, { status: 400, headers: corsHeaders(req) });
           }
@@ -6199,17 +6805,30 @@ export function startApiServer(
               return json({ commands: [], extensions: [] }, { headers: corsHeaders(req) });
             }
           }
+          // A Claude session of a task with several repositories runs at the task's workspace root, which loads none of a
+          // repository's own servers, plugins or commands (docs/architecture/multi-repo-tasks.md). The folder comes from the
+          // task's own row, never from the caller: `task` is an id, not a path. An unknown id is ignored, so the answer is
+          // what it would be without it.
+          // `multiRepo=1` says the same before there is a task (the New Task form). Its root is not there yet: the data folder
+          // stands for it, which has nothing of a project in it either, and above it the same folders.
+          const sessionTask = taskId === null ? null : await tasks.get(taskId);
+          const sessionRoot = sessionTask
+            ? (isMultiRepoTask(sessionTask) ? (sessionTask.worktreePath ?? sessionTask.workdir) : null)
+            : url.searchParams.get("multiRepo") === "1" ? dataDir : null;
           return json(
             await listAgentCapabilities({
               agent: harness.kind,
               workdir,
               branch,
+              sessionRoot,
               harnessHome: harness.home,
               harnessEnv: harness.env,
+              caller,
               // Live-disk project capability files of a CLI caller's workdir are
               // read through a disclaimed `tar` child (D24); a ref (`branch`) is
-              // read from git objects and needs no loader.
-              ...(caller === "cli" && !branch
+              // read from git objects and needs no loader, but the workspace
+              // root of a multi-repository task is read from disk.
+              ...(caller === "cli" && (!branch || sessionRoot !== null)
                 ? {
                     projectTreeLoader: (root: string, shouldRead: (rel: string) => boolean) =>
                       callerProjectTree(root, "cli", PROJECT_CAPABILITY_PATHSPECS, shouldRead),
@@ -6221,7 +6840,7 @@ export function startApiServer(
         }),
       },
 
-      "/run-usage": authed((req) => {
+      "/run-usage": authed(async (req) => {
         const params = new URL(req.url).searchParams;
         const since = params.get("since");
         const by = params.get("by");
@@ -6232,7 +6851,7 @@ export function startApiServer(
         if (by !== null && by !== "pipeline" && by !== "profile" && by !== "harness" && by !== "model") {
           return json({ error: "by must be pipeline, profile, harness or model" }, { status: 400, headers: corsHeaders(req) });
         }
-        return json(runUsage.queryUsage({
+        return json(await runUsage.queryUsage({
           since: time,
           pipeline: params.get("pipeline") ?? undefined,
           profile: params.get("profile") ?? undefined,
@@ -6241,17 +6860,23 @@ export function startApiServer(
       }),
 
       "/tasks": {
-        GET: authed((req) => {
-          const counts = subagents.runningCountsByTask();
+        GET: authed(async (req) => {
+          const query = parseTaskListQuery(new URL(req.url).searchParams);
+          if ("error" in query) {
+            return json({ error: query.error }, { status: 400, headers: corsHeaders(req) });
+          }
+          // `?delta=1[&since=<cursor>]` opts into the delta envelope (see
+          // task-delta-route.ts); without it the answer below is unchanged.
+          const params = new URL(req.url).searchParams;
+          if (params.get("delta") === "1") {
+            return json(
+              await buildTaskDelta({ since: params.get("since"), ...query, toListRow: toTaskListRow }),
+              { headers: corsHeaders(req) },
+            );
+          }
+          const counts = await subagents.runningCountsByTask();
           return json(
-            tasks.list().map((t) => ({
-              ...t,
-              // M-S3: the list route ships the trimmed pipelineRun variant
-              // (no handoffs, no profile snapshots) — see the field's doc.
-              ...(t.pipelineRun ? { pipelineRun: trimPipelineRunForList(t.pipelineRun) } : {}),
-              runningSubagents: counts.get(t.id) ?? 0,
-              stalledSince: stalledSince(t.id),
-            })),
+            (await tasks.list(query)).map((t) => toTaskListRow(t, counts.get(t.id) ?? 0)),
             { headers: corsHeaders(req) },
           );
         }),
@@ -6345,7 +6970,7 @@ export function startApiServer(
           if (!repositories.ok) {
             return json({ error: repositories.error }, { status: 400, headers: corsHeaders(req) });
           }
-          const { fast: _legacyFast, speed: _rawSpeed, opencodeServer: _rawOpencodeServer, repositories: _rawRepositories, issueRepoPath: _rawIssueRepoPath, ...rest } = body;
+          const { fast: _legacyFast, speed: _rawSpeed, opencodeServer: _rawOpencodeServer, repositories: _rawRepositories, issueRepoPath: _rawIssueRepoPath, promptTyped, ...rest } = body as typeof body & { promptTyped?: unknown };
           const result = await createTask({
             ...rest,
             ...(speedInput.speed !== undefined ? { speed: speedInput.speed } : {}),
@@ -6354,19 +6979,23 @@ export function startApiServer(
             prompt: body.prompt,
             references,
             ...(repositories.value ? { repositories: repositories.value } : {}),
+          }, {
+            createdByCli: callerOf(req) === "cli",
+            // The person typed this prompt; `createTask` drops it for an issue-seeded prompt, which carries the issue's text.
+            ...(typedByPerson(req, promptTyped) && typeof body.prompt === "string" ? { typedPrompt: body.prompt } : {}),
           });
           if ("error" in result) {
             return json({ error: result.error }, { status: 400, headers: corsHeaders(req) });
           }
-          return json(withRunningSubagents(result.task), { headers: corsHeaders(req) });
+          return json(await withRunningSubagents(result.task), { headers: corsHeaders(req) });
         }),
       },
 
       "/tasks/:id": {
-        GET: authed((req) => {
-          const t = tasks.get(req.params.id);
+        GET: authed(async (req) => {
+          const t = await tasks.get(req.params.id);
           return t
-            ? json(withRunningSubagents(t), { headers: corsHeaders(req) })
+            ? json(await withRunningSubagents(t), { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
         }),
         PATCH: authed(async (req) => {
@@ -6425,7 +7054,7 @@ export function startApiServer(
               { status: 400, headers: corsHeaders(req) },
             );
           }
-          const before = tasks.get(req.params.id);
+          const before = await tasks.get(req.params.id);
           if (!before) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
@@ -6446,10 +7075,11 @@ export function startApiServer(
           // different column would desync the parent's `pipelineRun` state
           // from what the board actually shows. Every OTHER field
           // (title/prompt/etc.) stays patchable on a step task exactly like
-          // any other task — RunPanel edits it unchanged (D1).
+          // any other task — RunPanel edits it unchanged (D1). A helper task
+          // is held to the same rules.
           if (isPipelineStepTask(before) && "column" in patch) {
             return json(
-              { error: "step task's column is managed by its pipeline" },
+              { error: `${hiddenTaskNoun(before)}'s column is managed by its pipeline` },
               { status: 409, headers: corsHeaders(req) },
             );
           }
@@ -6527,26 +7157,47 @@ export function startApiServer(
           // kanban shows a stuck row whose AgentSelect can't reflect its
           // own value and whose startTask fails downstream with the same
           // (less obvious) error. Catch it at the boundary.
-          if (typeof patch.agent === "string" && !harnesses.getByIdOrKind(patch.agent)) {
+          if (typeof patch.agent === "string" && !await harnesses.getByIdOrKind(patch.agent)) {
             return json(
               { error: `unknown harness: ${patch.agent}` },
               { status: 400, headers: corsHeaders(req) },
             );
+          }
+          // What a move resets or tightens is written in the same update as
+          // `agent`, not by the reconcile that runs after the response: the
+          // reply and a Run sent right after it must both see it. A field named
+          // in this body wins. The reset is kept apart from `patch`: the checks
+          // below judge what the caller asked for, and refuse a cleared model.
+          let pickReset: Partial<ReturnType<typeof crossKindPickReset>> | null = null;
+          if (typeof patch.agent === "string" && patch.agent !== before.agent) {
+            const [from, to] = await Promise.all([
+              harnesses.getByIdOrKind(before.agent),
+              harnesses.getByIdOrKind(patch.agent),
+            ]);
+            if (to && from?.kind !== to.kind) {
+              const named = new Set(Object.keys(patch));
+              pickReset = Object.fromEntries(
+                Object.entries(crossKindPickReset(to)).filter(([key]) => !named.has(key)),
+              );
+            } else if (!("mode" in patch)) {
+              const mode = await modeAfterHarnessMove(before.mode, before.agent, patch.agent);
+              if (mode) patch.mode = mode;
+            }
           }
           // A manual switch BETWEEN accounts of the same stack preserves the
           // conversation, so it must not kill a live run under the user — ask
           // them to stop first. A switch outside the stack keeps today's
           // kill-and-reset behavior and its existing guards.
           const beforeStack = typeof patch.agent === "string" && patch.agent !== before.agent
-            ? harnessStacks.getByMember(before.agent)
+            ? await harnessStacks.getByMember(before.agent)
             : null;
           const afterStack = beforeStack && typeof patch.agent === "string"
-            ? harnessStacks.getByMember(patch.agent)
+            ? await harnessStacks.getByMember(patch.agent)
             : null;
           const sameStackAccountSwitch = Boolean(
             beforeStack && afterStack && beforeStack.id === afterStack.id,
           );
-          if (sameStackAccountSwitch && runs.hasRunning(before.id)) {
+          if (sameStackAccountSwitch && await runs.hasRunning(before.id)) {
             return json(
               { error: "stop the run before switching accounts" },
               { status: 409, headers: corsHeaders(req) },
@@ -6556,7 +7207,7 @@ export function startApiServer(
           // live too, whether the turn that left them succeeded (held in
           // `running`) or failed: the switch drops the old session, which
           // would kill the REPL hosting those agents.
-          if (sameStackAccountSwitch && backgroundAgentsHoldTask(before.id)) {
+          if (sameStackAccountSwitch && await backgroundAgentsHoldTask(before.id)) {
             return json(
               { error: "stop the background agents before switching accounts", code: "background-agents" },
               { status: 409, headers: corsHeaders(req) },
@@ -6596,7 +7247,7 @@ export function startApiServer(
           }
           if ("effort" in patch && patch.effort === null) {
             const resolvedAgent = typeof patch.agent === "string" ? patch.agent : before.agent;
-            const resolvedHarness = harnesses.getByIdOrKind(resolvedAgent);
+            const resolvedHarness = await harnesses.getByIdOrKind(resolvedAgent);
             const resolvedKind = resolvedHarness?.kind ?? null;
             const resolvedModel =
               typeof patch.model === "string" ? patch.model : before.model;
@@ -6634,7 +7285,7 @@ export function startApiServer(
           // task is starting) instead of being pasted into the old account's
           // still-live REPL / minting a session the handoff then displaces
           // (review S3). The claim is released in the `finally` below.
-          if (sameStackAccountSwitch && !claimTaskForAccountSwitch(before.id)) {
+          if (sameStackAccountSwitch && !await claimTaskForAccountSwitch(before.id)) {
             return json(
               { error: "task is busy starting a turn — try again in a moment" },
               { status: 409, headers: corsHeaders(req) },
@@ -6646,12 +7297,16 @@ export function startApiServer(
           // starting a fresh conversation on the backup (review R15-S3). The
           // automatic swap already persists its own `pendingSwap`.
           if (sameStackAccountSwitch && typeof patch.agent === "string") {
-            beginManualAccountSwitch(before.id, before.agent, patch.agent);
+            await beginManualAccountSwitch(before.id, before.agent, patch.agent);
           }
           try {
-            const updated = tasks.update(req.params.id, patch);
+            // An edit the person typed keeps a prompt theirs, but never makes one theirs that was not: a word changed in a
+            // prompt a program wrote leaves the rest of it in place.
+            // `tasks.update` decides from the flag the row holds when it writes, in the same statement (migration 104).
+            const keepPromptTyped = typeof patch.prompt === "string" && typedByPerson(req, rawPatch?.promptTyped);
+            const updated = await tasks.update(req.params.id, { ...patch, ...pickReset }, { keepPromptTyped });
             if (!updated) {
-              clearManualAccountSwitch(before.id);
+              await clearManualAccountSwitch(before.id);
               return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
             }
             // A manual move (drag, `agetor move`) emits no global `column` event,
@@ -6660,6 +7315,9 @@ export function startApiServer(
             if (before.column === "blocked" && updated.column !== "blocked") {
               removeTaskNotification(req.params.id, UNBLOCKED_REMOVAL_KINDS);
             }
+            // A card moved to Done keeps no idle Claude session: an idle one ends now, a working one once it is idle
+            // (docs/architecture/agent-host.md, "Idle Claude sessions").
+            if (updated.column === "done" && before.column !== "done") noteSdkTaskColumnChanged(req.params.id);
             // Moving a card out of `blocked` (or off an all-exhausted stack)
             // is the user taking the task back: an armed quota-reset retry
             // must not fire later and pull it into `running` again. Cancels
@@ -6671,7 +7329,7 @@ export function startApiServer(
               && updated.column !== "blocked"
               && (before.column === "blocked" || before.harnessState?.allExhausted)
             ) {
-              cancelHarnessRetryForTask(req.params.id);
+              await cancelHarnessRetryForTask(req.params.id);
             }
             // Mirror behavioural changes onto a live claude session via slash
             // commands so the conversation context survives a model/mode/effort
@@ -6698,7 +7356,7 @@ export function startApiServer(
                 console.error("reconcileTaskSession failed:", err);
               }
             } else {
-              reconcileTaskSession(req.params.id, before, updated).catch((err: unknown) => {
+              reconcileTaskSession(req.params.id, before, updated, { picksReset: pickReset !== null }).catch((err: unknown) => {
                 console.error("reconcileTaskSession failed:", err);
               });
             }
@@ -6707,11 +7365,11 @@ export function startApiServer(
             // pre-reconcile snapshot — otherwise the header would flash
             // "no move" until the next fetch.
             const responseTask = sameStackAccountSwitch
-              ? tasks.get(req.params.id) ?? updated
+              ? await tasks.get(req.params.id) ?? updated
               : updated;
-            return json(withRunningSubagents(responseTask), { headers: corsHeaders(req) });
+            return json(await withRunningSubagents(responseTask), { headers: corsHeaders(req) });
           } finally {
-            if (sameStackAccountSwitch) releaseTaskAccountSwitch(before.id);
+            if (sameStackAccountSwitch) await releaseTaskAccountSwitch(before.id);
           }
         }),
         DELETE: authed(async (req) => {
@@ -6723,10 +7381,10 @@ export function startApiServer(
           // M7: exempt an ORPHANED step (its parent row no longer exists) —
           // there is no pipeline task left to redirect to, so refusing here
           // would leave the row permanently undeletable (orphan cleanup).
-          const existing = tasks.get(req.params.id);
-          if (existing && isPipelineStepTask(existing) && !isOrphanedPipelineStep(existing)) {
+          const existing = await tasks.get(req.params.id);
+          if (existing && isPipelineStepTask(existing) && !await isOrphanedPipelineStep(existing)) {
             return json(
-              { error: "step task belongs to a pipeline — act on the pipeline task" },
+              { error: `${hiddenTaskNoun(existing)} belongs to a pipeline — act on the pipeline task` },
               { status: 409, headers: corsHeaders(req) },
             );
           }
@@ -6747,7 +7405,7 @@ export function startApiServer(
       // members' roots, so a CLI-token caller is path-gated on all of them.
       "/tasks/:id/switch-account": {
         POST: authed(async (req) => {
-          const task = tasks.get(req.params.id);
+          const task = await tasks.get(req.params.id);
           if (!task) return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           if (task.archivedAt != null) {
             return json(
@@ -6755,7 +7413,7 @@ export function startApiServer(
               { status: 409, headers: corsHeaders(req) },
             );
           }
-          const resolved = harnessStacks.resolveForTask(task);
+          const resolved = await harnessStacks.resolveForTask(task);
           const rootRefusal = await gateStackMemberRoots(req, [
             task.agent,
             ...(resolved ? resolved.stack.members.map((m) => m.harnessId) : []),
@@ -6765,20 +7423,21 @@ export function startApiServer(
           server.timeout(req, 0);
           try {
             const result: SwitchAccountResult = await switchTaskAccountNow(req.params.id);
-            const fresh = tasks.get(req.params.id);
+            const fresh = await tasks.get(req.params.id);
             return json(
-              { ...result, task: withRunningSubagents(fresh ?? result.task) },
+              { ...result, task: await withRunningSubagents(fresh ?? result.task) },
               { headers: corsHeaders(req) },
             );
           } catch (err) {
+            if (isDbWorkerError(err)) throw err; // the routes layer's 503
             if (err instanceof SwitchAccountRefusedError) {
               return json(err.body, { status: 409, headers: corsHeaders(req) });
             }
             return json({ error: (err as Error).message }, { status: 500, headers: corsHeaders(req) });
           }
         }),
-        DELETE: authed((req) => {
-          if (!tasks.get(req.params.id)) {
+        DELETE: authed(async (req) => {
+          if (!await tasks.get(req.params.id)) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
           // A scheduled switch being applied right now is past the point of
@@ -6788,7 +7447,7 @@ export function startApiServer(
           // counts: another switch holding the claim, such as a same-stack
           // PATCH, may be refused and leave the request behind, so the
           // Cancel drops it as usual.
-          if (isScheduledSwitchUnderway(req.params.id)) {
+          if (await isScheduledSwitchUnderway(req.params.id)) {
             return json(
               { error: "the switch is already under way", code: "busy" } satisfies SwitchAccountRefusal,
               { status: 409, headers: corsHeaders(req) },
@@ -6796,9 +7455,9 @@ export function startApiServer(
           }
           // `cancelled` says whether a switch was actually scheduled, so a
           // caller can tell a cancel from a no-op.
-          const cancelled = tasks.get(req.params.id)?.harnessState?.scheduledSwitch != null;
-          const task = cancelScheduledAccountSwitch(req.params.id);
-          return json({ task: withRunningSubagents(task), cancelled }, { headers: corsHeaders(req) });
+          const cancelled = (await tasks.get(req.params.id))?.harnessState?.scheduledSwitch != null;
+          const task = await cancelScheduledAccountSwitch(req.params.id);
+          return json({ task: await withRunningSubagents(task), cancelled }, { headers: corsHeaders(req) });
         }),
       },
 
@@ -6811,10 +7470,10 @@ export function startApiServer(
           // from spawning a step turn the parent's `pipelineRun` never
           // asked for. Same orphan exemption as DELETE/archive: a step
           // whose parent row is gone has no pipeline left to redirect to.
-          const existing = tasks.get(req.params.id);
-          if (existing && isPipelineStepTask(existing) && !isOrphanedPipelineStep(existing)) {
+          const existing = await tasks.get(req.params.id);
+          if (existing && isPipelineStepTask(existing) && !await isOrphanedPipelineStep(existing)) {
             return json(
-              { error: "step task is managed by its pipeline — retry the pipeline task instead" },
+              { error: `${hiddenTaskNoun(existing)} is managed by its pipeline — retry the pipeline task instead` },
               { status: 409, headers: corsHeaders(req) },
             );
           }
@@ -6824,7 +7483,7 @@ export function startApiServer(
           // the next owner, not a bad request.
           const status = !("error" in result)
             ? 200
-            : result.code === "imported-session"
+            : result.code === "imported-session" || result.code === "legacy-session"
             ? 409
             : result.code === "launches-frozen"
             ? 503
@@ -6841,9 +7500,9 @@ export function startApiServer(
           // response, not a later status the click never observes. A large
           // transcript can outlast the idle timeout.
           server.timeout(req, 0);
-          const result = await retryImport(req.params.id, claudeSessionScanOptions());
+          const result = await retryImport(req.params.id, await claudeSessionScanOptions());
           return "error" in result
-            ? json(result, { status: tasks.get(req.params.id) ? 400 : 404, headers: corsHeaders(req) })
+            ? json(result, { status: await tasks.get(req.params.id) ? 400 : 404, headers: corsHeaders(req) })
             : json(result, { headers: corsHeaders(req) });
         }),
       },
@@ -6856,7 +7515,7 @@ export function startApiServer(
           server.timeout(req, 0);
           const result = await retryOpencodeImport(req.params.id);
           return "error" in result
-            ? json(result, { status: tasks.get(req.params.id) ? 400 : 404, headers: corsHeaders(req) })
+            ? json(result, { status: await tasks.get(req.params.id) ? 400 : 404, headers: corsHeaders(req) })
             : json(result, { headers: corsHeaders(req) });
         }),
       },
@@ -6866,9 +7525,9 @@ export function startApiServer(
           // A first scan reads every transcript Agetor does not own; it can
           // outlast the idle timeout on a large ~/.claude.
           server.timeout(req, 0);
-          const opts = claudeSessionScanOptions();
+          const opts = await claudeSessionScanOptions();
           const sessions = await scanClaudeSessions(opts);
-          const livenessCheckedAt = claudeSessionLivenessCheckedAt(claudeConfigDirsToScan(opts));
+          const livenessCheckedAt = claudeSessionLivenessCheckedAt(await claudeConfigDirsToScan(opts));
           return json({ sessions, livenessCheckedAt }, { headers: corsHeaders(req) });
         }),
       },
@@ -6877,8 +7536,8 @@ export function startApiServer(
         POST: authed(async (req) => {
           // `claude agents --json` per config dir (up to 8 s each), then a scan.
           server.timeout(req, 0);
-          const opts = claudeSessionScanOptions();
-          const configDirs = claudeConfigDirsToScan(opts);
+          const opts = await claudeSessionScanOptions();
+          const configDirs = await claudeConfigDirsToScan(opts);
           await refreshClaudeSessionLiveness(configDirs, process.env, opts.harnesses, opts.homeDir);
           const sessions = await scanClaudeSessions(opts);
           const livenessCheckedAt = claudeSessionLivenessCheckedAt(configDirs);
@@ -6894,7 +7553,7 @@ export function startApiServer(
           if (!body || !Array.isArray(body.ids) || body.ids.some((id) => typeof id !== "string")) {
             return json({ error: "ids must be a string array" }, { status: 400, headers: corsHeaders(req) });
           }
-          const result = await importClaudeSessions(body.ids, { ...claudeSessionScanOptions(), ...sessionCwdGate(req) });
+          const result = await importClaudeSessions(body.ids, { ...(await claudeSessionScanOptions()), ...sessionCwdGate(req) });
           return json(result, { headers: corsHeaders(req) });
         }),
       },
@@ -6954,7 +7613,7 @@ export function startApiServer(
           }
           const result = await checkoutSessionBranch(
             body.sessionId,
-            { ...claudeSessionScanOptions(), ...sessionCwdGate(req) },
+            { ...(await claudeSessionScanOptions()), ...sessionCwdGate(req) },
             typeof body.branch === "string" ? body.branch : undefined,
           );
           return "error" in result
@@ -6969,10 +7628,10 @@ export function startApiServer(
           // task's archive/unarchive lifecycle is owned by its pipeline
           // parent (D9, docs/plans/pipelines.md). M7: same orphan exemption
           // too.
-          const existing = tasks.get(req.params.id);
-          if (existing && isPipelineStepTask(existing) && !isOrphanedPipelineStep(existing)) {
+          const existing = await tasks.get(req.params.id);
+          if (existing && isPipelineStepTask(existing) && !await isOrphanedPipelineStep(existing)) {
             return json(
-              { error: "step task belongs to a pipeline — act on the pipeline task" },
+              { error: `${hiddenTaskNoun(existing)} belongs to a pipeline — act on the pipeline task` },
               { status: 409, headers: corsHeaders(req) },
             );
           }
@@ -7001,7 +7660,11 @@ export function startApiServer(
             awaitTeardown: body.awaitTeardown === true,
           });
           if ("error" in result) {
-            return json(result, { status: 400, headers: corsHeaders(req) });
+            // Uncommitted work would be discarded: 409 with the affected
+            // repositories, so the client can confirm and retry with
+            // `forceWorktree` (`ArchiveUncommittedChanges`).
+            const status = isArchiveUncommittedChanges(result) ? 409 : 400;
+            return json(result, { status, headers: corsHeaders(req) });
           }
           // Archived from any client → its notification goes (D6c). Own id
           // only: a pipeline Restart's internal step archives never reach this
@@ -7012,8 +7675,8 @@ export function startApiServer(
           // column — the client only reads it when it explicitly asked for
           // `awaitTeardown`, and it's absent (not `undefined`-valued) on the
           // ordinary fire-and-forget path.
-          const payload: ReturnType<typeof withRunningSubagents> & { teardown?: typeof result.teardown } =
-            withRunningSubagents(result.task);
+          const payload: Awaited<ReturnType<typeof withRunningSubagents>> & { teardown?: typeof result.teardown } =
+            await withRunningSubagents(result.task);
           if (result.teardown) payload.teardown = result.teardown;
           return json(payload, { headers: corsHeaders(req) });
         }),
@@ -7024,10 +7687,10 @@ export function startApiServer(
           // Same pipeline-step guard as archive above: a step row's
           // archive/unarchive lifecycle belongs to its pipeline parent, and
           // an orphaned step (parent row gone) is the one exemption.
-          const existing = tasks.get(req.params.id);
-          if (existing && isPipelineStepTask(existing) && !isOrphanedPipelineStep(existing)) {
+          const existing = await tasks.get(req.params.id);
+          if (existing && isPipelineStepTask(existing) && !await isOrphanedPipelineStep(existing)) {
             return json(
-              { error: "step task belongs to a pipeline — act on the pipeline task" },
+              { error: `${hiddenTaskNoun(existing)} belongs to a pipeline — act on the pipeline task` },
               { status: 409, headers: corsHeaders(req) },
             );
           }
@@ -7035,7 +7698,7 @@ export function startApiServer(
           const result = await unarchiveTask(req.params.id);
           return "error" in result
             ? json(result, { status: 400, headers: corsHeaders(req) })
-            : json(withRunningSubagents(result.task), { headers: corsHeaders(req) });
+            : json(await withRunningSubagents(result.task), { headers: corsHeaders(req) });
         }),
       },
 
@@ -7051,7 +7714,7 @@ export function startApiServer(
         DELETE: authed(async (req) => {
           server.timeout(req, 0);
           const result = await removeTaskRepository(req.params.id, req.params.name);
-          if ("task" in result) return json({ task: withRunningSubagents(result.task) }, { headers: corsHeaders(req) });
+          if ("task" in result) return json({ task: await withRunningSubagents(result.task) }, { headers: corsHeaders(req) });
           return result.status === 404
             ? json({ error: result.error }, { status: 404, headers: corsHeaders(req) })
             : json({ error: result.error, code: result.code }, { status: 409, headers: corsHeaders(req) });
@@ -7062,20 +7725,33 @@ export function startApiServer(
       // way `GET /tasks`/`GET /tasks/:id` are (`withRunningSubagents`), so
       // the run view can render step nodes with the same "N background
       // agents"/stalled-since decorations any other task card would show.
+      // `steps` also holds the helper tasks a step delegated to: those have
+      // `pipelineStepId: null` and carry `helperOfTaskId`, `helperRound` and
+      // `helperProfileId`.
       // 400s for a task that was never bound to a pipeline (`pipelineId`
       // null) — the run view has no business asking for one.
       "/tasks/:id/pipeline": {
-        GET: authed((req) => {
-          const task = tasks.get(req.params.id);
+        GET: authed(async (req) => {
+          const task = await tasks.get(req.params.id);
           if (!task) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
           if (!task.pipelineId) {
             return json({ error: "task is not a pipeline task" }, { status: 400, headers: corsHeaders(req) });
           }
-          const steps = tasks.stepsForParent(task.id);
+          // A Restart leaves the replaced run's helpers archived and named by
+          // no round; this is polled every 2 s, so they are left out. A helper
+          // the current run names stays listed even when archived: unarchiving
+          // a pipeline restores only the parent row.
+          const named = new Set(
+            (task.pipelineRun?.history ?? [])
+              .flatMap((h) => h.delegations ?? [])
+              .flatMap((r) => r.helpers.map((helper) => helper.taskId)),
+          );
+          const steps = (await tasks.stepsForParent(task.id))
+            .filter((t) => !t.helperOfTaskId || t.archivedAt == null || named.has(t.id));
           return json(
-            { task: withRunningSubagents(task), steps: steps.map(withRunningSubagents), usage: task.usage ?? null },
+            { task: await withRunningSubagents(task), steps: await Promise.all(steps.map(withRunningSubagents)), usage: task.usage ?? null },
             { headers: corsHeaders(req) },
           );
         }),
@@ -7137,7 +7813,7 @@ export function startApiServer(
           const result = await advancePipeline(req.params.id, { nextStepIds, handoff, fromTaskId });
           return "error" in result
             ? json({ error: result.error }, { status: result.status, headers: corsHeaders(req) })
-            : json(withRunningSubagents(result.task), { headers: corsHeaders(req) });
+            : json(await withRunningSubagents(result.task), { headers: corsHeaders(req) });
         }),
       },
 
@@ -7201,7 +7877,7 @@ export function startApiServer(
           });
           return "error" in result
             ? json({ error: result.error }, { status: result.status, headers: corsHeaders(req) })
-            : json(withRunningSubagents(result.task), { headers: corsHeaders(req) });
+            : json(await withRunningSubagents(result.task), { headers: corsHeaders(req) });
         }),
       },
 
@@ -7225,7 +7901,7 @@ export function startApiServer(
           const result = await retryPipelineStep(req.params.id, { taskId });
           return "error" in result
             ? json({ error: result.error }, { status: result.status, headers: corsHeaders(req) })
-            : json(withRunningSubagents(result.task), { headers: corsHeaders(req) });
+            : json(await withRunningSubagents(result.task), { headers: corsHeaders(req) });
         }),
       },
 
@@ -7234,7 +7910,7 @@ export function startApiServer(
           const result = await cancelPipelineRun(req.params.id);
           return "error" in result
             ? json({ error: result.error }, { status: result.status, headers: corsHeaders(req) })
-            : json(withRunningSubagents(result.task), { headers: corsHeaders(req) });
+            : json(await withRunningSubagents(result.task), { headers: corsHeaders(req) });
         }),
       },
 
@@ -7251,7 +7927,7 @@ export function startApiServer(
       // build failed, …).
       "/tasks/:id/pipeline/restart": {
         POST: authed(async (req) => {
-          const task = tasks.get(req.params.id);
+          const task = await tasks.get(req.params.id);
           if (!task) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
@@ -7266,10 +7942,32 @@ export function startApiServer(
         }),
       },
 
+      // MCP endpoint of one pipeline step (`delegate`, `helper_status`). The
+      // walker lets in only the step token of `:stepTaskId`, so the handler
+      // acts on that id and never on one from the body. The reply is one plain
+      // JSON response, never a stream.
+      "/mcp/pipeline/:stepTaskId": {
+        POST: authed(async (req) => {
+          const body = await readBodyCapped(req, MAX_BODY_BYTES);
+          if (body === null) {
+            return json(
+              { jsonrpc: "2.0", id: null, error: { code: -32600, message: "request body too large" } },
+              { status: 413, headers: corsHeaders(req) },
+            );
+          }
+          // `delegate` answers after the helpers have started, which can pass
+          // the idle timeout. Opted out only once the body is in.
+          server.timeout(req, 0);
+          return handlePipelineMcp(body, { stepTaskId: req.params.stepTaskId }, pipelineMcpDeps);
+        }),
+        GET: authed(mcpMethodNotAllowed),
+        DELETE: authed(mcpMethodNotAllowed),
+      },
+
       // Every agetor-managed git worktree materialized on disk, with staleness
       // classification — backs the Worktrees list page.
       "/worktrees": {
-        GET: authed((req) => json(listWorktrees(), { headers: corsHeaders(req) })),
+        GET: authed(async (req) => json(await listWorktrees(), { headers: corsHeaders(req) })),
       },
 
       // Delete an orphaned worktree directory (no owning task row — see
@@ -7300,27 +7998,65 @@ export function startApiServer(
       },
 
       "/tasks/:id/runs": {
-        GET: authed((req) => json(runs.listForTask(req.params.id), { headers: corsHeaders(req) })),
+        // A run an earlier build started (followed from its process, §7.5) carries `legacyNote`: the panel shows it.
+        GET: authed(async (req) => json(withLegacyNotes(await runs.listForTask(req.params.id)), { headers: corsHeaders(req) })),
       },
 
       // Snapshot of the background/sub agents tracked for a task — drives the
       // run panel's read-only tab strip on open, and is polled (like /runs)
       // as a backstop to the live `subagent` SSE deltas.
       "/tasks/:id/subagents": {
-        GET: authed((req) => json(subagents.listForTask(req.params.id), { headers: corsHeaders(req) })),
+        GET: authed(async (req) => json(await subagents.listForTask(req.params.id), { headers: corsHeaders(req) })),
+      },
+
+      // The background work an agent host reports for a Claude task: its `tasks` list (a subagent, a command, a monitor;
+      // ambient items marked) and the wake-ups Claude scheduled. This list, not the transcript, is what holds the card in
+      // Running (docs/architecture/harness-claude-code.md). 404: no such task; 409: no agent host serves it in this core.
+      "/tasks/:id/background-tasks": {
+        GET: authed(async (req) => {
+          if (!(await tasks.get(req.params.id))) return json({ error: "task not found" }, { status: 404, headers: corsHeaders(req) });
+          const list = backgroundTasksOf(req.params.id);
+          if (!list) return json({ error: "no agent host serves this task" }, { status: 409, headers: corsHeaders(req) });
+          return json(list, { headers: corsHeaders(req) });
+        }),
+      },
+
+      // Stop one subagent or command of a task's agent host (the host's `stop-task`); the main turn goes on. The id is one
+      // `GET /tasks/:id/background-tasks` lists now. 404: the task or that background task is not there; 409: no live host,
+      // or an ambient item; 503: the host is being reconnected; 502: the host did not take the command.
+      "/tasks/:id/background-tasks/:bgId/stop": {
+        POST: authed(async (req) => {
+          if (!(await tasks.get(req.params.id))) return json({ error: "task not found" }, { status: 404, headers: corsHeaders(req) });
+          const res = await stopBackgroundTask(req.params.id, req.params.bgId);
+          if (!res.ok) return json({ ok: false, error: res.error }, { status: res.status, headers: corsHeaders(req) });
+          return json({ ok: true }, { headers: corsHeaders(req) });
+        }),
+      },
+
+      // Stop one tab of a task: a subagent (or a command or monitor the run panel lists as a tab). The same mechanism as the
+      // route above (the host's `stop-task`); the main turn goes on. 200 `{ok:true}` once the host took it and confirmed;
+      // otherwise `{error}`: 404 the subagent is not known, 409 it is not running or this harness cannot stop one item,
+      // 503 the host is being reconnected, 502 the host did not confirm.
+      "/tasks/:id/subagents/:subId/stop": {
+        POST: authed(async (req) => {
+          if (!(await tasks.get(req.params.id))) return json({ error: "task not found" }, { status: 404, headers: corsHeaders(req) });
+          const res = await stopSubagent(req.params.id, req.params.subId);
+          if (!res.ok) return json({ error: res.error }, { status: res.status, headers: corsHeaders(req) });
+          return json({ ok: true }, { headers: corsHeaders(req) });
+        }),
       },
 
       // Everything the task's worktree changed vs its pinned base ref. Returns
       // a friendly `note` (empty `files`) when there's no worktree or no diff.
       "/tasks/:id/diff": {
         GET: authed(async (req) => {
-          const t = tasks.get(req.params.id);
+          const t = await tasks.get(req.params.id);
           if (!t) return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           const repo = new URL(req.url).searchParams.get("repo");
           if (repo && !(t.repositories ?? []).some((r) => r.name === repo)) {
             return json({ error: `unknown repository "${repo}"` }, { status: 400, headers: corsHeaders(req) });
           }
-          return json(await getTaskDiff(t, repo), { headers: corsHeaders(req) });
+          return json(await getTaskDiff(t, repo, { caller: callerOf(req) }), { headers: corsHeaders(req) });
         }),
       },
 
@@ -7337,7 +8073,7 @@ export function startApiServer(
       // /files/preview's trust posture).
       "/tasks/:id/diff/blob": {
         GET: authed(async (req) => {
-          const t = tasks.get(req.params.id);
+          const t = await tasks.get(req.params.id);
           if (!t) return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
 
           const url = new URL(req.url);
@@ -7361,7 +8097,7 @@ export function startApiServer(
           if (repo && !(t.repositories ?? []).some((r) => r.name === repo)) {
             return json({ error: `unknown repository "${repo}"` }, { status: 400, headers: corsHeaders(req) });
           }
-          const result = await getTaskDiffBlob(t, relPath, side, repo);
+          const result = await getTaskDiffBlob(t, relPath, side, repo, { caller: callerOf(req) });
           if (!result.ok) {
             return json({ error: result.error }, { status: result.status, headers: corsHeaders(req) });
           }
@@ -7387,105 +8123,6 @@ export function startApiServer(
               etag: result.etag,
             },
           });
-        }),
-      },
-
-      // Open the task's claude-code tmux session in a new Terminal.app window.
-      // The session name is deterministic (`agetor-<taskId-prefix>`) so we can
-      // look it up without consulting the run row. We probe tmux availability
-      // and session liveness up-front so the UI gets a clear, distinct error
-      // for each failure mode instead of an empty Terminal that immediately
-      // errors with "can't find session".
-      "/tasks/:id/open-tmux": {
-        POST: authed(async (req) => {
-          const task = tasks.get(req.params.id);
-          if (!task) {
-            return json({ error: "task not found" }, { status: 404, headers: corsHeaders(req) });
-          }
-          const harness = harnesses.getByIdOrKind(task.agent);
-          if (harness?.kind !== "claude-code") {
-            return json(
-              { error: "tmux attach is only available for claude-code tasks" },
-              { status: 400, headers: corsHeaders(req) },
-            );
-          }
-          const sessionName = sessionNameFor(task.id);
-          // Distinguish "tmux missing" from "session missing" — both would
-          // otherwise look like sessionExists() === false and tell the user
-          // to restart the task, which doesn't help when the real problem
-          // is the tmux binary itself. Mirror the resolution path used by
-          // checkHarness so the same install hint applies.
-          const tmuxBin = resolveTmuxBin();
-          const tmuxPath = path.isAbsolute(tmuxBin)
-            ? (existsSync(tmuxBin) ? tmuxBin : null)
-            : Bun.which(tmuxBin, { PATH: process.env.PATH });
-          if (!tmuxPath) {
-            return json(
-              {
-                error: "tmux binary not found — install tmux (brew install tmux) or enable the bundled tmux in Settings",
-                sessionName,
-                reason: "tmux-missing",
-              },
-              { status: 503, headers: corsHeaders(req) },
-            );
-          }
-          if (!(await sessionExists(task.id))) {
-            return json(
-              {
-                error: `no live tmux session "${sessionName}" — start (or send a message to) the task first`,
-                sessionName,
-                reason: "session-missing",
-              },
-              { status: 404, headers: corsHeaders(req) },
-            );
-          }
-          // Heal a stuck `window-size manual` pin (a prior crash mid pane-grow)
-          // before attaching, so the client's own size wins instead of being
-          // confined to whatever the pin left behind — see `healWindowSize`.
-          // Best-effort: intentionally not awaited — must not block or delay
-          // the attach below. `healWindowSize` never throws (it only awaits
-          // `tmux()`, which itself never throws — see its doc comment), so
-          // this fire-and-forget can't produce an unhandled rejection.
-          // `assumeAlive`: `sessionExists(task.id)` was just checked above, so
-          // skip the internal probe's duplicate round-trip.
-          void healWindowSize(task.id, { assumeAlive: true });
-          // Build the attach command through the pure builder so the exact
-          // string is unit-tested (src/bun/tmux-attach.test.ts): POSIX quoting
-          // for every interpolated value, an optional TERMINFO_DIRS prefix for
-          // the BUNDLED binary only, and a stay-open fallback instead of
-          // `exec` — a failed attach must not close the window (issue #298).
-          const terminfoDirs = isBundledTmuxBin(tmuxPath) ? terminfoDirsFor(tmuxPath) : null;
-          const command = buildTmuxAttachCommand({
-            tmuxPath,
-            socketArgs: tmuxSocketArgs(),
-            sessionName,
-            terminfoDirs,
-          });
-          const script = toTerminalAppleScript(command);
-          // spawn-exempt(osascript): Terminal.app automation is Agetor's own Automation grant; /usr/bin/osascript is SIP-protected and spawned by absolute path so PATH can't swap it.
-          const proc = Bun.spawn(["/usr/bin/osascript", "-e", script], {
-            stdout: "ignore",
-            stderr: "pipe",
-            env: childEnv(),
-          });
-          // Await the launch so the UI gets real feedback (same contract as
-          // `/harnesses/:id/open-terminal` above, shared through
-          // `awaitTerminalLaunch`). `do script` returns as soon as Terminal
-          // accepts the command — it does NOT wait for the attach itself — so
-          // this resolves quickly on success and fails fast when Automation
-          // permission is denied. Past the ceiling the child is left running
-          // (it is usually waiting on the first-use Automation consent prompt)
-          // and the route answers ok; the in-shell fallback covers the attach.
-          const launch = await awaitTerminalLaunch(proc, {
-            label: `attaching to tmux session "${sessionName}"`,
-          });
-          if (launch.kind === "failed") {
-            return json(
-              { error: terminalLaunchErrorMessage(launch), sessionName },
-              { status: 502, headers: corsHeaders(req) },
-            );
-          }
-          return json({ ok: true, sessionName }, { headers: corsHeaders(req) });
         }),
       },
 
@@ -7516,7 +8153,7 @@ export function startApiServer(
       // recompute what a sibling call already knows.
       "/tasks/:id/git-status": {
         GET: authed(async (req) => {
-          const t = tasks.get(req.params.id);
+          const t = await tasks.get(req.params.id);
           if (!t) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
@@ -7576,7 +8213,7 @@ export function startApiServer(
       // answering 204 with no body, so older clients are unaffected.
       "/tasks/:id/teardown-preview": {
         GET: authed(async (req) => {
-          const t = tasks.get(req.params.id);
+          const t = await tasks.get(req.params.id);
           if (!t) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
@@ -7611,7 +8248,7 @@ export function startApiServer(
           }
           let abs = raw;
           if (!path.isAbsolute(abs)) {
-            const t = body.taskId ? tasks.get(body.taskId) : null;
+            const t = body.taskId ? await tasks.get(body.taskId) : null;
             const cwd = t?.worktreePath ?? t?.workdir;
             if (!cwd) {
               return json(
@@ -7654,7 +8291,7 @@ export function startApiServer(
           }
           let abs = raw;
           if (!path.isAbsolute(abs)) {
-            const t = body.taskId ? tasks.get(body.taskId) : null;
+            const t = body.taskId ? await tasks.get(body.taskId) : null;
             const cwd = t?.worktreePath ?? t?.workdir;
             if (!cwd) {
               return json(
@@ -7732,17 +8369,19 @@ export function startApiServer(
             if (mode === "folder") {
               return json({ refs: refsFromPaths([fakeDir]) }, { headers: corsHeaders(req) });
             }
+            let fakeRefs: TaskReference[];
             try {
               const entries = readdirSync(fakeDir, { withFileTypes: true })
                 .filter((e) => e.isFile())
                 .sort((a, b) => a.name.localeCompare(b.name));
-              return json(
-                { refs: refsFromPaths(entries.map((e) => path.join(fakeDir, e.name))) },
-                { headers: corsHeaders(req) },
-              );
+              fakeRefs = refsFromPaths(entries.map((e) => path.join(fakeDir, e.name)));
             } catch {
               return json({ refs: [] }, { headers: corsHeaders(req) }); // gone / unreadable — cancelled pick
             }
+            // The seam stands in for the panel, so it writes the same preview
+            // twins the native branch does.
+            await writePreviewTwinsForRefs(dataDir, fakeRefs);
+            return json({ refs: fakeRefs }, { headers: corsHeaders(req) });
           }
           if (!native) return notAvailableHeadless(req);
           const paths = await openFileDialogLabelled(native, {
@@ -7754,7 +8393,15 @@ export function startApiServer(
           // Electrobun splits the panel's answer on ",", so a path with a
           // comma arrives in pieces — put them back together; nothing at all
           // means the user cancelled.
-          return json({ refs: refsFromPaths(pickedPaths(paths)) }, { headers: corsHeaders(req) });
+          const picked = refsFromPaths(pickedPaths(paths));
+          // The panel just ran in this process, so the user's pick carries the
+          // intent grant for exactly these files: copy each image into the
+          // preview-twin cache NOW, while this process may read it, so its
+          // thumbnail survives macOS's privacy block on the folder later
+          // (preview-twins.ts; docs/architecture/security.md, "Preview twins").
+          // Folder mode has no files to twin.
+          if (mode === "files") await writePreviewTwinsForRefs(dataDir, picked);
+          return json({ refs: picked }, { headers: corsHeaders(req) });
         }),
       },
 
@@ -7764,9 +8411,30 @@ export function startApiServer(
       // than trusting the webview's view of directory-ness.
       "/refs/resolve": {
         POST: authed(async (req) => {
-          const body = (await req.json().catch(() => ({}))) as { paths?: unknown };
+          const body = (await req.json().catch(() => ({}))) as {
+            paths?: unknown;
+            names?: unknown;
+            previewTwins?: unknown;
+          };
           const raw = Array.isArray(body.paths) ? body.paths : [];
-          return json({ refs: await refsFromPathsForCaller(raw, callerOf(req)) }, { headers: corsHeaders(req) });
+          const caller = callerOf(req);
+          const refs = await refsFromPathsForCaller(raw, caller);
+          // `previewTwins: true` marks the user's own drop or paste
+          // (`api.resolveCapturedRefs`, sent by `capture-refs` only). The other
+          // callers of this route (`SentFilesCard`, handoff artifact chips, `@`
+          // scope) stat paths an AGENT chose, with the app token and no user
+          // action, so they never send it, and the core never reads those in
+          // its own process. The CLI token never gets a twin either way.
+          // Even then a twin is written only for a path whose basename one of
+          // the dropped/pasted `File`s (`names`) vouches for: a `file://` line
+          // in plain text dragged out of the transcript carries no `File`, so
+          // an agent's text can't make the core copy a file the user never
+          // dropped (same check as `/refs/drag`).
+          if (caller === "app" && body.previewTwins === true) {
+            const names = fileNameSet(body.names);
+            await writePreviewTwinsForRefs(dataDir, refs, (ref) => names.has(path.basename(ref.path)));
+          }
+          return json({ refs }, { headers: corsHeaders(req) });
         }),
       },
 
@@ -7776,8 +8444,24 @@ export function startApiServer(
       // drag pasteboard directly instead — it always reflects the drag that
       // just ended, since a drop event fires the instant that drag ends.
       "/refs/drag": {
-        POST: authed((req) => {
-          return json({ refs: refsFromPaths(readDragPasteboardPaths()) }, { headers: corsHeaders(req) });
+        POST: authed(async (req) => {
+          const body = (await req.json().catch(() => ({}))) as { names?: unknown };
+          // Basenames of the `File`s the drop actually carried. The drag
+          // pasteboard is shared state an agent could rewrite mid-drag, so a
+          // preview twin is written only for a pasteboard path one of these
+          // names vouches for.
+          const names = fileNameSet(body.names);
+          const refs = refsFromPaths(readDragPasteboardPaths());
+          // Images `POST /screenshots` can take are uploaded by the webview
+          // (their bytes are copied to a file Agetor owns), so only the other
+          // image types (heic, svg, bmp, ico, avif), which attach by their
+          // original path, need a twin.
+          await writePreviewTwinsForRefs(
+            dataDir,
+            refs,
+            (ref) => !isScreenshotUploadablePath(ref.path) && names.has(path.basename(ref.path)),
+          );
+          return json({ refs }, { headers: corsHeaders(req) });
         }),
       },
 
@@ -7815,7 +8499,13 @@ export function startApiServer(
           const q = url.searchParams.has("q") ? (url.searchParams.get("q") ?? "") : undefined;
           const limitParam = url.searchParams.get("limit");
           const limit = limitParam === null ? undefined : Number.parseInt(limitParam, 10);
-          const result = await listProjectFiles({ dir, ref: refParam ? refParam : undefined, q, limit });
+          const result = await listProjectFiles({
+            dir,
+            ref: refParam ? refParam : undefined,
+            q,
+            limit,
+            caller: callerOf(req),
+          });
           if ("error" in result) {
             return json({ error: result.error }, { status: 400, headers: corsHeaders(req) });
           }
@@ -7941,114 +8631,29 @@ export function startApiServer(
       // usually an agent's choice, so the read goes through `openFileBytes`
       // (a disclaimed child while disclaiming — see core-file-read.ts).
       "/files/preview": {
+        GET: authed((req) => previewFile(req, { followSymlinks: true, twin: true })),
+      },
+      // A phone's (or the CLI's) image preview, scoped to a task. The path rules (D15: inside the task's folders is an observe read,
+      // anywhere else needs operate) are the router's class rules; the bytes come through the no-follow reader.
+      "/tasks/:id/files/preview": {
         GET: authed(async (req) => {
-          const url = new URL(req.url);
-          const raw = url.searchParams.get("path") ?? "";
-          if (!raw) {
-            return json({ error: "path required" }, { status: 400, headers: corsHeaders(req) });
-          }
-          if (!path.isAbsolute(raw)) {
-            return json(
-              { error: `path must be absolute: ${raw}` },
-              { status: 400, headers: corsHeaders(req) },
-            );
-          }
-          if (!isImagePath(raw)) {
-            return json(
-              { error: `not an image path: ${raw}` },
-              { status: 400, headers: corsHeaders(req) },
-            );
-          }
-          // The path is the agent's (its markdown, its SendUserFile call), so
-          // while disclaiming the file is opened by a disclaimed child, never
-          // in the core's own process under Agetor's TCC identity (D26(j)).
-          // Only regular files (a FIFO named `*.png` would hang the stream).
-          // `maxBytes` bounds the memory `settleFileBytes` holds below.
-          const opened = await openFileBytes(raw, {
-            followSymlinks: true,
-            ifNoneMatch: req.headers.get("if-none-match"),
-            maxBytes: MAX_FILE_PREVIEW_BYTES,
-          });
-          if (opened.kind === "missing") {
-            return json({ error: `not found: ${raw}` }, { status: 404, headers: corsHeaders(req) });
-          }
-          if (opened.kind === "denied") {
-            return json({ error: `not readable: ${raw}` }, { status: 403, headers: corsHeaders(req) });
-          }
-          if (opened.kind === "too-large") {
-            return json(
-              { error: `image exceeds ${MAX_FILE_PREVIEW_BYTES} bytes: ${raw}` },
-              { status: 413, headers: corsHeaders(req) },
-            );
-          }
-          if (opened.kind === "error") {
-            return json({ error: `could not read ${raw}: ${opened.message}` }, { status: 500, headers: corsHeaders(req) });
-          }
-          const ext = raw.slice(raw.lastIndexOf(".") + 1).toLowerCase();
-          // Shared canonical map (../shared/attachments.ts) — behavior is
-          // unchanged from the old inline map + `image/<ext>` fallback: every
-          // extension reachable here already passed `isImagePath`, so the
-          // shared lookup always hits and the fallback is never exercised.
-          const contentType = contentTypeForPreviewPath(raw) ?? `image/${ext}`;
-          // ETag derived from size+mtime so a re-saved file at the same path
-          // (e.g. a screenshot overwritten in place) is detected as changed.
-          const etag = opened.etag;
-          if (opened.kind === "not-modified") {
-            return new Response(null, {
-              status: 304,
-              headers: { ...corsHeaders(req), etag },
-            });
-          }
-          // A streamed body is read whole before the 200: Bun ends a chunked
-          // response cleanly when its stream errors, so a short read would
-          // otherwise reach the webview as a complete, truncated image.
-          const settled = await settleFileBytes(opened, req.signal);
-          if (settled.kind === "error") {
-            return json({ error: `could not read ${raw}: ${settled.message}` }, { status: 500, headers: corsHeaders(req) });
-          }
-          return new Response(settled.body, {
-            headers: {
-              ...corsHeaders(req),
-              "content-type": contentType,
-              // This route serves agent-writable content (e.g. SVG, which can
-              // carry <script>) on the API origin; nosniff + img-only
-              // consumption (the webview fetches it with its Authorization
-              // header and shows a blob: URL) keeps active-content risk down.
-              // The CSP header below makes that img-only mitigation
-              // self-enforcing: a browser ignores CSP on an <img> fetch, but
-              // if this URL were ever navigated to or framed
-              // instead, `sandbox` + `default-src 'none'` block script
-              // execution in an SVG. Agent-authored markdown can now point
-              // this route anywhere (plan
-              // docs/plans/markdown-image-rendering.md D9).
-              "x-content-type-options": "nosniff",
-              "content-security-policy": "sandbox; default-src 'none'",
-              // Content at a given path can change (a screenshot re-saved in
-              // place), so don't let the browser serve stale bytes without
-              // asking; the ETag makes the revalidation cheap (304, no body).
-              "cache-control": "private, max-age=0, must-revalidate",
-              etag,
-            },
-          });
+          if (!COMPANION_ENABLED) return companionUnavailable(req);
+          if (!(await tasks.get(req.params.id))) return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
+          return await previewFile(req, { followSymlinks: false, twin: false });
         }),
       },
 
-      // ─── Interactions: claude built-in AskUserQuestion (scraper-sourced) ──
-      // The native modal is live on the tmux pane; there's no promise. Plan
-      // the keystrokes from the user's picks and drive them into the modal
-      // (planAskAnswers + driveAskAnswers, which verifies-and-retries the
-      // review-screen confirm rather than trusting send-keys exit codes). A
-      // typed custom answer is driven too: it is typed into the modal's native
-      // `Type something` row and verified on the pane before Enter. Only what
-      // can't be driven — multiline, over-long or control-character custom
-      // text, custom text for a question with no `Type something` row (the
-      // preview layout), an unknown option, an arity mismatch — falls back to
-      // Esc'ing the modal (dismissAskModalForMessage, which verifies the modal
-      // left the pane and clears any leftover composer draft) and posting the
-      // answer as a normal follow-up turn. The same fallback runs when the drive returns
-      // `"typed-abort"`: the typed step couldn't be delivered or verified, so
-      // the modal (now holding stray text) is dismissed and the answer goes as
-      // a follow-up message instead. Then drop the card.
+      // ─── Interactions: question cards (AskUserQuestion and the other agents' forms) ──
+      // One route answers every kind of question card; the card's `source`
+      // picks the path. A question a Claude agent host holds open gets an
+      // `answer` command (the host writes the `answered` record itself, which
+      // withdraws the card). An Antigravity elicitation form, an OpenCode form
+      // and a Cursor question each release the driver's awaiter with the
+      // answer mapped to that agent's wire shape; a Cursor card whose child has
+      // exited takes the answer as a follow-up message instead. The fake
+      // Claude driver's question (tests and e2e only) is answered the same way
+      // as a host's. A card that closed meanwhile returns `{ ok: false }` and
+      // the UI drops it.
       "/ask-questions/:id/answer": {
         POST: authed(async (req) => {
           const body = (await req.json().catch(() => ({}))) as Partial<AskQuestionsAnswer> & { skip?: unknown };
@@ -8062,6 +8667,31 @@ export function startApiServer(
             custom: typeof a?.custom === "string" ? a.custom : undefined,
           }));
           const pending = getAskQuestionsById(req.params.id);
+          if (pending && pending.source === "claude-host") {
+            // A question an agent host holds open: the host gets an
+            // `answer` command and writes the `answered` record itself, which withdraws the card.
+            const sent = await answerHostQuestions(req.params.id, { answers: sanitised, skip: body.skip === true });
+            if (!sent) return json({ ok: false }, { headers: corsHeaders(req) });
+            if (!sent.ok) return json({ error: sent.error }, { status: sent.status, headers: corsHeaders(req) });
+            return json({ ok: true }, { headers: corsHeaders(req) });
+          }
+          if (pending && pending.source === "antigravity") {
+            // An ACP elicitation form: the answer body is the OpenCode one, and
+            // answering releases the driver's awaiter. No in-flight claim: there
+            // is no await between the lookup above and the settle, so a second
+            // submit finds the card gone. An elicitation reply carries only the picked
+            // or typed text, apart from the owner-approved `Notes:` join (`Option.
+            // Notes: text`, `joinAnswerNote`) for a pick plus a note, so a reason
+            // is refused, never ignored.
+            if ((body as { message?: unknown }).message !== undefined) {
+              return json({ error: "this question takes no reason" }, { status: 400, headers: corsHeaders(req) });
+            }
+            const result = answerAntigravityAsk(req.params.id, body);
+            if (!result.ok) {
+              return json({ error: result.error }, { status: result.status, headers: corsHeaders(req) });
+            }
+            return json({ ok: true }, { headers: corsHeaders(req) });
+          }
           if (pending && pending.source === "opencode") {
             // An OpenCode form: validate against the fields it was registered
             // with, then release the driver's awaiter. Claimed before any
@@ -8165,6 +8795,14 @@ export function startApiServer(
               if (sanitised.length === 0) {
                 return json({ error: "answers required" }, { status: 400, headers: corsHeaders(req) });
               }
+              // The text goes out on the wire now (a `skipped` reply's reason, or the
+              // follow-up message), so it gets the same length cap as the form cards'.
+              for (const a of sanitised) {
+                const checked = normalizeReplyText(a.custom, "custom answer");
+                if (!checked.ok) {
+                  return json({ error: checked.error }, { status: 400, headers: corsHeaders(req) });
+                }
+              }
               const mapped = cursorAskAnswersFromLabels(
                 pending.questions.map((q) => ({
                   id: q.id ?? "",
@@ -8176,28 +8814,30 @@ export function startApiServer(
               if (!mapped.ok) {
                 return json({ error: mapped.error }, { status: 400, headers: corsHeaders(req) });
               }
-              const empty = mapped.answers.length === 0 || mapped.answers.some((a) => a.selectedOptionIds.length === 0 && !a.freeformText);
+              const empty = mapped.answers.length === 0 || mapped.answers.some((a) => a.selectedOptionIds.length === 0 && !a.text);
               if (empty) {
                 return json({ error: "answers required" }, { status: 400, headers: corsHeaders(req) });
               }
+              const askQuestionsForReply = pending.questions.map((q) => ({
+                question: q.question,
+                multiSelect: q.multiSelect,
+                options: q.options.map((o) => ({ id: o.id, label: o.label })),
+              }));
               const followup = pending.delivery === "restart-followup";
               if (followup) {
-                // The mapper already dropped leftover custom text. The
-                // follow-up must name those option labels, not the raw
-                // answers (single-select custom would replace the pick).
-                // `followup` is the decision to send, captured before the
-                // await, so a later delivery change cannot report a message
-                // that this request did not send.
-                const refused = await sendRestart(formatCursorAskFollowup(
-                  pending.questions.map((q) => ({
-                    question: q.question,
-                    options: q.options.map((o) => ({ id: o.id, label: o.label })),
-                  })),
-                  mapped.answers,
-                ));
+                // The follow-up names every question and answer, including a
+                // note or custom text (`Red. Notes: x`). `followup` is the
+                // decision to send, captured before the await, so a later
+                // delivery change cannot report a message that this request
+                // did not send. A refused send returns before the card is
+                // answered, so the card stays open.
+                const refused = await sendRestart(formatCursorAskFollowup(askQuestionsForReply, mapped.answers));
                 if (refused) return refused;
               }
-              const ok = answerCursorAsk(req.params.id, { outcome: "answered", answers: mapped.answers });
+              // A pick alone is the plain `answered` reply; any text is a `skipped`
+              // reply whose reason names every answer. The stored outcome is that
+              // wire outcome, on a follow-up card too.
+              const ok = answerCursorAsk(req.params.id, cursorAskReply(askQuestionsForReply, mapped.answers));
               if (followup) {
                 return json({ ok, delivery: "message" as const }, { headers: corsHeaders(req) });
               }
@@ -8206,199 +8846,95 @@ export function startApiServer(
               askAnswersInFlight.delete(req.params.id);
             }
           }
+          // A card that closed meanwhile: there is nothing to validate a body
+          // against (a Skip carries no answers), and the UI drops the card.
+          if (!pending) return json({ ok: false }, { headers: corsHeaders(req) });
           if (sanitised.length === 0) {
             return json({ error: "answers required" }, { status: 400, headers: corsHeaders(req) });
           }
-          if (pending && pending.source === "scraper") {
-            // Claimed synchronously, before the first answer-delivery await: a
-            // second request for the same card must not send keys or a
-            // message. The loser gets a 409 here, before touching anything
-            // else — same contract as the plan-approve route's claim.
-            if (askAnswersInFlight.has(req.params.id)) {
-              return json(
-                { error: "this question is already being answered" },
-                { status: 409, headers: corsHeaders(req) },
-              );
-            }
-            askAnswersInFlight.add(req.params.id);
-            try {
-              const specs = pending.questions.map((q) => ({
-                question: q.question,
-                multiSelect: !!q.multiSelect,
-                options: q.options.map((o) => o.label),
-                hasTypeRow: q.hasTypeRow,
-              }));
-              const plan = planAskAnswers(specs, sanitised);
-              let ok = false;
-              // Only the message-mode fallback routes through `sendInput`
-              // (which is the only thing capable of reporting a withhold — the
-              // "drive" path types keys straight into an already-open modal via
-              // tmux send-keys, with no composer paste for a blocking modal to
-              // hold up). Left undefined on a successful/failed drive; the
-              // response only carries these when the fallback actually ran.
-              let withheld: true | undefined;
-              let savedToBacklog: boolean | undefined;
-              let reason: string | undefined;
-              // Which path actually delivered (or attempted) the answer — lets
-              // the UI word a failure toast accurately.
-              let delivery: "drive" | "message" = "drive";
-              // Message-mode fallback — shared by the planner's `mode: "message"`
-              // and a drive that aborted its typed step (`"typed-abort"`):
-              // dismiss the native modal, then deliver the answer as a follow-up
-              // turn.
-              const deliverAsMessage = async (): Promise<void> => {
-                delivery = "message";
-                // Escape the modal, verify it left the pane and clear any
-                // leftover draft from claude's composer before pasting, so the
-                // paste isn't eaten by a dismissing modal or appended to stray
-                // typed text. When a clean composer can't be reached, do NOT
-                // paste: the card still resolves below and the scraper
-                // re-collects a modal that is still open.
-                const clean = await dismissAskModalForMessage(pending.taskId);
-                if (!clean) {
-                  ok = false;
-                  reason = "the question modal could not be dismissed cleanly — answer it in the terminal";
-                  return;
-                }
-                const r = await sendInput(pending.runId, formatAnswersMessage(specs, sanitised));
-                ok = r.delivered;
-                // A withheld paste (e.g. a DIFFERENT blocking modal came up
-                // while the Escape above was settling) must not read to the UI
-                // as an ordinary failure with no indication the answer was
-                // safely saved to the backlog tray rather than lost outright.
-                // Thread the full shape through so the UI can toast the
-                // informational "saved to backlog" framing exactly like
-                // `sendRunInput`'s withheld branch, instead of a bare error.
-                if (!r.delivered) {
-                  withheld = r.withheld;
-                  savedToBacklog = r.savedToBacklog;
-                  reason = r.reason;
-                }
-              };
-              if (plan.mode === "drive") {
-                const driven = await driveAskAnswers(pending.taskId, plan);
-                if (driven === "typed-abort") {
-                  await deliverAsMessage();
-                } else {
-                  ok = driven;
-                }
-              } else {
-                await deliverAsMessage();
-              }
-              // Drop the card either way — including a withheld answer. On the
-              // fallback path the Escape above dismissed the ORIGINAL
-              // AskUserQuestion modal; a withhold there means some OTHER
-              // blocking modal came up while delivering the follow-up turn, an
-              // unrelated problem the "saved to backlog" toast covers. On the
-              // drive path no Escape is sent, and a FAILED drive can leave the
-              // modal still open: `resolveAskCard` also clears the session's
-              // `askCardId` tracker, so the scraper re-collects a fresh card on
-              // its next tick (without clearing it, the `!askCardId` gate would
-              // block re-registration and strand the modal with no card).
-              resolveAskCard(req.params.id, pending.taskId);
-              return json({ ok, withheld, savedToBacklog, reason, delivery }, { headers: corsHeaders(req) });
-            } finally {
-              askAnswersInFlight.delete(req.params.id);
-            }
+          if (pending.source === "claude-fake") {
+            // The fake Claude driver's question (tests and e2e only): the answer is built exactly as it is for an agent host
+            // (`questionAnswer`: the picks, and a note beside a pick as that question's annotation) and handed to the fake
+            // turn that holds the card. Nothing is awaited here, so a second submit finds the card already gone.
+            const made = questionAnswer(pending.questions.map((q) => q.question), { answers: sanitised, skip: body.skip === true });
+            if (!made.ok) return json({ error: made.error }, { status: 400, headers: corsHeaders(req) });
+            const ok = answerFakeClaudeAsk(req.params.id, made.answer);
+            return json({ ok }, { headers: corsHeaders(req) });
           }
-          // No scraper-sourced card matched this id (and there are no
-          // hook-sourced ask cards any more) — nothing to drive.
+          // No card of a source this route answers matched this id: nothing to answer.
           return json({ ok: false }, { headers: corsHeaders(req) });
         }),
       },
 
-      // ─── Interactions: tmux pane scraper (catch-all REPL prompts) ────
-      // The scraper detects modals the PreToolUse hook never sees
-      // (plan-mode safety dialogs that bypass hooks, `/login`, model
-      // picker, …). Answering ships the chosen key — typically a single
-      // digit — back into the tmux pane via send-keys so claude reads
-      // it as the user's keypress and dismisses the modal.
+      // ─── Interactions: Claude cards (`tmux_prompt`, the kept name) ───
+      // Every Claude run is on an agent host, so a card here is a host's request (permission, plan, MCP link) or the
+      // folder-trust question of a run that has no host yet. The route and the card kind keep their names: the app, the
+      // CLI, the TUI and the phone answer through them.
       "/tmux-prompts/:id/answer": {
         POST: authed(async (req) => {
-          const body = (await req.json().catch(() => ({}))) as { key?: unknown; reject?: unknown };
+          const body = (await req.json().catch(() => ({}))) as {
+            key?: unknown;
+            reject?: unknown;
+          };
           const pending = findTmuxPromptById(req.params.id);
           if (!pending) {
-            // Either the prompt was auto-cancelled (scraper saw the pane
-            // change) or the id is unknown. Either way return ok:false so
-            // the UI can drop the card on its next poll.
+            // The card was withdrawn (its request ended) or the id is unknown. Either way return ok:false so the UI can
+            // drop the card on its next poll.
             return json({ ok: false }, { headers: corsHeaders(req) });
           }
-          // Reject: the user wants none of the options. Esc the modal and drop
-          // the card. Once no card is pending the message box re-enables, so
-          // the user sends their redirect as a normal, separate turn — no
-          // in-flight Esc-then-send interrupt (which is what corrupts the run
-          // accounting). The modal having been Esc'd, the message reaches claude.
-          if (body.reject === true) {
-            if (!(await sessionExists(pending.taskId))) {
-              return json(
-                { ok: false, error: "tmux session is gone — cancel the run and start a new one" },
-                { status: 410, headers: corsHeaders(req) },
-              );
+          // Closed allow-list: EXACTLY one of `key` (a recorded choice) or `reject`. Anything else is a 400 that never
+          // echoes a submitted value.
+          const given = [body.key, body.reject].filter((v) => v !== undefined).length;
+          if (given !== 1) {
+            return json({ error: "exactly one of key or reject" }, { status: 400, headers: corsHeaders(req) });
+          }
+          if (cardAnswersInFlight.has(pending.id)) {
+            // `code` tells the clients this 409 apart from "the prompt changed".
+            return json(
+              { ok: false, error: "this prompt is already being answered", code: "answer-in-flight" },
+              { status: 409, headers: corsHeaders(req) },
+            );
+          }
+          cardAnswersInFlight.add(pending.id);
+          try {
+            const choice = {
+              ...(typeof body.key === "string" ? { key: body.key } : {}),
+              ...(body.reject === true ? { reject: true } : {}),
+            };
+            if (body.reject !== undefined && body.reject !== true) {
+              return json({ error: "reject must be true" }, { status: 400, headers: corsHeaders(req) });
             }
-            await sendModalKeys(pending.taskId, ["Escape"]);
-            markTmuxPromptAnswered(pending.taskId, pending.fingerprint);
-            const ok = answerTmuxPrompt(req.params.id, { key: "__external__" });
-            return json({ ok }, { headers: corsHeaders(req) });
+            // The folder-trust question of a run that has no host yet: "Trust" or "Don't trust", by the row's label.
+            const trusted = await answerTrustCard(pending.id, choice);
+            if (trusted) {
+              if (!trusted.ok) return json({ ok: false, error: trusted.error }, { status: trusted.status, headers: corsHeaders(req) });
+              return json({ ok: true }, { headers: corsHeaders(req) });
+            }
+            if (hostCardOf(pending.id)) {
+              // A card an agent host holds open: an `answer` command with a fixed id, so a second click is the same
+              // command. The host's `answered` record withdraws the card.
+              const sent = await answerHostPrompt(pending.id, choice);
+              if (!sent) return json({ ok: false }, { headers: corsHeaders(req) });
+              if (!sent.ok) return json({ ok: false, error: sent.error }, { status: sent.status, headers: corsHeaders(req) });
+              return json({ ok: true }, { headers: corsHeaders(req) });
+            }
+            // A card no host holds: its run ended and its host is gone, so the answer has nowhere to go.
+            return json({ ok: false }, { headers: corsHeaders(req) });
+          } finally {
+            cardAnswersInFlight.delete(pending.id);
           }
-          const key = typeof body.key === "string" ? body.key : "";
-          if (!key) {
-            return json({ error: "key required" }, { status: 400, headers: corsHeaders(req) });
-          }
-          // Reject anything not in the recorded choice set — the request
-          // ships the exact keys we want the user to be able to send, and
-          // the UI is the only legitimate caller, so an unknown key here
-          // is an attempt to inject arbitrary keystrokes. Letting it
-          // through would let any code that reaches this endpoint type
-          // into the user's REPL.
-          if (!pending.choices.some((c) => c.key === key)) {
-            return json(
-              { error: `key '${key}' is not one of the registered choices` },
-              { status: 400, headers: corsHeaders(req) },
-            );
-          }
-          // Drive tmux FIRST. If the session is gone or send-keys
-          // fails, we must not resolve the interaction — doing so would
-          // remove the card from the UI while leaving claude paused on
-          // the modal. The user clicks "Yes", the card vanishes, and
-          // nothing actually happens. Surface the failure so the UI
-          // can leave the card up for retry.
-          if (!(await sessionExists(pending.taskId))) {
-            return json(
-              { ok: false, error: "tmux session is gone — cancel the run and start a new one" },
-              { status: 410, headers: corsHeaders(req) },
-            );
-          }
-          const delivered = await dismissTmuxPrompt(pending.taskId, key, {
-            choices: pending.choices,
-            cursorIndex: pending.cursorIndex,
-            nav: pending.nav,
-            confirmKey: pending.confirmKey,
-          });
-          if (!delivered) {
-            return json(
-              { ok: false, error: "failed to deliver keystroke to tmux" },
-              { status: 500, headers: corsHeaders(req) },
-            );
-          }
-          // Stamp the fingerprint as just-answered before resolving so
-          // the next scrape tick (which may catch the modal still on
-          // screen mid-repaint) doesn't register a ghost duplicate. See
-          // `markTmuxPromptAnswered` for why this is two-step.
-          markTmuxPromptAnswered(pending.taskId, pending.fingerprint);
-          const ok = answerTmuxPrompt(req.params.id, { key });
-          return json({ ok }, { headers: corsHeaders(req) });
         }),
       },
 
       // ─── Interactions: fx ACP permission requests ────────────────────
       // fx's `session/request_permission` blocks the driver's in-process
-      // awaiter (`fx-acp.ts`) until we resolve it here — unlike the tmux
-      // kinds above there is no pane and no keystroke leg; resolving the
+      // awaiter (`fx-acp.ts`) until we resolve it here — unlike the
+      // host-card kinds above there is no pane and no keystroke leg; resolving the
       // interaction directly unblocks the awaiter, which sends the ACP
       // JSON-RPC response back to the fx child.
       //
       // Not-found and lost-race outcomes return `{ ok: false }` at HTTP 200,
-      // mirroring the tmux-prompt sibling above: either the request was
+      // mirroring the `tmux_prompt` sibling above: either the request was
       // already resolved by someone else (a concurrent answer, or fx
       // auto-cancelling) or the id is unknown, and in both cases the UI
       // should just drop the card on its next poll rather than treat it as
@@ -8450,7 +8986,7 @@ export function startApiServer(
             return json({ error: "optionId required" }, { status: 400, headers: corsHeaders(req) });
           }
           // Reject anything not in the recorded option set — mirrors the
-          // tmux route's key validation: the request ships the exact
+          // `tmux_prompt` route's key validation: the request ships the exact
           // option ids fx offered, and an unknown id here is an attempt
           // to inject an arbitrary outcome into the ACP reply.
           if (!pending.options.some((o) => o.optionId === optionId)) {
@@ -8471,21 +9007,32 @@ export function startApiServer(
       },
 
       "/tasks/:id/interactions/pending": {
-        GET: authed((req) => {
-          const id = req.params.id;
-          let pending = listPendingForTask(id);
-          // H4: a pipeline PARENT never has interactions registered against
-          // its own (hidden, agent-less) id — they live on its step tasks,
-          // whose counts `tasks.list()/get()` already fold into the parent's
-          // `pendingInteractionCount`. Union the steps' pending requests here
-          // too, so the id the board showed as "waiting on you" is the id
-          // whose pending list actually carries the cards to answer.
-          const task = tasks.get(id);
-          if (task?.pipelineId) {
-            for (const step of tasks.stepsForParent(id)) pending = pending.concat(listPendingForTask(step.id));
-            pending.sort((a, b) => a.createdAt - b.createdAt);
-          }
-          return json(pending, { headers: corsHeaders(req) });
+        GET: authed(async (req) => json(await pendingCardsForTask(req.params.id), { headers: corsHeaders(req) })),
+      },
+
+      // The cross-task "needs you" inbox: every pending card (a pipeline step's card folded into its parent through
+      // `parentTaskId`) plus every pipeline gate waiting for a human. One request builds the phone's inbox instead of one per
+      // task (docs/specs/remote-readiness-spec.md "One needs-you query"). Shares its builder with the per-task route above.
+      "/interactions/pending": {
+        GET: authed(async (req) => json(await buildPendingInbox(), { headers: corsHeaders(req) })),
+      },
+
+      // What the webview can see: window focus, the open task and its view. The notification policy reads it (grill D5);
+      // native window focus/blur from Electrobun override `focused` once seen. Desktop only: a CLI or phone has no window.
+      "/app/presence": {
+        PUT: authed(async (req) => {
+          const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+          const view = body?.view;
+          const selected = body?.selectedTaskId;
+          const valid =
+            body !== null &&
+            typeof body === "object" &&
+            typeof body.focused === "boolean" &&
+            (selected === null || (typeof selected === "string" && selected.length > 0 && selected.length <= 128)) &&
+            (view === null || view === "run-panel" || view === "pipeline");
+          if (!valid) return json({ error: "focused (boolean), selectedTaskId (string|null) and view ('run-panel'|'pipeline'|null) required" }, { status: 400, headers: corsHeaders(req) });
+          setWebviewPresence({ focused: body.focused as boolean, selectedTaskId: selected as string | null, view: view as "run-panel" | "pipeline" | null });
+          return json({ ok: true }, { headers: corsHeaders(req) });
         }),
       },
 
@@ -8495,7 +9042,7 @@ export function startApiServer(
       // collide with DELETE/PATCH on the `/:itemId` member route.
       "/tasks/:id/backlog": {
         POST: authed(async (req) => {
-          const blocked = backlogGuard(req);
+          const blocked = await backlogGuard(req);
           if (blocked) return blocked;
           const body = (await req.json().catch(() => ({}))) as {
             text?: unknown;
@@ -8511,19 +9058,19 @@ export function startApiServer(
               { status: 400, headers: corsHeaders(req) },
             );
           }
-          const updated = backlog.add(req.params.id, { text, references });
+          const updated = await backlog.add(req.params.id, { text, references });
           return updated
             ? json(updated, { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
         }),
         PUT: authed(async (req) => {
-          const blocked = backlogGuard(req);
+          const blocked = await backlogGuard(req);
           if (blocked) return blocked;
           const body = (await req.json().catch(() => ({}))) as { order?: unknown };
           const order = Array.isArray(body.order)
             ? body.order.filter((x): x is string => typeof x === "string")
             : [];
-          const updated = backlog.reorder(req.params.id, order);
+          const updated = await backlog.reorder(req.params.id, order);
           return updated
             ? json(updated, { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
@@ -8532,7 +9079,7 @@ export function startApiServer(
 
       "/tasks/:id/backlog/:itemId": {
         PATCH: authed(async (req) => {
-          const blocked = backlogGuard(req);
+          const blocked = await backlogGuard(req);
           if (blocked) return blocked;
           const body = (await req.json().catch(() => ({}))) as {
             text?: unknown;
@@ -8546,8 +9093,7 @@ export function startApiServer(
           // Parity with POST: an edit must not leave a draft with neither text
           // nor references. Only enforced when the item actually exists (an
           // unknown id is a no-op in `updateItem`, handled below).
-          const current = tasks
-            .get(req.params.id)
+          const current = (await tasks.get(req.params.id))
             ?.backlog.find((m) => m.id === req.params.itemId);
           if (current) {
             const nextText = patch.text !== undefined ? patch.text : current.text;
@@ -8560,19 +9106,45 @@ export function startApiServer(
               );
             }
           }
-          const updated = backlog.updateItem(req.params.id, req.params.itemId, patch);
+          const updated = await backlog.updateItem(req.params.id, req.params.itemId, patch);
           return updated
             ? json(updated, { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
         }),
-        DELETE: authed((req) => {
-          const blocked = backlogGuard(req);
+        DELETE: authed(async (req) => {
+          const blocked = await backlogGuard(req);
           if (blocked) return blocked;
-          const updated = backlog.remove(req.params.id, req.params.itemId);
+          const updated = await backlog.remove(req.params.id, req.params.itemId);
           return updated
             ? json(updated, { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
         }),
+      },
+
+      // The task's message queue (`queued_inputs`, docs/plans/agent-host-claude-sdk.md T61): what the user typed that no turn
+      // has read yet. App and CLI only; not reachable from a phone (the plan opens no remote route for it).
+      // GET lists it; PUT reorders the waiting messages (`{ order: ids }`); DELETE takes a waiting message back, or dismisses one
+      // that may not have been delivered; POST send-again puts such a message back in the queue. Each answer is the queue after the change.
+      "/tasks/:id/queue": {
+        GET: authed(async (req) => {
+          if (!(await tasks.get(req.params.id))) return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
+          return json({ queuedInputs: await queuedInputViews(req.params.id) }, { headers: corsHeaders(req) });
+        }),
+        PUT: authed(async (req) => {
+          const body = (await req.json().catch(() => null)) as { order?: unknown } | null;
+          if (!body || !Array.isArray(body.order) || !body.order.every((x) => typeof x === "string")) {
+            return json({ error: "order (array of message ids) required" }, { status: 400, headers: corsHeaders(req) });
+          }
+          return queueRouteResponse(req, await reorderQueuedInputs(req.params.id, body.order as string[]));
+        }),
+      },
+
+      "/tasks/:id/queue/:messageId": {
+        DELETE: authed(async (req) => queueRouteResponse(req, await removeQueuedInput(req.params.id, req.params.messageId))),
+      },
+
+      "/tasks/:id/queue/:messageId/send-again": {
+        POST: authed(async (req) => queueRouteResponse(req, await sendQueuedInputAgain(req.params.id, req.params.messageId))),
       },
 
       // Detach a task from its bound agent profile (docs/plans/
@@ -8585,17 +9157,17 @@ export function startApiServer(
       // 400 for the same condition) since detaching is a task mutation the
       // archived freeze already covers everywhere else.
       "/tasks/:id/agent-profile": {
-        DELETE: authed((req) => {
-          const task = tasks.get(req.params.id);
+        DELETE: authed(async (req) => {
+          const task = await tasks.get(req.params.id);
           if (!task) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
           if (task.archivedAt != null) {
             return json({ error: "task is archived" }, { status: 409, headers: corsHeaders(req) });
           }
-          const updated = tasks.setAgentProfile(req.params.id, null, null);
+          const updated = await tasks.setAgentProfile(req.params.id, null, null);
           return updated
-            ? json(withRunningSubagents(updated), { headers: corsHeaders(req) })
+            ? json(await withRunningSubagents(updated), { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
         }),
       },
@@ -8607,18 +9179,20 @@ export function startApiServer(
       // a task mutation, and the archived board view still needs to be able
       // to set/clear a dot (plan §3/§4).
       "/tasks/:id/seen": {
-        POST: authed((req) => {
-          const updated = tasks.markSeen(req.params.id);
+        POST: authed(async (req) => {
+          await flushPendingAssistantNote(req.params.id, { markedSeen: true });
+          const updated = await tasks.markSeen(req.params.id);
           // Opening the task (panel open/switch, "Mark as read") removes its
           // OS notification (D6a). A step's entry belongs to its pipeline
           // parent (D16).
-          if (updated) removeTaskNotification(notificationTargetTaskId(req.params.id));
+          if (updated) removeTaskNotification(await notificationTargetTaskId(req.params.id));
           return updated
             ? json(updated, { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
         }),
-        DELETE: authed((req) => {
-          const updated = tasks.markUnread(req.params.id);
+        DELETE: authed(async (req) => {
+          await flushPendingAssistantNote(req.params.id);
+          const updated = await tasks.markUnread(req.params.id);
           return updated
             ? json(updated, { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
@@ -8630,7 +9204,7 @@ export function startApiServer(
       // routes are the only writers of `editedContent`/`status` thereafter.
       "/tasks/:id/plans/:planId": {
         PATCH: authed(async (req) => {
-          const blocked = planGuard(req);
+          const blocked = await planGuard(req);
           if (blocked) return blocked;
           const body = (await req.json().catch(() => ({}))) as { editedContent?: unknown };
           if (body.editedContent !== null && typeof body.editedContent !== "string") {
@@ -8664,18 +9238,20 @@ export function startApiServer(
               { status: 400, headers: corsHeaders(req) },
             );
           }
-          const task = tasks.get(req.params.id);
+          const task = await tasks.get(req.params.id);
           if (!task) return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
-          const kindBlocked = planKindGuard(req, task);
+          const kindBlocked = await planKindGuard(req, task);
           if (kindBlocked) return kindBlocked;
-          const nextPlans = setEditedContent(task.plans, req.params.planId, body.editedContent ?? null);
-          if (!nextPlans) {
+          // Read, check and write in one transaction on the worker: the
+          // kind check above awaited, and a plan detected since must survive.
+          const outcome = await dbOp("server.setPlanEditedContent", [req.params.id, req.params.planId, body.editedContent ?? null]);
+          if (outcome === "not-pending") {
             return json(
               { error: "plan not found or not pending" },
               { status: 400, headers: corsHeaders(req) },
             );
           }
-          const updated = tasks.update(req.params.id, { plans: nextPlans });
+          const updated = outcome === "ok" ? await tasks.get(req.params.id) : null;
           return updated
             ? json(updated, { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
@@ -8686,8 +9262,8 @@ export function startApiServer(
       // kind / plan-pending / runId / worktree-presence, all read from ONE
       // fresh `task` snapshot) → write (plan file to disk) → flip (an unbound
       // plan-mode task to auto; reverted if the send below doesn't deliver)
-      // → send (the approval message into the live session) → persist (`approvePlan` +
-      // `tasks.update`, still against that same snapshot) → release the claim
+      // → send (the approval message into the live session) → persist (`server.approvePlan`,
+      // one worker transaction that re-reads `plans`) → release the claim
       // in `finally`. See the finding-by-finding notes below for why each
       // step is where it is.
       "/tasks/:id/plans/:planId/approve": {
@@ -8705,7 +9281,7 @@ export function startApiServer(
           }
           approvalsInFlight.add(key);
           try {
-            const blocked = planGuard(req);
+            const blocked = await planGuard(req);
             if (blocked) return blocked;
 
             // Single fresh snapshot for the whole request: `content`, the
@@ -8717,12 +9293,12 @@ export function startApiServer(
             // `approvalsInFlight` claim above only serializes concurrent
             // *approves* of this plan; it doesn't need to also block a
             // concurrent PATCH, because PATCH never touches `status`, so
-            // `approvePlan`'s pending-check below still holds against this
-            // snapshot even if a PATCH races in.)
-            const task = tasks.get(req.params.id);
+            // the op's pending-check below still holds against the fresh
+            // row even if a PATCH races in.)
+            const task = await tasks.get(req.params.id);
             if (!task) return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
 
-            const kindBlocked = planKindGuard(req, task);
+            const kindBlocked = await planKindGuard(req, task);
             if (kindBlocked) return kindBlocked;
 
             const plan = task.plans.find((p) => p.id === req.params.planId);
@@ -8771,7 +9347,7 @@ export function startApiServer(
             // user's repo): the effective plan always rides inline in the
             // approval message and the plan record keeps `filePath: null`.
             // Cursor keeps its `.cursor/plans/*.plan.md` file, unchanged.
-            const isCopilot = harnesses.getByIdOrKind(task.agent)?.kind === "copilot";
+            const isCopilot = (await harnesses.getByIdOrKind(task.agent))?.kind === "copilot";
             const agentLabel = isCopilot ? "GitHub Copilot" : "cursor";
             let relPath: string | null = null;
             let message: string;
@@ -8808,7 +9384,7 @@ export function startApiServer(
             // `tasks.update`, never the PATCH route. A profile-bound task
             // keeps Plan — its mode belongs to the agent profile (PATCH 409s
             // it) — and gets a warning instead. Plan §3.3 (Q1 = a).
-            const flipToAuto = task.mode === "plan" && task.agentProfileId === null;
+            const flipToAuto = planApprovalFlipsToAuto(task);
             const boundPlanWarning =
               task.mode === "plan" && !flipToAuto
                 ? `plan approved, but this task's agent runs ${agentLabel} in Plan mode — detach the agent or switch the mode to implement`
@@ -8826,21 +9402,19 @@ export function startApiServer(
             // plan stays pending, so the task must stay in the mode it was
             // in. Only reverted while the mode is still the `auto` this
             // request wrote — a concurrent edit wins.
-            const revertFlip = () => {
-              if (flipToAuto && tasks.get(task.id)?.mode === "auto") {
-                tasks.update(task.id, { mode: task.mode });
-              }
+            const revertFlip = async () => {
+              if (flipToAuto) await dbOp("server.revertModeIfAuto", [task.id, task.mode]);
             };
-            if (flipToAuto) tasks.update(task.id, { mode: "auto" });
+            if (flipToAuto) await tasks.update(task.id, { mode: "auto" });
             let sendResult: Awaited<ReturnType<typeof sendInput>>;
             try {
               sendResult = await sendInput(task.runId, message);
             } catch (err) {
-              revertFlip();
+              await revertFlip();
               throw err;
             }
             if (!sendResult.delivered) {
-              revertFlip();
+              await revertFlip();
               // Any plan file is already written but nothing was sent — leave
               // the plan pending so the user can retry the approve action.
               return json(
@@ -8853,7 +9427,7 @@ export function startApiServer(
             // a failed send never leaves a line claiming the plan was
             // approved.
             if (flipToAuto) {
-              appendRunStatusLine(
+              await appendRunStatusLine(
                 task.id,
                 task.runId,
                 isCopilot
@@ -8861,23 +9435,27 @@ export function startApiServer(
                   : "plan approved — switched this task to Auto (force) so cursor can implement it",
               );
             } else if (boundPlanWarning !== null) {
-              appendRunStatusLine(task.id, task.runId, boundPlanWarning);
+              await appendRunStatusLine(task.id, task.runId, boundPlanWarning);
             }
 
             // The message is now delivered and cannot be un-sent — every
             // branch from here on must report `messageSent: true` so the
             // webview knows not to let the user retry the approve action
-            // (a retry would double-send). `approvePlan` re-validates
-            // `status === "pending"` against the same snapshot captured
-            // above, so a `null` result here is a defensive check for an
-            // in-memory-shape surprise rather than a real race — the
-            // `approvalsInFlight` claim already rules out a concurrent
-            // approve of this exact plan.
-            const result = approvePlan(task.plans, req.params.planId, {
-              now: Date.now(),
-              filePath: relPath,
-            });
-            if (!result) {
+            // (a retry would double-send). The flip runs in ONE worker
+            // transaction that re-reads `plans` and changes only this plan, so a
+            // plan detected, edited or reverted during the send is kept.
+            // `approvedEdited` still comes from the snapshot above (the version
+            // whose text was sent), which is what the snapshot comment guards.
+            // `not-pending` is now a real race (the plan was superseded or
+            // reverted during the send); the `approvalsInFlight` claim only rules
+            // out a concurrent approve of this exact plan.
+            const outcome = await dbOp("server.approvePlan", [
+              req.params.id,
+              req.params.planId,
+              { now: Date.now(), filePath: relPath, approvedEdited: edited },
+            ]);
+            invalidatePendingClaudePlanCache(req.params.id);
+            if (outcome === "not-pending") {
               return json(
                 {
                   error:
@@ -8888,8 +9466,7 @@ export function startApiServer(
                 { status: 409, headers: corsHeaders(req) },
               );
             }
-            const updated = tasks.update(req.params.id, { plans: result.plans });
-            if (!updated) {
+            if (outcome === "missing") {
               return json(
                 {
                   error: "approval message was sent, but the task could not be found to persist it",
@@ -8898,6 +9475,7 @@ export function startApiServer(
                 { status: 404, headers: corsHeaders(req) },
               );
             }
+            const updated = outcome;
             // `warning` is additive on the Task payload (a bound plan-mode
             // task that keeps Plan); every other approve answers the plain
             // Task as before.
@@ -8937,12 +9515,12 @@ export function startApiServer(
       // line, the `fx-auto-resume` event) lives in `cancelFxAutoResume`
       // itself; this route just maps its boolean onto HTTP.
       "/tasks/:id/fx-auto-resume": {
-        DELETE: authed((req) => {
+        DELETE: authed(async (req) => {
           const taskId = req.params.id;
-          if (!tasks.get(taskId)) {
+          if (!await tasks.get(taskId)) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
-          const cancelled = cancelFxAutoResume(taskId, "cancelled");
+          const cancelled = await cancelFxAutoResume(taskId, "cancelled");
           if (!cancelled) {
             return json({ error: "no auto-resume pending" }, { status: 400, headers: corsHeaders(req) });
           }
@@ -8962,12 +9540,12 @@ export function startApiServer(
           const body = (await req.json().catch(() => ({}))) as {
             text?: unknown;
             references?: unknown;
+            inserted?: unknown;
           };
           const text = typeof body.text === "string" ? body.text : "";
           // The draft rides the 2s /tasks poll, so an unbounded composer paste
           // would bloat every poll response — cap it well above any realistic
           // prompt length.
-          const DRAFT_TEXT_MAX_LENGTH = 256 * 1024;
           if (text.length > DRAFT_TEXT_MAX_LENGTH) {
             return json(
               { error: `text exceeds ${DRAFT_TEXT_MAX_LENGTH} characters` },
@@ -8977,23 +9555,204 @@ export function startApiServer(
           const references = Array.isArray(body.references)
             ? (body.references as TaskReference[])
             : [];
-          const draft = text.trim() || references.length > 0 ? { text, references } : null;
-          const updated = drafts.set(req.params.id, draft);
+          const draft = text.trim() || references.length > 0 ? { text, references, ...(body.inserted === true ? { inserted: true as const } : {}) } : null;
+          const updated = await drafts.set(req.params.id, draft);
           return updated
             ? json(updated, { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
         }),
-        DELETE: authed((req) => {
-          const updated = drafts.set(req.params.id, null);
+        DELETE: authed(async (req) => {
+          const updated = await drafts.set(req.params.id, null);
           return updated
             ? json(updated, { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
         }),
       },
 
+      // Append dictated text to a task's draft in one worker transaction
+      // (`drafts.append`), so a late dictation can't overwrite what the composer
+      // saved meanwhile. Same 256 K cap as `PUT` above, from one constant.
+      // Desktop-only: only the webview's dictation controller calls it.
+      "/tasks/:id/draft/append": {
+        POST: authed(async (req) => {
+          // A character is at most 4 bytes of UTF-8; the rest is JSON framing.
+          const raw = await readBodyCapped(req, DRAFT_TEXT_MAX_LENGTH * 4 + 1024);
+          if (raw === null) {
+            return json({ error: "text is too large", code: "too-large" }, { status: 413, headers: corsHeaders(req) });
+          }
+          let body: { text?: unknown } = {};
+          try {
+            const parsed: unknown = JSON.parse(raw);
+            if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) body = parsed as { text?: unknown };
+          } catch {
+            return json({ error: "a JSON body is required" }, { status: 400, headers: corsHeaders(req) });
+          }
+          if (typeof body.text !== "string") {
+            return json({ error: "text (string) required" }, { status: 400, headers: corsHeaders(req) });
+          }
+          if (body.text.length > DRAFT_TEXT_MAX_LENGTH) {
+            return json({ error: "text is too large", code: "too-large" }, { status: 413, headers: corsHeaders(req) });
+          }
+          const result: Task | DraftAppendRefused | null = await dbOp("drafts.append", [req.params.id, body.text]);
+          if (result === null) return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
+          if ("ok" in result) {
+            return json({ error: "the draft would be too large", code: "too-large" }, { status: 413, headers: corsHeaders(req) });
+          }
+          return json(result, { headers: corsHeaders(req) });
+        }),
+      },
+
+      // Claude's MCP servers, connectors, plugins, skills, permission rules, hooks and account (claude-ext/routes.ts, which also
+      // checks the scope and, for the CLI token, the account folders a change writes to).
+      "/claude-ext/overview": { GET: claudeExt("GET /claude-ext/overview") },
+      "/claude-ext/servers": { GET: claudeExt("GET /claude-ext/servers"), POST: claudeExt("POST /claude-ext/servers") },
+      "/claude-ext/servers/:name": { PUT: claudeExt("PUT /claude-ext/servers/:name"), DELETE: claudeExt("DELETE /claude-ext/servers/:name") },
+      "/claude-ext/servers/:name/toggle": { POST: claudeExt("POST /claude-ext/servers/:name/toggle") },
+      "/claude-ext/servers/:name/reconnect": { POST: claudeExt("POST /claude-ext/servers/:name/reconnect") },
+      "/claude-ext/servers/:name/sign-in": { POST: claudeExt("POST /claude-ext/servers/:name/sign-in") },
+      "/claude-ext/servers/:name/sign-in/callback": { POST: claudeExt("POST /claude-ext/servers/:name/sign-in/callback") },
+      "/claude-ext/servers/:name/sign-in/cancel": { POST: claudeExt("POST /claude-ext/servers/:name/sign-in/cancel") },
+      "/claude-ext/servers/:name/sign-out": { POST: claudeExt("POST /claude-ext/servers/:name/sign-out") },
+      "/claude-ext/connectors": { POST: claudeExt("POST /claude-ext/connectors") },
+      "/claude-ext/census": {
+        GET: claudeExt("GET /claude-ext/census"),
+        POST: claudeExt("POST /claude-ext/census"),
+        PUT: claudeExt("PUT /claude-ext/census"),
+      },
+      "/claude-ext/project-servers/:name/approve": { POST: claudeExt("POST /claude-ext/project-servers/:name/approve") },
+      "/claude-ext/project-servers/:name/reject": { POST: claudeExt("POST /claude-ext/project-servers/:name/reject") },
+      "/claude-ext/asks/:id/answer": { POST: claudeExt("POST /claude-ext/asks/:id/answer") },
+      "/claude-ext/plugins": { GET: claudeExt("GET /claude-ext/plugins") },
+      "/claude-ext/plugins/install": { POST: claudeExt("POST /claude-ext/plugins/install") },
+      "/claude-ext/plugins/:id": { GET: claudeExt("GET /claude-ext/plugins/:id") },
+      "/claude-ext/plugins/:id/update": { POST: claudeExt("POST /claude-ext/plugins/:id/update") },
+      "/claude-ext/plugins/:id/turn-on": { POST: claudeExt("POST /claude-ext/plugins/:id/turn-on") },
+      "/claude-ext/plugins/:id/turn-off": { POST: claudeExt("POST /claude-ext/plugins/:id/turn-off") },
+      "/claude-ext/plugins/:id/uninstall": { POST: claudeExt("POST /claude-ext/plugins/:id/uninstall") },
+      "/claude-ext/plugins/:id/options": { GET: claudeExt("GET /claude-ext/plugins/:id/options"), PUT: claudeExt("PUT /claude-ext/plugins/:id/options") },
+      "/claude-ext/marketplaces": { POST: claudeExt("POST /claude-ext/marketplaces") },
+      "/claude-ext/marketplaces/:name": { DELETE: claudeExt("DELETE /claude-ext/marketplaces/:name") },
+      "/claude-ext/marketplaces/:name/update": { POST: claudeExt("POST /claude-ext/marketplaces/:name/update") },
+      "/claude-ext/skills": { GET: claudeExt("GET /claude-ext/skills"), POST: claudeExt("POST /claude-ext/skills") },
+      "/claude-ext/skills/reload": { POST: claudeExt("POST /claude-ext/skills/reload") },
+      "/claude-ext/skills/:name/state": { PUT: claudeExt("PUT /claude-ext/skills/:name/state") },
+      "/claude-ext/skills/import/preview": {
+        // The path is read here, where the policy test sees it: it is gated for the CLI token (`pathParams`).
+        POST: authed(async (req) => {
+          const body = (await req.json().catch(() => null)) as { path?: unknown; git?: unknown } | null;
+          return claudeExtRoutes.handle("POST /claude-ext/skills/import/preview", req, { path: body?.path, git: body?.git });
+        }),
+      },
+      "/claude-ext/skills/import": { POST: claudeExt("POST /claude-ext/skills/import") },
+      "/claude-ext/rules": { GET: claudeExt("GET /claude-ext/rules"), POST: claudeExt("POST /claude-ext/rules") },
+      "/claude-ext/rules/remove": { POST: claudeExt("POST /claude-ext/rules/remove") },
+      "/claude-ext/folders": { POST: claudeExt("POST /claude-ext/folders") },
+      "/claude-ext/folders/remove": { POST: claudeExt("POST /claude-ext/folders/remove") },
+      "/claude-ext/hooks": { GET: claudeExt("GET /claude-ext/hooks"), POST: claudeExt("POST /claude-ext/hooks") },
+      "/claude-ext/hooks/update": { POST: claudeExt("POST /claude-ext/hooks/update") },
+      "/claude-ext/hooks/remove": { POST: claudeExt("POST /claude-ext/hooks/remove") },
+      "/claude-ext/settings/undo": { POST: claudeExt("POST /claude-ext/settings/undo") },
+      "/claude-ext/account": { GET: claudeExt("GET /claude-ext/account") },
+      "/claude-ext/account/sign-in": { POST: claudeExt("POST /claude-ext/account/sign-in") },
+      "/claude-ext/account/sign-in/code": { POST: claudeExt("POST /claude-ext/account/sign-in/code") },
+      "/claude-ext/reload": { POST: claudeExt("POST /claude-ext/reload") },
+      "/claude-ext/session/apply": { POST: claudeExt("POST /claude-ext/session/apply") },
+      "/claude-ext/session/restart": { POST: claudeExt("POST /claude-ext/session/restart") },
+      "/claude-ext/jobs/:id": { GET: claudeExt("GET /claude-ext/jobs/:id") },
+
+      // Voice dictation (docs/plans/agetor-whisper.md §3.11). Every route is
+      // desktop-only (`callers: "app"`, no `remote` entry): the CLI token gets
+      // 403 and a phone gets 403. Logic lives in dictation/service.ts.
+      "/dictation": {
+        GET: authed((req) => dictationGuard(req, async () => json(await dictation.status(), { headers: corsHeaders(req) }))),
+      },
+      "/dictation/settings": {
+        PUT: authed((req) =>
+          dictationGuard(req, async () => {
+            const raw = await readBodyCapped(req, 256 * 1024);
+            let body: unknown = null;
+            try {
+              body = raw === null ? null : JSON.parse(raw);
+            } catch {
+              body = null;
+            }
+            return json(await dictation.putSettings(body), { headers: corsHeaders(req) });
+          }),
+        ),
+      },
+      // Start or resume a model download. The only caller of `models.start`: nothing downloads without this press.
+      "/dictation/models/:id/download": {
+        POST: authed((req) =>
+          dictationGuard(req, async () => {
+            await dictation.startDownload(req.params.id);
+            return json({ ok: true }, { headers: corsHeaders(req) });
+          }),
+        ),
+        DELETE: authed((req) =>
+          dictationGuard(req, async () => {
+            await dictation.cancelDownload(req.params.id);
+            return new Response(null, { status: 204, headers: corsHeaders(req) });
+          }),
+        ),
+      },
+      "/dictation/models/:id": {
+        DELETE: authed((req) =>
+          dictationGuard(req, async () => {
+            await dictation.removeModel(req.params.id);
+            return new Response(null, { status: 204, headers: corsHeaders(req) });
+          }),
+        ),
+      },
+      // Answers as soon as the quick checks pass (the load itself runs in the background): nobody uses the answer, and a held
+      // request here counts against the webview's six connections to the core while a model loads (docs/architecture/dictation.md).
+      "/dictation/warm": {
+        POST: authed((req) =>
+          dictationGuard(req, async () => {
+            await dictation.warm();
+            return json({ ok: true }, { headers: corsHeaders(req) });
+          }),
+        ),
+      },
+      // Never an error the user sees: any failure answers `{ language: null }`. Takes no transcribe slot. `req.signal` aborts when the
+      // client goes away: the detect then stops waiting for the model load and never reaches the helper.
+      "/dictation/detect": {
+        POST: authed(async (req) => {
+          const body = await readDictationBody(req);
+          if (body === null) return dictationTooLarge(req);
+          return json(await dictation.detect(body, req.signal), { headers: corsHeaders(req) });
+        }),
+      },
+      "/dictation/transcribe": {
+        POST: authed((req) =>
+          dictationGuard(req, async () => {
+            // A long recording on a loaded machine can decode for longer than Bun's 255 s idle timeout with no byte on the wire,
+            // which would close the socket and lose the transcript: disable it, like /projects/clone does.
+            server.timeout(req, 0);
+            const body = await readDictationBody(req);
+            if (body === null) return dictationTooLarge(req);
+            // `req.signal` aborts when the client goes away (the webview closed or cancelled its fetch): the helper stops decoding.
+            return json(await dictation.transcribe(body, req.signal), { headers: corsHeaders(req) });
+          }),
+        ),
+      },
+      "/dictation/transcribe/:requestId": {
+        DELETE: authed((req) => {
+          dictation.cancel(req.params.requestId);
+          return new Response(null, { status: 204, headers: corsHeaders(req) });
+        }),
+      },
+      // System Settings → Privacy & Security → Microphone, for a denied permission.
+      "/dictation/open-mic-settings": {
+        POST: authed((req) => {
+          if (!native) return notAvailableHeadless(req);
+          const opened = native.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone");
+          return json({ opened }, { headers: corsHeaders(req) });
+        }),
+      },
+
       "/runs/:id/input": {
         POST: authed(async (req) => {
-          const body = (await req.json().catch(() => ({}))) as { line?: string };
+          const body = (await req.json().catch(() => ({}))) as { line?: string; typed?: unknown };
           const line = typeof body.line === "string" ? body.line : "";
           if (!line.trim()) {
             return json(
@@ -9002,7 +9761,7 @@ export function startApiServer(
             );
           }
           return json(
-            await sendInput(req.params.id, line, { bounded: true }),
+            await sendInput(req.params.id, line, { bounded: true, ...(typedByPerson(req, body.typed) ? { typed: true } : {}) }),
             { headers: corsHeaders(req) },
           );
         }),
@@ -9023,7 +9782,7 @@ export function startApiServer(
       // headers + 200). A bare `authed(...)` would gate OPTIONS on the
       // bearer header — preflight doesn't carry it, so authed would 401
       // and WebKit's fetch rejects with the unhelpful "Load failed".
-      "/runs/:id/rebuild-events": { GET: authed((req) => {
+      "/runs/:id/rebuild-events": { GET: authed(async (req) => {
         try {
           // Optional `?limit=` caps the response to the most recent N mapped
           // events (ascending) — an event-count cut AND a byte budget
@@ -9048,7 +9807,7 @@ export function startApiServer(
           const limit = Number.isFinite(limitRaw) && limitRaw > 0
             ? Math.max(1, Math.min(Math.floor(limitRaw), 2000))
             : EVENTS_REPLAY_LIMIT;
-          const run = runs.get(req.params.id);
+          const run = await runs.get(req.params.id);
           if (!run) return json({ error: "run not found" }, { status: 404, headers: corsHeaders(req) });
           if (!run.claudeSessionId) {
             return json(
@@ -9056,7 +9815,7 @@ export function startApiServer(
               { headers: corsHeaders(req) },
             );
           }
-          const task = tasks.get(run.taskId);
+          const task = await tasks.get(run.taskId);
           if (!task) return json({ error: "task not found" }, { status: 404, headers: corsHeaders(req) });
           // Reconstruct the cwd claude was launched against. Worktree tasks
           // had cwd = worktreePath; isolation=none had cwd = workdir.
@@ -9066,7 +9825,8 @@ export function startApiServer(
           // CLAUDE_CONFIG_DIR, or `<HOME>/.claude` for an env-map HOME, or the
           // built-in's `~/.claude`); an unknown agent falls back to the
           // `configDir: null` branch inside jsonlPathFor.
-          const harness = harnesses.getByIdOrKind(task.agent);
+          const harness = await harnesses.getByIdOrKind(task.agent);
+          await rememberClaudeCwd(cwd); // the transcript folder is named after the real path (resolved disclaimed)
           const jsonlPath = jsonlPathFor(
             cwd,
             run.claudeSessionId,
@@ -9098,18 +9858,29 @@ export function startApiServer(
               ts: baseTs + i++,
             });
           };
-          // No-follow: an agent can replace its own transcript with a symlink
-          // into a protected folder; the core must not read through it.
-          let jsonlText: string;
+          // Read in chunks and mapped in ~20 ms slices, never in one pass: a
+          // session transcript can be hundreds of MB (jsonl-rebuild.ts). The
+          // windowed (`?limit=`) rebuild reads only as much of the end of the
+          // file as fills the window. The open is no-follow: an agent can
+          // replace its own transcript with a symlink into a protected folder;
+          // the core must not read through it.
+          // Read before the file is opened: every row stored at or below it
+          // came from a transcript line already written, so the rebuild covers
+          // it. The panel judges the replay rows it is still receiving by it
+          // (src/mainview/lib/rebuilt-mask.ts), not by when they arrive.
+          const throughEventId = await runs.eventIdHighWater();
+          let tail: JsonlRebuildResult;
           try {
-            jsonlText = readTextNoFollow(jsonlPath);
-          } catch {
+            tail = hasLimit
+              ? await rebuildWindowFromJsonlFile(jsonlPath, onChunk, () => { events.length = 0; i = 0; }, { limit })
+              : await rebuildEventsFromJsonlFile(jsonlPath, onChunk);
+          } catch (e) {
+            if (typeof (e as NodeJS.ErrnoException).code !== "string") throw e;
             return json(
               { events: [], reason: `JSONL at ${jsonlPath} is not a readable regular file`, ...(hasLimit ? { hasMore: false } : {}) },
               { headers: corsHeaders(req) },
             );
           }
-          rebuildEventsFromJsonl(jsonlText, onChunk);
           if (hasLimit) {
             // Two cuts, both from the END (newest events), same as the SSE
             // replay / page routes above: first the event-count cap
@@ -9172,8 +9943,10 @@ export function startApiServer(
               });
             }
             const windowed = events.slice(start);
-            const hasMore = start > 0;
-            return json({ events: windowed, hasMore, source: jsonlPath }, { headers: corsHeaders(req) });
+            // Older lines exist when the window cut events, or when only the
+            // end of the transcript was read.
+            const hasMore = start > 0 || tail.startOffset > 0;
+            return json({ events: windowed, hasMore, source: jsonlPath, throughEventId }, { headers: corsHeaders(req) });
           }
           // No `?limit=`: the panel's manual "Rebuild from session JSONL"
           // button and the CLI call the route this way, and both are
@@ -9184,9 +9957,10 @@ export function startApiServer(
           // fires on every panel open): capping here would drop the oldest
           // JSONL-only events with no way to page them back, since "Load
           // earlier" reads the persisted rows, not the JSONL (review finding
-          // on PR #230). Response shape unchanged: `{ events, source }`.
-          return json({ events, source: jsonlPath }, { headers: corsHeaders(req) });
+          // on PR #230). Response shape: `{ events, source, throughEventId }`.
+          return json({ events, source: jsonlPath, throughEventId }, { headers: corsHeaders(req) });
         } catch (e) {
+          if (isDbWorkerError(e)) throw e; // the routes layer's 503
           const msg = (e as Error).message ?? String(e);
           console.error("[agetor] /runs/:id/rebuild-events failed:", e);
           return json(
@@ -9196,10 +9970,10 @@ export function startApiServer(
         }
       }) },
 
-      "/runs/:id/events": authed((req) => {
+      "/runs/:id/events": authed(async (req) => {
         const runId = req.params.id;
         const stream = new ReadableStream({
-          start(controller) {
+          async start(controller) {
             attachedClients++;
             const enc = new TextEncoder();
             const send = (e: RunEvent | { type: "ping" }) => {
@@ -9230,7 +10004,39 @@ export function startApiServer(
               if (buffer) buffer.push(e);
               else send(e);
             });
-            for (const ev of runs.events(runId)) {
+            let ping: ReturnType<typeof setInterval> | null = null;
+            let cleanedUp = false;
+            const cleanup = () => {
+              if (cleanedUp) return;
+              cleanedUp = true;
+              if (ping) clearInterval(ping);
+              unsubscribe();
+              try {
+                controller.close();
+              } catch {
+                // Already closed by the client going away.
+              }
+              attachedClients--;
+            };
+            // Registered before the history read: the client can go away
+            // while it is in flight.
+            if (req.signal.aborted) {
+              cleanup();
+              return;
+            }
+            req.signal.addEventListener("abort", cleanup, { once: true });
+            let history: Awaited<ReturnType<typeof runs.events>>;
+            try {
+              history = await runs.events(runId);
+            } catch (err) {
+              // The database worker is restarting or gone: end the stream;
+              // the client reconnects and replays.
+              console.warn(`[agetor] /runs/${runId}/events replay failed:`, (err as Error)?.message ?? String(err));
+              cleanup();
+              return;
+            }
+            if (cleanedUp) return;
+            for (const ev of history) {
               if (ev.subagentId) continue;
               send({
                 runId,
@@ -9243,13 +10049,7 @@ export function startApiServer(
             const drained = buffer;
             buffer = null;
             for (const ev of drained) send(ev);
-            const ping = setInterval(() => send({ type: "ping" }), 15_000);
-            req.signal.addEventListener("abort", () => {
-              clearInterval(ping);
-              unsubscribe();
-              controller.close();
-              attachedClients--;
-            });
+            ping = setInterval(() => send({ type: "ping" }), 15_000);
           },
         });
         return new Response(stream, {
@@ -9266,40 +10066,52 @@ export function startApiServer(
       // persisted `run_events` table still backs per-task replay used by
       // RunPanel — different mechanism, different shape.
       "/events": authed((req) => {
+        let teardown: (() => void) | null = null;
+        // `?beat=1` (the webview): a heartbeat every second with the database
+        // backlog, which the busy banner reads (src/shared/core-heartbeat.ts).
+        const beat = new URL(req.url).searchParams.get(CORE_HEARTBEAT_PARAM) === "1";
         const stream = new ReadableStream({
           start(controller) {
             attachedClients++;
             const enc = new TextEncoder();
-            // Flush an initial frame immediately so a fresh client sees
-            // response bytes right away instead of waiting up to 15s for the
-            // first live event or the keepalive ping below — an SSE comment
-            // line (leading `:`), which `EventSource` silently ignores.
             try {
               controller.enqueue(enc.encode(": connected\n\n"));
             } catch {
-              // Client already gone before the first byte — the abort
-              // handler below still fires and does the real cleanup.
+              // Client already gone before the first byte — cleanup runs below.
             }
-            const send = (e: GlobalEvent | { type: "ping" }) => {
+            const send = (e: GlobalEvent | { type: "ping" } | CoreHeartbeatFrame) => {
               try {
                 controller.enqueue(enc.encode(`data: ${JSON.stringify(e)}\n\n`));
               } catch {
-                // Client went away mid-send (replay or a live event landing on a
-                // closed controller). Swallow so `start` never throws before the
-                // abort handler is registered — that handler owns the cleanup
-                // (unsubscribe + attachedClients--), and letting `start` throw
-                // would leak both the subscription and the attached-client count
-                // (which would then permanently block the daemon's idle-shutdown).
+                // Client went away mid-send; cleanup owns teardown.
               }
             };
             const unsubscribe = subscribeGlobal((e) => send(e));
-            const ping = setInterval(() => send({ type: "ping" }), 15_000);
-            req.signal.addEventListener("abort", () => {
+            const ping = beat
+              ? setInterval(() => send({ type: "ping", beat: true, db: getDbRpc().backlog() }), CORE_HEARTBEAT_MS)
+              : setInterval(() => send({ type: "ping" }), 15_000);
+            let closed = false;
+            const cleanup = () => {
+              if (closed) return;
+              closed = true;
               clearInterval(ping);
               unsubscribe();
-              controller.close();
+              try {
+                controller.close();
+              } catch {
+                /* controller already closed/errored */
+              }
               attachedClients--;
-            });
+            };
+            teardown = cleanup;
+            if (req.signal.aborted) {
+              cleanup();
+              return;
+            }
+            req.signal.addEventListener("abort", cleanup, { once: true });
+          },
+          cancel() {
+            teardown?.();
           },
         });
         return new Response(stream, {
@@ -9358,11 +10170,58 @@ export function startApiServer(
           }
         }),
       },
+      // Read the switch and the gateway's state, or turn the switch OFF. Nothing here (or anywhere under /remote-access) turns it on, pairs a
+      // device or raises a level: only GET (read) and DELETE (revoke, off) exist, pinned by route-policy.test.ts TT3(c).
       "/remote-access": {
-        GET: authed((req) => json(getRemoteAccess(), { headers: corsHeaders(req) })),
-        DELETE: authed((req) => {
-          setRemoteAccessOff();
-          return json(getRemoteAccess(), { headers: corsHeaders(req) });
+        GET: authed(async (req) => json(await buildRemoteAccessStatus(), { headers: corsHeaders(req) })),
+        DELETE: authed(async (req) => {
+          await setRemoteAccessOff();
+          return json(await buildRemoteAccessStatus(), { headers: corsHeaders(req) });
+        }),
+      },
+      "/remote-access/devices": {
+        GET: authed(async (req) => {
+          if (!COMPANION_ENABLED) return companionUnavailable(req);
+          try {
+            return json(await listDevices(), { headers: corsHeaders(req) });
+          } catch (err) {
+            return json({ error: err instanceof Error ? err.message : "the device list is unavailable", code: "helper-unavailable" }, { status: 503, headers: corsHeaders(req) });
+          }
+        }),
+        // Revoke all: the key helper revokes every id it ever signed and replaces the core key, every phone must pair again.
+        DELETE: authed(async (req) => {
+          if (!COMPANION_ENABLED) return companionUnavailable(req);
+          try {
+            await revokeAllDevices();
+            return json({ ok: true }, { headers: corsHeaders(req) });
+          } catch (err) {
+            return json({ error: err instanceof Error ? err.message : "revoke all failed", code: "helper-unavailable" }, { status: 503, headers: corsHeaders(req) });
+          }
+        }),
+      },
+      "/remote-access/devices/:id": {
+        DELETE: authed(async (req) => {
+          if (!COMPANION_ENABLED) return companionUnavailable(req);
+          if (!DEVICE_ID_RE.test(req.params.id)) return json({ error: "invalid device id" }, { status: 400, headers: corsHeaders(req) });
+          try {
+            if (!(await revokeDevice(req.params.id))) return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
+            return json({ ok: true }, { headers: corsHeaders(req) });
+          } catch (err) {
+            return json({ error: err instanceof Error ? err.message : "revoke failed", code: "helper-unavailable" }, { status: 503, headers: corsHeaders(req) });
+          }
+        }),
+      },
+      "/remote-access/log": {
+        GET: authed(async (req) => {
+          if (!COMPANION_ENABLED) return companionUnavailable(req);
+          const q = new URL(req.url).searchParams;
+          const limitRaw = q.get("limit");
+          const limit = limitRaw === null ? 50 : Number(limitRaw);
+          if (!Number.isInteger(limit) || limit < 1 || limit > 500) return json({ error: "limit must be an integer 1..500" }, { status: 400, headers: corsHeaders(req) });
+          const beforeRaw = q.get("beforeSeq");
+          const beforeSeq = beforeRaw === null ? undefined : Number(beforeRaw);
+          if (beforeSeq !== undefined && (!Number.isInteger(beforeSeq) || beforeSeq < 1)) return json({ error: "beforeSeq must be a positive integer" }, { status: 400, headers: corsHeaders(req) });
+          return json(await readLog({ limit, beforeSeq }), { headers: corsHeaders(req) });
         }),
       },
 
@@ -9426,81 +10285,66 @@ export function startApiServer(
       // pipeline run view opened, the window coming to the front with the
       // task open (D6d), and an event arriving while the window is focused
       // (D7). A step id maps to its pipeline parent, which owns the entry.
-      "/notifications/:taskId": {
-        DELETE: authed((req) => {
-          if (!native) return notAvailableHeadless(req);
-          const taskId = req.params.taskId;
-          if (!taskId || taskId.length > 512) {
-            return json({ error: "invalid task id" }, { status: 400, headers: corsHeaders(req) });
-          }
-          removeTaskNotification(notificationTargetTaskId(taskId));
-          return json({ ok: true }, { headers: corsHeaders(req) });
-        }),
-      },
-
       // App-level SSE channel. Currently used by the QuitConfirmDialog so the
       // main process can ask the webview "are you sure?" when Cmd+Q lands
       // while runs are active. Live-only (no replay) — events are transient
       // and short-lived.
       "/app/events": authed((req) => {
+        let teardown: (() => void) | null = null;
         const stream = new ReadableStream({
           start(controller) {
             attachedClients++;
             const enc = new TextEncoder();
-            // Flush an initial frame immediately so a fresh client sees
-            // response bytes right away instead of waiting up to 15s for the
-            // first live event or the keepalive ping below — an SSE comment
-            // line (leading `:`), which `EventSource` silently ignores.
             try {
               controller.enqueue(enc.encode(": connected\n\n"));
             } catch {
-              // Client already gone before the first byte — the abort
-              // handler below still fires and does the real cleanup.
+              // Client already gone before the first byte — cleanup runs below.
             }
             const send = (e: AppEvent | { type: "ping" }) => {
               try {
                 controller.enqueue(enc.encode(`data: ${JSON.stringify(e)}\n\n`));
               } catch {
-                // Client went away mid-send (replay or a live event landing on a
-                // closed controller). Swallow so `start` never throws before the
-                // abort handler is registered — that handler owns the cleanup
-                // (unsubscribe + attachedClients--), and letting `start` throw
-                // would leak both the subscription and the attached-client count
-                // (which would then permanently block the daemon's idle-shutdown).
+                // Client went away mid-send; cleanup owns teardown.
               }
             };
             const unsubscribe = subscribeAppEvents((e) => send(e));
             const ping = setInterval(() => send({ type: "ping" }), 15_000);
-            // Flush a deep-link open that arrived before this client
-            // connected (e.g. a notification click while the app had no
-            // window and the webview was still booting) — see
-            // pending-open.ts and index.ts's "open-url" handler.
+            let closed = false;
+            const cleanup = () => {
+              if (closed) return;
+              closed = true;
+              clearInterval(ping);
+              unsubscribe();
+              try {
+                controller.close();
+              } catch {
+                /* controller already closed/errored */
+              }
+              attachedClients--;
+            };
+            teardown = cleanup;
+            if (req.signal.aborted) {
+              cleanup();
+              return;
+            }
+            req.signal.addEventListener("abort", cleanup, { once: true });
             const pendingTaskId = consumePendingOpenTask();
             if (pendingTaskId) {
               send({ type: "open_task", taskId: pendingTaskId, ts: Date.now() });
             }
-            // Same for the boot-time "Claude Code sessions found" notice: the
-            // launch scan usually finishes before the webview connects.
-            try {
-              flushPendingClaudeSessionsNotice(send);
-            } catch {
-              // Never let a db hiccup stop `start` before the abort handler below
-              // is registered — see `send` above for why that leaks.
+            const pendingMenuAction = consumePendingMenuAction();
+            if (pendingMenuAction) {
+              send({ type: "menu_action", action: pendingMenuAction, ts: Date.now() });
             }
-            // And the "harnesses turned on" notice (D-14): rows auto-enabled
-            // while no client was connected (boot, or a poll before the
-            // webview attached) are announced to the next one.
-            try {
-              flushPendingHarnessAutoEnableNotice(send);
-            } catch {
-              // Same reason as above.
-            }
-            req.signal.addEventListener("abort", () => {
-              clearInterval(ping);
-              unsubscribe();
-              controller.close();
-              attachedClients--;
+            void flushPendingClaudeSessionsNotice(send).catch(() => {
+              // A db hiccup only skips the notice.
             });
+            void flushPendingHarnessAutoEnableNotice(send).catch(() => {
+              // Same reason as above.
+            });
+          },
+          cancel() {
+            teardown?.();
           },
         });
         return new Response(stream, {
@@ -9512,24 +10356,27 @@ export function startApiServer(
         });
       }),
 
-      // Confirm-on-quit follow-up. The QuitConfirmDialog POSTs here when the
-      // user picks "Quit anyway"; we arm the force-quit flag and re-issue
-      // Utils.quit(), which fires `before-quit` again — index.ts sees the
-      // flag and allows the second pass through. Desktop-only (master token,
-      // never the CLI token) so neither a foreign page that knows the port nor
+      // Confirm-on-quit follow-up. The QuitConfirmDialog POSTs here with its choice: `{tasks: "keep"}` quits and leaves the
+      // agents working in their hosts (an earlier build's terminal sessions are kept too); `{tasks: "stop"}` is "Stop all
+      // and quit" (every host of this data folder is stopped, the runs are cancelled, the old sessions are ended). A body
+      // without a valid `tasks` is a 400. `completely: true` also stops the background core. We arm the force-quit flag and
+      // re-issue Utils.quit(), which fires `before-quit` again — index.ts sees the flag and allows the second pass
+      // through. Desktop-only (master token, never the CLI token) so neither a foreign page that knows the port nor
       // an agent holding the credentials file can forcibly close the app.
       "/app/force-quit": {
         POST: authed(async (req) => {
           if (!native) return notAvailableHeadless(req);
+          const body = (await req.json().catch(() => null)) as { tasks?: unknown; completely?: unknown } | null;
+          const tasksChoice = body !== null && typeof body === "object" ? body.tasks : undefined;
+          if (typeof tasksChoice !== "string" || !(QUIT_TASKS_CHOICES as readonly string[]).includes(tasksChoice)) {
+            return json({ error: 'tasks must be "keep" or "stop"' }, { status: 400, headers: corsHeaders(req) });
+          }
           // Only the first call queues Utils.quit() — subsequent POSTs
           // (rapid double-click on "Quit anyway", a buggy/looping caller,
           // etc.) short-circuit. Electrobun's own `isQuitting` guard is a
           // backstop, but no point spawning extra timers + log-spamming in
           // the meantime.
-          // The confirm dialog's "Quit completely" button sends `completely:
-          // true`; absent/invalid bodies mean a plain quit-anyway.
-          const body = (await req.json().catch(() => ({}))) as { completely?: unknown };
-          const armed = armForceQuit({ completely: body?.completely === true });
+          const armed = armForceQuit({ completely: body?.completely === true, tasks: tasksChoice as QuitTasksChoice });
           if (!armed) {
             return json({ ok: true, alreadyArmed: true }, { headers: corsHeaders(req) });
           }
@@ -9553,8 +10400,8 @@ export function startApiServer(
       // lets the 200 flush before the process goes away (same pattern as
       // force-quit).
       //
-      // Optional body `{mode?: "stop" | "handoff"}` (missing, empty or invalid
-      // → "stop"; never a 400). "handoff" is the app asking a running headless
+      // Optional body `{mode?: "stop" | "handoff", stopTasks?: boolean}` (missing, empty or invalid
+      // → "stop" and the tasks keep running; never a 400). "handoff" is the app asking a running headless
       // core to give up the port: a core the login item launched parks instead
       // of exiting (`deps.onShutdownRequest("handoff")` in headless.ts decides),
       // so the supervisor can bring it back when the app quits. "stop" is
@@ -9562,8 +10409,10 @@ export function startApiServer(
       // through its own before-quit flow either way.
       "/daemon/shutdown": {
         POST: authed(async (req) => {
-          const body = (await req.json().catch(() => null)) as { mode?: unknown } | null;
+          const body = (await req.json().catch(() => null)) as { mode?: unknown; stopTasks?: unknown } | null;
           const mode: "stop" | "handoff" = body?.mode === "handoff" ? "handoff" : "stop";
+          // `agetor daemon stop --stop-tasks`: the agents are stopped too. Absent, or anything but `true`, they keep working.
+          const stopTasks = mode === "stop" && body?.stopTasks === true;
           setTimeout(() => {
             // On the app, quitting goes through the before-quit confirm, which
             // removes the creds file only once the quit is actually allowed —
@@ -9574,14 +10423,21 @@ export function startApiServer(
               // just take the port back (a handoff). "handoff" never reaches an
               // app in practice — only cores hand off to the app.
               if (mode === "stop") requestQuitCompletely();
+              // A quit with tasks running still asks first; its dialog's answer decides. One that asks nothing stops them.
+              if (stopTasks) requestQuitStopTasks();
               native.quit();
-            } else if (deps.onShutdownRequest) deps.onShutdownRequest(mode);
+            } else if (deps.onShutdownRequest) deps.onShutdownRequest(mode, { stopTasks });
             else {
               removeCoreCreds(dataDir);
               process.exit(0);
             }
           }, 0);
-          return json({ ok: true }, { headers: corsHeaders(req) });
+          // `stopTasks: true` in the answer is a headless core saying it took the request (an older core answers `{ok: true}` and
+          // ignores the field), which is what `agetor daemon stop --stop-tasks` reports; the tasks are stopped as the core exits.
+          // The app does not take it: with tasks running its own quit dialog asks and the answer there decides, so the request
+          // is answered `tasksDecidedBy: "app"` and the CLI tells the user to look at the app (S44).
+          if (stopTasks && native) return json({ ok: true, tasksDecidedBy: "app" }, { headers: corsHeaders(req) });
+          return json({ ok: true, ...(stopTasks ? { stopTasks: true } : {}) }, { headers: corsHeaders(req) });
         }),
       },
 
@@ -9642,9 +10498,9 @@ export function startApiServer(
       // as always) correctly reports more history to page through even
       // though the `limit`-worth of rows technically existed.
       "/tasks/:id/events/page": {
-        GET: authed((req) => {
+        GET: authed(async (req) => {
           const taskId = req.params.id;
-          if (!tasks.get(taskId)) {
+          if (!await tasks.get(taskId)) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
           const url = new URL(req.url);
@@ -9660,11 +10516,14 @@ export function startApiServer(
           const limit = Number.isFinite(limitRaw) && limitRaw > 0
             ? Math.max(1, Math.min(Math.floor(limitRaw), 2000))
             : EVENTS_REPLAY_LIMIT;
-          const rows = runs.eventsForTask(taskId, {
+          // `?maxBytes=` asks for a smaller page (the phone's 256 KB first load). Clamped to [64 KB, the page budget]; with it
+          // the "newest N events always show" floor drops to one, so the page is at most one oversize event over the ask.
+          const pageMaxBytes = parseMaxBytesParam(url.searchParams.get("maxBytes"), EVENTS_PAGE_MAX_BYTES);
+          const rows = await runs.eventsForTask(taskId, {
             beforeId: beforeIdRaw,
             limit,
-            maxBytes: EVENTS_PAGE_MAX_BYTES,
-            minEvents: MIN_REPLAY_EVENTS,
+            maxBytes: pageMaxBytes ?? EVENTS_PAGE_MAX_BYTES,
+            minEvents: pageMaxBytes === undefined ? MIN_REPLAY_EVENTS : 1,
           });
           const events = rows.map((ev) => ({
             id: ev.id,
@@ -9676,17 +10535,42 @@ export function startApiServer(
             subagentId: ev.subagentId,
           }));
           const earliestId = events.length > 0 ? events[0]!.id : null;
-          const hasMore = earliestId !== null && runs.hasEventsBefore(taskId, earliestId);
+          const hasMore = earliestId !== null && await runs.hasEventsBefore(taskId, earliestId);
           return json({ events, earliestId, hasMore }, { headers: corsHeaders(req) });
+        }),
+      },
+
+      // One stored event of a task by id, raw: how the phone fetches a tool result it received cut (docs/architecture/
+      // core-responsiveness.md, "Event by id"). 404 for an unknown task or an event of another task, 400 for a non-numeric id.
+      // `/tasks/:id/events/page` is a static segment, so Bun routes it to the page handler first (route-precedence test).
+      "/tasks/:id/events/:eventId": {
+        GET: authed(async (req) => {
+          const taskId = req.params.id;
+          if (!/^\d{1,15}$/.test(req.params.eventId)) {
+            return json({ error: "eventId (positive integer) required" }, { status: 400, headers: corsHeaders(req) });
+          }
+          const eventId = Number(req.params.eventId);
+          if (!Number.isSafeInteger(eventId) || eventId <= 0) {
+            return json({ error: "eventId (positive integer) required" }, { status: 400, headers: corsHeaders(req) });
+          }
+          if (!await tasks.get(taskId)) {
+            return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
+          }
+          const ev = await runs.eventById(taskId, eventId);
+          if (!ev) return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
+          return json(
+            { id: ev.id, runId: ev.runId, taskId, stream: ev.stream as RunEvent["stream"], data: ev.data, ts: ev.ts, subagentId: ev.subagentId },
+            { headers: corsHeaders(req) },
+          );
         }),
       },
 
       // `:id` is only a 404-on-unknown-task existence gate — the payload
       // itself is global (every task, every harness), not scoped to `:id`.
       "/tasks/:id/messages/history": {
-        GET: authed((req) => {
+        GET: authed(async (req) => {
           const taskId = req.params.id;
-          const task = tasks.get(taskId);
+          const task = await tasks.get(taskId);
           if (!task) {
             return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
           }
@@ -9695,13 +10579,13 @@ export function startApiServer(
           const limit = Number.isFinite(limitRaw) && limitRaw > 0
             ? Math.max(1, Math.min(Math.floor(limitRaw), 200))
             : 50;
-          const rows = runs.userMessageHistory(limit);
+          const rows = await runs.userMessageHistory(limit);
           // Resolve each distinct agent id/kind to its human harness label
           // once per request rather than per row.
           const agentLabels = new Map<string, string>();
           for (const row of rows) {
             if (agentLabels.has(row.taskAgent)) continue;
-            agentLabels.set(row.taskAgent, harnesses.getByIdOrKind(row.taskAgent)?.label ?? row.taskAgent);
+            agentLabels.set(row.taskAgent, (await harnesses.getByIdOrKind(row.taskAgent))?.label ?? row.taskAgent);
           }
           const messages = rows.map((row) => ({
             id: row.id,
@@ -9720,7 +10604,7 @@ export function startApiServer(
         const taskId = req.params.id;
         const url = new URL(req.url);
         // `?anchor=0` opts the replay window out of the last-user-message
-        // extension below. The webview and `agetor logs` want it (they render
+        // extension. The webview and `agetor logs` want it (they render
         // everything replayed); the TUI dashboard does not — it keeps only its
         // newest 500 lines (`MAX_LINES` in `useCoalescedStream`), so an
         // anchored window of up to 3000 events / 16 MB would be paid for and
@@ -9729,11 +10613,13 @@ export function startApiServer(
         const anchorReplay = url.searchParams.get("anchor") !== "0";
         // Forward resume (docs/plans/event-stream-forward-resume.md §3.1): a
         // reconnecting client names the last event id it saw, as the standard
-        // `Last-Event-ID` header (what `EventSource` and fetch-based readers
-        // send on reconnect) or `?afterId=`. The first valid of the two wins;
+        // `Last-Event-ID` header or `?afterId=`. The first valid of the two wins;
         // a malformed value is ignored as if absent — never a 400, since a
         // client retries an error forever. No cursor = today's behaviour.
         const cursor = resolveResumeCursor(req.headers.get("last-event-id"), url.searchParams.get("afterId"));
+        // `?maxBytes=` caps the replay in bytes (docs/architecture/core-responsiveness.md). Absent or malformed: the
+        // route's own budget, exactly as before.
+        const maxBytes = parseMaxBytesParam(url.searchParams.get("maxBytes"));
         // Test-only (AGETOR_TEST_DROP_STREAMS_ROUTE): a hold set by
         // `POST /test/drop-task-streams` parks this request until it ends,
         // so the events landing meanwhile are the gap the cursor resumes
@@ -9751,6 +10637,8 @@ export function startApiServer(
           });
           if (req.signal.aborted) return new Response(null, { status: 204, headers: corsHeaders(req) });
         }
+        // The SSE adapter over `openTaskEventStream` (task-event-stream.ts): frames, the keep-alive ping and the
+        // attached-client bookkeeping live here; the replay, resume, snapshot and dedup logic is the shared module's.
         const stream = new ReadableStream({
           start(controller) {
             attachedClients++;
@@ -9767,18 +10655,14 @@ export function startApiServer(
                 const idLine = typeof id === "number" ? `id: ${id}\n` : "";
                 controller.enqueue(enc.encode(`${idLine}data: ${JSON.stringify(e)}\n\n`));
               } catch {
-                // Client went away mid-send (replay or a live event landing on a
-                // closed controller). Swallow so `start` never throws before the
-                // abort handler is registered — that handler owns the cleanup
-                // (unsubscribe + attachedClients--), and letting `start` throw
-                // would leak both the subscription and the attached-client count
-                // (which would then permanently block the daemon's idle-shutdown).
+                // Client went away mid-send. Swallow so a send never throws before the abort handler is registered —
+                // that handler owns the cleanup (unsubscribe + attachedClients--), and a throw would leak both the
+                // subscription and the attached-client count (which would then block the daemon's idle-shutdown).
               }
             };
             // Named frame — invisible to a plain `onmessage` listener (only
             // `addEventListener(name, ...)` sees it), so old/unmodified
-            // clients keep working unchanged even though a new frame now
-            // precedes the replayed window. Never carries an `id:` line.
+            // clients keep working unchanged. Never carries an `id:` line.
             const sendNamed = (name: string, data: unknown) => {
               try {
                 controller.enqueue(enc.encode(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`));
@@ -9786,25 +10670,16 @@ export function startApiServer(
                 // Same rationale as `send`'s catch above.
               }
             };
-            // Unified task-level stream: one scrollback per task, merging
-            // events across every run. Subscribe before replay (same race
-            // protection as the per-run endpoint).
-            let buffer: RunEvent[] | null = [];
-            const unsubscribe = subscribe((e) => {
-              if (e.taskId !== taskId) return;
-              if (buffer) buffer.push(e);
-              else send(e);
-            });
             let ping: ReturnType<typeof setInterval> | null = null;
-            // One idempotent teardown for both exits — the client aborting
-            // and the test-only drop route — so neither can double-decrement
-            // `attachedClients` or close an already-closed controller.
+            let handle: TaskEventStreamHandle | null = null;
+            // One idempotent teardown for every exit — the client aborting, the test-only drop route and a failed replay
+            // — so none can double-decrement `attachedClients` or close an already-closed controller.
             let cleanedUp = false;
             const cleanup = () => {
               if (cleanedUp) return;
               cleanedUp = true;
               if (ping) clearInterval(ping);
-              unsubscribe();
+              handle?.close();
               try {
                 controller.close();
               } catch {
@@ -9822,87 +10697,21 @@ export function startApiServer(
               if (!set) streamDrop.open.set(taskId, (set = new Set()));
               set.add(cleanup);
             }
-            // Cap replay to the most recent EVENTS_REPLAY_LIMIT events instead
-            // of the task's full history — a task with thousands of events
-            // used to replay every one of them on every SSE (re)connect.
-            // Older history is fetched on demand via /tasks/:id/events/page.
-            // Also cap it in BYTES (EVENTS_REPLAY_MAX_BYTES): the event-count
-            // cap alone still let a replay window weigh tens of MB on large
-            // transcripts (measured 61 MB — see
-            // docs/plans/task-details-blank-while-session-restores.md §2/§3.3),
-            // which is what made opening a task with a big transcript stall.
-            // `eventsForTask` may raise the window's floor above what `limit`
-            // alone would keep, never below MIN_REPLAY_EVENTS; `hasMore` below
-            // still derives from the returned window's own earliest id, so it
-            // correctly flips true whenever the byte cut (not just the count
-            // cap) dropped older events.
-            // `anchor` extends that floor BACK DOWN to the newest main-stream
-            // `user` event when the span to it fits under
-            // EVENTS_REPLAY_ANCHOR_MAX_EVENTS/_BYTES, so opening a task shows
-            // at least the user's last message without a "Load earlier" click
-            // — see docs/plans/first-load-reaches-last-user-message.md. All
-            // or nothing: over either ceiling, the plain count/byte window
-            // above stands unchanged. Skipped entirely on `?anchor=0` (see
-            // `anchorReplay` above).
-            // Shared by the no-cursor connect and the snapshot answer, so a
-            // snapshot is exactly the window a fresh connect would get.
-            const freshWindow = () => {
-              const window = runs.eventsForTask(taskId, {
-                limit: EVENTS_REPLAY_LIMIT,
-                maxBytes: EVENTS_REPLAY_MAX_BYTES,
-                minEvents: MIN_REPLAY_EVENTS,
-                ...(anchorReplay
-                  ? { anchor: { maxEvents: EVENTS_REPLAY_ANCHOR_MAX_EVENTS, maxBytes: EVENTS_REPLAY_ANCHOR_MAX_BYTES } }
-                  : {}),
-              });
-              const earliestId = window.length > 0 ? window[0]!.id : null;
-              const hasMore = earliestId !== null && runs.hasEventsBefore(taskId, earliestId);
-              return { window, earliestId, hasMore };
-            };
-            let meta: TaskEventsReplayMeta;
-            let replay: ReturnType<typeof freshWindow>["window"];
-            if (cursor === null) {
-              const fresh = freshWindow();
-              meta = { earliestId: fresh.earliestId, hasMore: fresh.hasMore };
-              replay = fresh.window;
-            } else {
-              // Resume: only the rows after the cursor, subagent rows included.
-              // `earliestId`/`hasMore` describe a window, which a resume
-              // doesn't send, so the client is told to leave its own alone.
-              // Snapshot (gap too big, or a cursor from another database):
-              // the fresh window plus `snapshotRequired`, so the client
-              // replaces what it holds instead of splicing across the gap.
-              const after = runs.eventsForTaskAfter(taskId, cursor, {
-                maxEvents: EVENTS_REPLAY_LIMIT,
-                maxBytes: EVENTS_REPLAY_MAX_BYTES,
-              });
-              if (after.kind === "resume") {
-                meta = { earliestId: null, hasMore: false, resumedAfter: cursor };
-                replay = after.rows;
-              } else {
-                const fresh = freshWindow();
-                meta = { earliestId: fresh.earliestId, hasMore: fresh.hasMore, snapshotRequired: true };
-                replay = fresh.window;
-              }
+            // Registered before the replay read: the client can go away while it is in flight.
+            if (req.signal.aborted) {
+              cleanup();
+              return;
             }
-            sendNamed(TASK_EVENTS_REPLAY_META_EVENT, meta);
-            for (const ev of replay) {
-              send({
-                id: ev.id,
-                runId: ev.runId,
-                taskId,
-                stream: ev.stream as RunEvent["stream"],
-                data: ev.data,
-                ts: ev.ts,
-                subagentId: ev.subagentId,
-              });
-            }
-            const drained = buffer;
-            buffer = null;
-            for (const ev of drained) send(ev);
-            ping = setInterval(() => send({ type: "ping" }), 15_000);
-            if (req.signal.aborted) cleanup();
-            else req.signal.addEventListener("abort", cleanup, { once: true });
+            req.signal.addEventListener("abort", cleanup, { once: true });
+            handle = openTaskEventStream(
+              taskId,
+              { cursor, anchor: anchorReplay, maxBytes, onFatal: cleanup },
+              { meta: (m) => sendNamed(TASK_EVENTS_REPLAY_META_EVENT, m), event: (e) => send(e) },
+            );
+            void handle.started.then(() => {
+              if (cleanedUp) return;
+              ping = setInterval(() => send({ type: "ping" }), 15_000);
+            });
           },
         });
         return new Response(stream, {
@@ -9918,7 +10727,26 @@ export function startApiServer(
       cors: corsHeaders,
       gate: gateCallerPath,
       notAvailableHeadless,
-    }), deps.ready, native ? BOOT_GATE_EXEMPT_ALWAYS : [...BOOT_GATE_EXEMPT_ALWAYS, ...BOOT_GATE_EXEMPT_HEADLESS]) as never,
+      verifyStepToken,
+    }), deps.ready, native ? BOOT_GATE_EXEMPT_ALWAYS : [...BOOT_GATE_EXEMPT_ALWAYS, ...BOOT_GATE_EXEMPT_HEADLESS]) as unknown as ServedRoutes;
+  setServedRoutes(servedRoutesObject);
+
+  const server = Bun.serve({
+    port: PORT,
+    hostname: HOST,
+    development: false,
+    // Bun's default idleTimeout is 10s, which is far too short here: it closes
+    // idle pooled keep-alive sockets that WKWebView then reuses for a POST
+    // (CFNetwork never auto-retries on a dropped reused connection, so the
+    // webview surfaces "cannot reach agetor API"), and it kills any handler
+    // that awaits >10s before writing bytes. 255 is Bun's max; some handlers
+    // below opt out entirely via server.timeout(req, 0).
+    idleTimeout: 255,
+    // Bun refuses a larger Content-Length body itself (413) and keeps the
+    // keep-alive socket usable; see REFUSED_BODY_DRAIN_MAX_BYTES.
+    maxRequestBodySize: REFUSED_BODY_DRAIN_MAX_BYTES,
+    websocket: terminalWebSocket,
+    routes: servedRoutesObject as never,
     fetch(req, server) {
       if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders(req) });
       // WebSocket upgrade for a terminal tab's live byte stream. The routes API

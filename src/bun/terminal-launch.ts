@@ -1,5 +1,5 @@
-// How the two Terminal.app routes (`POST /tasks/:id/open-tmux` and
-// `POST /harnesses/:id/open-terminal`) wait on the osascript child they spawn.
+// How a Terminal.app route (`POST /harnesses/:id/open-terminal`)
+// waits on the osascript child they spawn.
 //
 // Pure of spawning: `server.ts` keeps the raw `/usr/bin/osascript` spawn (and
 // its pinned `spawn-exempt(osascript)` marker); this module only decides what
@@ -20,14 +20,147 @@
 //     non-zero exit is logged instead, so a denial after the ceiling still
 //     leaves a breadcrumb.
 
+import { childEnv, coreSpawn } from "./core-spawn.ts";
+import { IS_LINUX, IS_WINDOWS, quoteWindowsArg, windowsPauseOnErrorCommandLine } from "./platform.ts";
+
 /** How long a route waits for osascript before answering `pending`. */
 export const TERMINAL_LAUNCH_WAIT_MS = 5000;
+
+/**
+ * Open `command` in a new Windows terminal window. Prefers Windows Terminal
+ * (`wt.exe`, installed by default on Windows 11); falls back to a new
+ * `cmd.exe` console via `start`, which keeps the window open on an attach
+ * failure so the user can read the error. Exported for the route and tests.
+ */
+export function spawnWindowsTerminal(
+  command: readonly string[],
+  opts: { env?: Record<string, string | undefined> } = {},
+): ReturnType<typeof coreSpawn> {
+  const env = childEnv(opts.env);
+  const comspec = process.env.COMSPEC || "cmd.exe";
+  const wt = Bun.which("wt.exe", { PATH: process.env.PATH }) ?? Bun.which("wt", { PATH: process.env.PATH });
+  if (wt) {
+    try {
+      return coreSpawn([wt, "-w", "0", "new-tab", "--title", "Agetor", "--", ...command], {
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "pipe",
+        env,
+      });
+    } catch {
+      // The WindowsApps execution alias can exist on PATH without being
+      // launchable (Store app not installed); fall through to conhost.
+    }
+  }
+  const inner = windowsPauseOnErrorCommandLine(command);
+  return coreSpawn(
+    [comspec, "/d", "/s", "/c", `start "" ${quoteWindowsArg(comspec)} /d /k ${quoteWindowsArg(inner)}`],
+    { stdin: "ignore", stdout: "ignore", stderr: "pipe", env },
+  );
+}
+
+/** True when the host opens terminal windows with {@link spawnWindowsTerminal} instead of osascript. */
+export function usesWindowsTerminalLauncher(): boolean {
+  return IS_WINDOWS;
+}
+
+/** True when the host opens terminal windows with {@link spawnLinuxTerminal} instead of osascript. */
+export function usesLinuxTerminalLauncher(): boolean {
+  return IS_LINUX;
+}
+
+/**
+ * The terminal emulators tried on Linux, in order, each with the arguments
+ * that make it run one command (`sh -c <script>`) in a new window. `$TERMINAL`
+ * (the user's own choice, used by many window managers) comes first and is
+ * given the near-universal `-e` convention; `x-terminal-emulator` is the
+ * Debian/Ubuntu alternative that points at the desktop's default terminal.
+ */
+const LINUX_TERMINALS: ReadonlyArray<{ bin: string; args: readonly string[] }> = [
+  { bin: "x-terminal-emulator", args: ["-e"] },
+  { bin: "ptyxis", args: ["--new-window", "--"] },
+  { bin: "gnome-terminal", args: ["--"] },
+  { bin: "konsole", args: ["-e"] },
+  { bin: "xfce4-terminal", args: ["-x"] },
+  { bin: "mate-terminal", args: ["-x"] },
+  { bin: "tilix", args: ["-e"] },
+  { bin: "kitty", args: [] },
+  { bin: "alacritty", args: ["-e"] },
+  { bin: "wezterm", args: ["start", "--"] },
+  { bin: "foot", args: [] },
+  { bin: "xterm", args: ["-e"] },
+];
+
+/**
+ * The script a Linux terminal window runs: `shellCmd`, then the user's own
+ * interactive shell, so the window stays open at a prompt when the agent
+ * exits (what Terminal.app's `do script` does on macOS).
+ */
+export function linuxTerminalScript(shellCmd: string): string {
+  return `${shellCmd}; exec "\${SHELL:-/bin/sh}" -i`;
+}
+
+/**
+ * The argv that opens `shellCmd` (a POSIX shell command line) in a new
+ * terminal window, or `null` when no known terminal emulator is installed.
+ * Pure: `which` and `env` are injectable for tests.
+ */
+export function linuxTerminalArgv(
+  shellCmd: string,
+  opts: { which?: (bin: string) => string | null; env?: Record<string, string | undefined> } = {},
+): string[] | null {
+  const env = opts.env ?? process.env;
+  const which = opts.which ?? ((bin: string) => Bun.which(bin, { PATH: env.PATH ?? "" }));
+  const run = ["/bin/sh", "-c", linuxTerminalScript(shellCmd)];
+  const preferred = env.TERMINAL?.trim();
+  if (preferred) {
+    const bin = which(preferred);
+    if (bin) {
+      const known = LINUX_TERMINALS.find((t) => t.bin === preferred.split("/").pop());
+      return [bin, ...(known ? known.args : ["-e"]), ...run];
+    }
+  }
+  for (const t of LINUX_TERMINALS) {
+    const bin = which(t.bin);
+    if (bin) return [bin, ...t.args, ...run];
+  }
+  return null;
+}
+
+/** No terminal emulator was found on a Linux host. */
+export class NoLinuxTerminalError extends Error {
+  constructor() {
+    super(
+      "Couldn't find a terminal app to open. Install one (for example GNOME Terminal, Konsole or xterm), " +
+        "or set the TERMINAL environment variable to the one you use.",
+    );
+    this.name = "NoLinuxTerminalError";
+  }
+}
+
+/**
+ * Open `shellCmd` in a new terminal window on Linux. Throws
+ * {@link NoLinuxTerminalError} when no terminal emulator is installed. Many
+ * terminals hand the window to an already-running server and exit at once;
+ * others (xterm) stay until the window closes, which `awaitTerminalLaunch`
+ * reports as `pending`.
+ */
+export function spawnLinuxTerminal(
+  shellCmd: string,
+  opts: { env?: Record<string, string | undefined> } = {},
+): ReturnType<typeof coreSpawn> {
+  const argv = linuxTerminalArgv(shellCmd);
+  if (!argv) throw new NoLinuxTerminalError();
+  return coreSpawn(argv, { stdin: "ignore", stdout: "ignore", stderr: "pipe", env: childEnv(opts.env) });
+}
 
 /** The subset of a `Bun.spawn` child this module reads. */
 export interface TerminalLaunchChild {
   exited: Promise<number>;
-  /** `stderr: "pipe"` on the spawn; read only after the child exits. */
-  stderr: ReadableStream<Uint8Array>;
+  /** `stderr: "pipe"` on the spawn; read only after the child exits. Bun's
+   *  subprocess type also admits an fd number / undefined, so those are
+   *  accepted and read as "no detail". */
+  stderr?: ReadableStream<Uint8Array> | number | null;
 }
 
 export type TerminalLaunchOutcome =
@@ -36,6 +169,7 @@ export type TerminalLaunchOutcome =
   | { kind: "failed"; code: number; detail: string };
 
 async function readDetail(child: TerminalLaunchChild): Promise<string> {
+  if (!child.stderr || typeof child.stderr === "number") return "";
   try {
     return (await new Response(child.stderr).text()).trim();
   } catch {
@@ -81,7 +215,13 @@ export async function awaitTerminalLaunch(
 }
 
 /** The 502 body text both routes send for a `failed` launch. */
-export function terminalLaunchErrorMessage(outcome: { code: number; detail: string }): string {
+export function terminalLaunchErrorMessage(
+  outcome: { code: number; detail: string },
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform !== "darwin") {
+    return `Couldn't open a terminal window (the terminal exited ${outcome.code}).` + (outcome.detail ? ` ${outcome.detail}` : "");
+  }
   return (
     `Couldn't open Terminal (osascript exited ${outcome.code}).` +
     (outcome.detail ? ` ${outcome.detail}` : "") +

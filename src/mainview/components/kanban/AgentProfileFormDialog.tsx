@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { X } from "lucide-react";
 import { toast } from "sonner";
-import { Dialog } from "@/components/ui/dialog";
+import { Dialog, DialogBody, DialogClose, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Field, FieldLabel } from "@/components/ui/field";
+import { Notice } from "@/components/ui/notice";
 import { useConfirm } from "@/components/ui/confirm";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -11,6 +12,7 @@ import { IDENTIFIER_INPUT_PROPS } from "@/lib/identifier-input";
 import { useAgentProfiles } from "@/lib/agent-profiles";
 import { agentProfileTextDirty, duplicateAgentName, trackLaunchInteractions } from "@/lib/agent-profile-form";
 import { cn } from "@/lib/utils";
+import { useSubmitScope } from "../../lib/dictation/submit-scope.ts";
 import { AGENT_PROFILE_LIMITS } from "../../../shared/agent-profile.ts";
 import type { AgentProfile } from "../../../shared/types.ts";
 import { SkillsPicker } from "./SkillsPicker";
@@ -59,6 +61,16 @@ export interface AgentProfileFormProps {
   variant?: "card" | "page";
   /** Page variant only: shows a Duplicate button on an edit form. */
   onDuplicate?: () => void;
+  /** A create form only: prefills Name and Instructions from a starter
+   *  (onboarding's agent ideas). The pickers keep their defaults. Ignored
+   *  for an edit or a duplicate. */
+  starter?: AgentProfileStarter | null;
+}
+
+/** Name and instructions a create form can open with. */
+export interface AgentProfileStarter {
+  name: string;
+  instructions: string;
 }
 
 const CARD_ROOT_CLASS = "rounded-md border border-border/60 p-3";
@@ -95,6 +107,7 @@ export function AgentProfileForm({
   onDirtyChange,
   variant = "card",
   onDuplicate,
+  starter = null,
 }: AgentProfileFormProps) {
   const { profiles, loaded, refresh } = useAgentProfiles();
 
@@ -128,9 +141,10 @@ export function AgentProfileForm({
   if (profileId === null && !duplicating) {
     return (
       <AgentProfileFormBody
-        key="new"
+        key={starter ? `starter-${starter.name}` : "new"}
         profileId={null}
         editingProfile={null}
+        starter={starter}
         onSaved={onSaved}
         onCancel={onCancel}
         autoFocus={autoFocus}
@@ -164,7 +178,7 @@ export function AgentProfileForm({
       {loaded ? (
         <div
           data-testid="agent-profile-form-error"
-          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground"
+          className="rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-foreground"
         >
           {t("This agent no longer exists — it may have been deleted elsewhere.")}
         </div>
@@ -204,12 +218,15 @@ function AgentProfileFormBody({
   duplicateFromId = null,
   onDuplicate,
   refreshProfiles,
+  starter = null,
 }: AgentProfileFormBodyProps) {
   const [copyTasks, setCopyTasks] = useState(false);
   const [form, setForm] = useState<FormState>(() =>
     editingProfile
       ? { name: editingProfile.name, instructions: editingProfile.instructions, skills: editingProfile.skills }
-      : EMPTY_FORM,
+      : starter
+        ? { name: starter.name, instructions: starter.instructions, skills: [] }
+        : EMPTY_FORM,
   );
   // What the form opened with — `editingProfile` is fixed for this body's
   // lifetime (the parent keys the body on its id), so the first render's
@@ -272,9 +289,21 @@ function AgentProfileFormBody({
     };
   }, []);
 
-  const disabled = saving || !form.name.trim();
+  // Also wait for the pickers to load, and stay off if loading failed: until
+  // they load they hold placeholder values, not the user's default harness
+  // (or the profile's own), and a starter's prefilled name would otherwise
+  // let Save persist them.
+  const disabled = saving || !form.name.trim() || launch.loading || launch.loadError !== null;
 
-  const save = async () => {
+  // The fieldset below is inert while a save is in flight, but a transcript that
+  // was already being transcribed is still delivered into the Instructions box,
+  // and the form pops on success. It waits for the save (R-M2): after a failure
+  // it joins the text still in the box, after a success it is offered behind a
+  // Copy button instead of being thrown away with the form.
+  const submitScope = useSubmitScope();
+  const save = (): Promise<void> => submitScope.track(saveNow);
+
+  const saveNow = async () => {
     const name = form.name.trim();
     if (!name) return;
     setSaving(true);
@@ -316,17 +345,18 @@ function AgentProfileFormBody({
   };
 
   return (
-    <div data-testid="agent-profile-form" className={cn("space-y-3", variant === "card" && CARD_ROOT_CLASS)}>
+    <div ref={submitScope.ref} data-testid="agent-profile-form" className={cn("space-y-3", variant === "card" && CARD_ROOT_CLASS)}>
       {/* Every draft-changing control is inert while a save is in flight: the
           form reports clean then (see `dirty` above) and pops on success, so
           an edit typed after Save captured its values would be dropped
           without a confirm. `TaskLaunchPickers` has no `disabled` prop — the
           fieldset reaches its selects/buttons/switches natively. */}
       <fieldset disabled={saving} className="m-0 min-w-0 space-y-3 border-0 p-0">
-      <div className="space-y-1">
-        <label className="text-xs text-muted-foreground">{t("Name")}</label>
+      <Field controlId="agent-profile-name-input">
+        <FieldLabel>{t("Name")}</FieldLabel>
         <Input
           {...IDENTIFIER_INPUT_PROPS}
+          id="agent-profile-name-input"
           data-testid="agent-profile-name"
           value={form.name}
           maxLength={AGENT_PROFILE_LIMITS.name}
@@ -334,24 +364,26 @@ function AgentProfileFormBody({
           placeholder="Bug fixer"
           autoFocus={autoFocus}
         />
-      </div>
+      </Field>
 
-      <TaskLaunchPickers launch={trackedLaunch} hideProfilePicker />
+      <TaskLaunchPickers launch={trackedLaunch} layout="flat" hideProfilePicker />
 
-      <div className="space-y-1">
-        <label className="text-xs text-muted-foreground">{t("Instructions")}</label>
+      <Field controlId="agent-profile-instructions-input">
+        <FieldLabel>{t("Instructions")}</FieldLabel>
         <Textarea
+          id="agent-profile-instructions-input"
           data-testid="agent-profile-instructions"
           value={form.instructions}
           maxLength={AGENT_PROFILE_LIMITS.instructions}
           onChange={(e) => setForm({ ...form, instructions: e.target.value })}
           rows={5}
           placeholder={t("General instructions this agent should always follow…")}
+          dictate="prose"
         />
-      </div>
+      </Field>
 
-      <div className="space-y-1">
-        <label className="text-xs text-muted-foreground">{t("Skills")}</label>
+      <div className="space-y-1.5">
+        <span className="block text-xs font-medium text-muted-foreground">{t("Skills")}</span>
         <SkillsPicker
           value={form.skills}
           onChange={(skills) => setForm({ ...form, skills })}
@@ -365,13 +397,13 @@ function AgentProfileFormBody({
           <input
             type="checkbox"
             data-testid="agent-profile-copy-tasks"
-            className="mt-0.5"
+            className="mt-0.5 size-4 accent-primary"
             checked={copyTasks}
             onChange={(e) => setCopyTasks(e.target.checked)}
           />
           <span className="space-y-0.5">
-            <span className="block text-xs">{t("Also copy tasks that use this agent")}</span>
-            <span className="block text-xs text-muted-foreground">
+            <span className="block text-sm">{t("Also copy tasks that use this agent")}</span>
+            <span className="block text-2xs text-muted-foreground">
               {t("New backlog cards. Runs, pipeline steps, and tasks on an existing branch stay on the original.")}
             </span>
           </span>
@@ -379,20 +411,22 @@ function AgentProfileFormBody({
       )}
       </fieldset>
 
+      {!launch.loading && launch.loadError && (
+        <Notice tone="danger" data-testid="agent-profile-form-load-error">
+          {t("Couldn't load your harnesses:")}{" "}{launch.loadError}{t(". Close this form and open it again to retry.")}
+        </Notice>
+      )}
+
       {saveError && (
-        <div
-          data-testid="agent-profile-form-error"
-          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground"
-        >
+        <Notice tone="danger" data-testid="agent-profile-form-error">
           {saveError}
-        </div>
+        </Notice>
       )}
 
       <div className={cn("flex justify-end gap-2", variant === "page" && PAGE_FOOTER_CLASS)}>
         {variant === "page" && typeof profileId === "string" && profileId !== "" && (
           <Button
             variant="outline"
-            size="sm"
             data-testid="agent-profile-form-duplicate"
             onClick={() => onDuplicate?.()}
             disabled={saving}
@@ -400,11 +434,11 @@ function AgentProfileFormBody({
             {t("Duplicate")}
           </Button>
         )}
-        <Button variant="outline" size="sm" data-testid="agent-profile-cancel" onClick={onCancel} disabled={saving}>
+        <Button variant="outline" data-testid="agent-profile-cancel" onClick={onCancel} disabled={saving}>
           {t("Cancel")}
         </Button>
-        <Button size="sm" data-testid="agent-profile-save" onClick={() => void save()} disabled={disabled}>
-          {saving ? "Saving…" : "Save"}
+        <Button data-testid="agent-profile-save" onClick={() => void save()} disabled={disabled}>
+          {saving ? t("Saving…") : t("Save")}
         </Button>
       </div>
     </div>
@@ -416,6 +450,8 @@ interface AgentProfileFormDialogProps {
   profileId: string | null;
   onClose: () => void;
   onSaved: (profile: AgentProfile) => void;
+  /** A create dialog only: open with this name and these instructions. */
+  starter?: AgentProfileStarter | null;
 }
 
 /**
@@ -429,7 +465,7 @@ interface AgentProfileFormDialogProps {
  * `requestClose`, which asks "Discard unsaved changes?" when the form
  * reports dirty; the form's own Cancel and a successful Save close at once.
  */
-export function AgentProfileFormDialog({ open, profileId, onClose, onSaved }: AgentProfileFormDialogProps) {
+export function AgentProfileFormDialog({ open, profileId, onClose, onSaved, starter = null }: AgentProfileFormDialogProps) {
   const title = profileId ? "Edit agent" : "New agent";
   const confirm = useConfirm();
   const dirtyRef = useRef(false);
@@ -461,21 +497,18 @@ export function AgentProfileFormDialog({ open, profileId, onClose, onSaved }: Ag
       open={open}
       onClose={() => void requestClose()}
       labelledBy="agent-profile-form-dialog-title"
-      className="flex max-h-[85vh] w-full max-w-lg flex-col p-0"
+      className="flex max-h-[calc(100vh-2rem)] w-full max-w-lg flex-col p-0"
     >
       <div data-testid="agent-profile-form-dialog" className="contents">
-        <header className="flex items-start justify-between gap-3 border-b border-border/60 p-3">
-          <div id="agent-profile-form-dialog-title" className="text-sm font-semibold">
-            {title}
-          </div>
-          <Button variant="ghost" size="icon" className="shrink-0" title={t("Close")} aria-label={t("Close")} onClick={() => void requestClose()}>
-            <X className="size-4" />
-          </Button>
-        </header>
+        <DialogHeader className="items-center">
+          <DialogTitle id="agent-profile-form-dialog-title">{title}</DialogTitle>
+          <DialogClose title={t("Close")} onClick={() => void requestClose()} />
+        </DialogHeader>
 
-        <div className="min-h-0 flex-1 overflow-y-auto p-3 text-xs">
+        <DialogBody>
           <AgentProfileForm
             profileId={profileId}
+            starter={starter}
             onSaved={(p) => {
               onSaved(p);
               onClose();
@@ -484,7 +517,7 @@ export function AgentProfileFormDialog({ open, profileId, onClose, onSaved }: Ag
             autoFocus
             onDirtyChange={handleDirtyChange}
           />
-        </div>
+        </DialogBody>
       </div>
     </Dialog>
   );

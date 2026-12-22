@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { describe, test, expect, beforeAll, afterEach, afterAll } from "bun:test";
 import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -74,11 +79,10 @@ process.env.AGETOR_FX_BIN = fxBinPath;
 // The model-null fallback regression test below wants a second, non-fx kind
 // under its own fake driver to prove `task.model ?? DEFAULT_MODEL[kind]`
 // isn't an fx-specific fallback. claude-code's `checkHarness` pre-flight
-// additionally probes tmux (see agent-status.ts's TMUX_MISSING_REASON), so
+// probes the claude binary, so
 // both bins need a stand-in — same convention as orchestrator-claude-plan.test.ts.
 process.env.AGETOR_CLAUDE_DRIVER = "fake";
 process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
-process.env.AGETOR_TMUX_BIN = "/bin/echo";
 
 // The spawn-throw hardening test below needs a kind whose FAKE spawn path
 // still calls the real `buildCommand` synchronously (gemini's does, to keep
@@ -89,7 +93,7 @@ process.env.AGETOR_TMUX_BIN = "/bin/echo";
 process.env.AGETOR_GEMINI_DRIVER = "fake";
 process.env.AGETOR_GEMINI_BIN = "/bin/echo";
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   await import("./db.ts");
 });
 
@@ -104,12 +108,12 @@ beforeAll(async () => {
 // `stopFxAutoResumeTimers` only clears the in-memory Map; it never touches a
 // persisted `fx_recovery` DB row, so tests that need a clean DB row too
 // still resolve/cancel it themselves.
-afterEach(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterEach(async () => {
   const { stopFxAutoResumeTimers } = await import("./orchestrator.ts");
   stopFxAutoResumeTimers();
 });
 
-afterAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(async () => {
   const { stopFxAutoResumeTimers } = await import("./orchestrator.ts");
   stopFxAutoResumeTimers();
 });
@@ -129,7 +133,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5000, intervalMs = 
   }
 }
 
-test("createTask (fx) defaults model to deepseek/deepseek-v4-flash, effort 'auto' (fx's own default), and lands in backlog", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("createTask (fx) defaults model to deepseek/deepseek-v4-flash, effort 'auto' (fx's own default), and lands in backlog", async () => {
   const { createTask } = await import("./orchestrator.ts");
 
   const created = await createTask({
@@ -152,7 +156,7 @@ test("createTask (fx) defaults model to deepseek/deepseek-v4-flash, effort 'auto
   expect(created.task.column).toBe("backlog");
 });
 
-test("createTask (fx) on a no-effort model (minimax/minimax-m3) stores effort null — its offered-effort set is empty", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("createTask (fx) on a no-effort model (minimax/minimax-m3) stores effort null — its offered-effort set is empty", async () => {
   const { createTask } = await import("./orchestrator.ts");
 
   const created = await createTask({
@@ -170,7 +174,7 @@ test("createTask (fx) on a no-effort model (minimax/minimax-m3) stores effort nu
   expect(created.task.effort).toBeNull();
 });
 
-test("createTask (fx) with an explicit effort keeps it verbatim, not overridden by DEFAULT_EFFORT.fx", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("createTask (fx) with an explicit effort keeps it verbatim, not overridden by DEFAULT_EFFORT.fx", async () => {
   const { createTask } = await import("./orchestrator.ts");
 
   const created = await createTask({
@@ -212,7 +216,7 @@ async function withFxStatusJson<T>(
   }
 }
 
-test("startTask (fx) is blocked with an actionable error when the harness reports logged-out (auth:missing) — task stays in its pre-start column, no run row inserted", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("startTask (fx) is blocked with an actionable error when the harness reports logged-out (auth:missing) — task stays in its pre-start column, no run row inserted", async () => {
   const { createTask, startTask } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
   harnesses.setEnabled("fx", true);
@@ -248,7 +252,7 @@ test("startTask (fx) is blocked with an actionable error when the harness report
   expect(runs.listForTask(taskId).length).toBe(0);
 });
 
-test("startTask (fx) proceeds normally when the stub doesn't implement status --json at all (fail-open, loggedIn:null) — the default every other test in this file relies on", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("startTask (fx) proceeds normally when the stub doesn't implement status --json at all (fail-open, loggedIn:null) — the default every other test in this file relies on", async () => {
   const { createTask, startTask } = await import("./orchestrator.ts");
   const { runs, harnesses } = await import("./db.ts");
   harnesses.setEnabled("fx", true);
@@ -273,7 +277,7 @@ test("startTask (fx) proceeds normally when the stub doesn't implement status --
   expect(list[0]?.status).toBe("succeeded");
 });
 
-test("startTask (fx) proceeds when the harness reports logged-in (auth:ok) — the loggedIn===false gate only fires on an explicit false", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("startTask (fx) proceeds when the harness reports logged-in (auth:ok) — the loggedIn===false gate only fires on an explicit false", async () => {
   const { createTask, startTask } = await import("./orchestrator.ts");
   const { runs, harnesses } = await import("./db.ts");
   harnesses.setEnabled("fx", true);
@@ -298,10 +302,9 @@ test("startTask (fx) proceeds when the harness reports logged-in (auth:ok) — t
   expect(list[0]?.status).toBe("succeeded");
 });
 
-test("startTask (fx) sets tmux_session (inert, for row-shape symmetry) + persists the discovered session id as fx_session_id", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("startTask (fx) runs on an agent host (no terminal session) + persists the discovered session id as fx_session_id", async () => {
   const { createTask, startTask } = await import("./orchestrator.ts");
   const { runs, harnesses } = await import("./db.ts");
-  const { sessionNameFor } = await import("./claude-tmux.ts");
   harnesses.setEnabled("fx", true);
 
   const created = await createTask({
@@ -321,9 +324,8 @@ test("startTask (fx) sets tmux_session (inert, for row-shape symmetry) + persist
   await settle();
   const list = runs.listForTask(taskId);
   expect(list.length).toBe(1);
-  // Every kind gets a `tmuxSession` name on its run row for shape symmetry,
-  // even though fx (ACP/stdio, no tmux at all) never uses it.
-  expect(list[0]?.tmuxSession).toBe(sessionNameFor(taskId));
+  // An fx run lives in an agent host: its row names no terminal session.
+  expect(list[0]?.tmuxSession).toBeNull();
   // fx's ACP session id is DISCOVERED (like codex's thread id), not
   // pre-generated — the fake stands in with a predictable value.
   expect(list[0]?.fxSessionId).toBe(`fake-fx-session-${taskId}`);
@@ -336,7 +338,7 @@ test("startTask (fx) sets tmux_session (inert, for row-shape symmetry) + persist
   expect((await import("./db.ts")).tasks.get(taskId)?.column).toBe("review");
 });
 
-test("sendInput (fx, idle) spawns a NEW run row that resumes the same session", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("sendInput (fx, idle) spawns a NEW run row that resumes the same session", async () => {
   const { createTask, startTask, sendInput } = await import("./orchestrator.ts");
   const { runs, harnesses } = await import("./db.ts");
   harnesses.setEnabled("fx", true);
@@ -377,7 +379,7 @@ test("sendInput (fx, idle) spawns a NEW run row that resumes the same session", 
 // Speed tier (plan §3.1 / T5): every fx spawn site passes `task.speed` into
 // the run options. The fx driver itself ignores it until wave 2; the fake
 // fx branch records what reached it (`_speed`) so this plumbing is pinned.
-test("fx: the task's speed reaches the spawn's run options on the first turn and on a follow-up, re-read from the row each turn", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx: the task's speed reaches the spawn's run options on the first turn and on a follow-up, re-read from the row each turn", async () => {
   const { createTask, startTask, sendInput } = await import("./orchestrator.ts");
   const { tasks, harnesses } = await import("./db.ts");
   const { __getFakeDriver } = await import("./agents.ts");
@@ -409,7 +411,7 @@ test("fx: the task's speed reaches the spawn's run options on the first turn and
   await settle();
 });
 
-test("sendInput (fx, busy) queues the follow-up; drainFxQueue spawns it after the active turn resolves", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("sendInput (fx, busy) queues the follow-up; drainFxQueue spawns it after the active turn resolves", async () => {
   // Exploit the fake's ~20ms resolve window: a follow-up sent in the same
   // tick as start lands while the first turn is still active, so it must
   // queue (no new row yet) and then drain into a second run once the first
@@ -474,7 +476,13 @@ function userEvents(taskId: string, runs: { eventsForTask: (id: string) => { run
   return runs.eventsForTask(taskId).filter((e) => e.stream === "user" && e.data.includes(text));
 }
 
-test("fx steer accepted: a mid-turn follow-up joins the running turn — one run row, its bubble on that run, nothing queued", async () => {
+/** The run that delivered the queued message starting with `prefix`: the order messages were sent in. */
+async function deliveringRun(taskId: string, prefix: string): Promise<string | null | undefined> {
+  const { queuedInputs } = await import("./db.ts");
+  return queuedInputs.list(taskId, { includeDelivered: true }).find((m) => m.raw.startsWith(prefix))?.deliveredRunId;
+}
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx steer accepted: a mid-turn follow-up joins the running turn — one run row, its bubble on that run, nothing queued", async () => {
   process.env.AGETOR_FAKE_FX_STEER_HOLD_MS = "250";
   try {
     const { sendInput } = await import("./orchestrator.ts");
@@ -506,7 +514,7 @@ test("fx steer accepted: a mid-turn follow-up joins the running turn — one run
   }
 });
 
-test("fx steer dropped: the text comes back as the next turn after settle, without a second user bubble", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx steer dropped: the text comes back as the next turn after settle, without a second user bubble", async () => {
   process.env.AGETOR_FAKE_FX_STEER_HOLD_MS = "200";
   try {
     const { sendInput } = await import("./orchestrator.ts");
@@ -541,7 +549,47 @@ test("fx steer dropped: the text comes back as the next turn after settle, witho
   }
 });
 
-test("fx steer dropped after a later follow-up queued: the dropped steer still runs first, in send order", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx steer dropped: the 'sending it as the next turn' line keeps the place the driver dropped it at — before 'turn complete', in id order and in live send order", async () => {
+  process.env.AGETOR_FAKE_FX_STEER_HOLD_MS = "200";
+  const { sendInput, subscribe } = await import("./orchestrator.ts");
+  const { runs } = await import("./db.ts");
+  const { FX_STEER_DROPPED_STATUS } = await import("./fx-acp.ts");
+  const live: { runId: string; stream: string; data: string; id?: number }[] = [];
+  const unsubscribe = subscribe((e) => {
+    live.push({ runId: e.runId, stream: e.stream, data: e.data, ...(e.id !== undefined ? { id: e.id } : {}) });
+  });
+  try {
+    const { taskId, firstRunId } = await startSteerTask("fx steer line order", "turn one __agetor_fake_fx_steer__:dropped");
+    await settle(30);
+    expect((await sendInput(firstRunId, "steer that gets dropped")).delivered).toBe(true);
+    await waitFor(() => runs.listForTask(taskId).length === 2, 5000);
+    await waitFor(() => runs.listForTask(taskId).every((r) => r.status !== "running"), 5000);
+
+    // The line is written only once the task is checked (a database read), yet
+    // it holds the slot the driver dropped the steer at: before the turn's own
+    // "turn complete" line, which the driver sent after it.
+    const stored = runs.events(firstRunId).filter((e) => e.stream === "status").map((e) => e.data);
+    const droppedAt = stored.indexOf(FX_STEER_DROPPED_STATUS);
+    const completeAt = stored.indexOf("turn complete");
+    expect(droppedAt).toBeGreaterThanOrEqual(0);
+    expect(completeAt).toBeGreaterThan(droppedAt);
+
+    // Live frames of the run left in the same order, each with its stored id,
+    // ids strictly increasing (what a resumed stream relies on).
+    const sent = live.filter((e) => e.runId === firstRunId && e.id !== undefined);
+    const sentIds = sent.map((e) => e.id!);
+    expect(sentIds).toEqual([...sentIds].sort((a, b) => a - b));
+    expect(new Set(sentIds).size).toBe(sentIds.length);
+    const liveStatus = sent.filter((e) => e.stream === "status").map((e) => e.data);
+    expect(liveStatus.indexOf("turn complete")).toBeGreaterThan(liveStatus.indexOf(FX_STEER_DROPPED_STATUS));
+    expect(liveStatus.indexOf(FX_STEER_DROPPED_STATUS)).toBeGreaterThanOrEqual(0);
+  } finally {
+    unsubscribe();
+    delete process.env.AGETOR_FAKE_FX_STEER_HOLD_MS;
+  }
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx steer dropped after a later follow-up queued: the dropped steer still runs first, in send order", async () => {
   process.env.AGETOR_FAKE_FX_STEER_HOLD_MS = "200";
   try {
     const { sendInput } = await import("./orchestrator.ts");
@@ -561,16 +609,20 @@ test("fx steer dropped after a later follow-up queued: the dropped steer still r
 
     const ordered = [...runs.listForTask(taskId)].sort((a, b) => a.startedAt - b.startedAt);
     const events = runs.eventsForTask(taskId);
-    // Run 2 sends the dropped steer (its bubble already sits on run 1, so it
-    // echoes none); run 3 sends the queued follow-up, which echoes as before.
-    expect(events.some((e) => e.runId === ordered[1]!.id && e.stream === "user")).toBe(false);
-    expect(events.some((e) => e.runId === ordered[2]!.id && e.stream === "user" && e.data.startsWith("queued second"))).toBe(true);
+    // Run 2 sends the dropped steer and run 3 the queued follow-up. Both bubbles
+    // already sit on run 1, where they were typed, so neither run echoes one.
+    expect(events.some((e) => e.runId !== ordered[0]!.id && e.runId !== firstRunId && e.stream === "user")).toBe(false);
+    for (const text of ["steered first", "queued second"]) {
+      expect(userEvents(taskId, runs, text).map((e) => e.runId)).toEqual([firstRunId]);
+    }
+    expect(await deliveringRun(taskId, "steered first")).toBe(ordered[1]!.id);
+    expect(await deliveringRun(taskId, "queued second")).toBe(ordered[2]!.id);
   } finally {
     delete process.env.AGETOR_FAKE_FX_STEER_HOLD_MS;
   }
 });
 
-test("fx: a follow-up sent while an earlier one is queued queues behind it instead of steering past it", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx: a follow-up sent while an earlier one is queued queues behind it instead of steering past it", async () => {
   process.env.AGETOR_FAKE_FX_STEER_HOLD_MS = "200";
   try {
     const { sendInput } = await import("./orchestrator.ts");
@@ -594,15 +646,18 @@ test("fx: a follow-up sent while an earlier one is queued queues behind it inste
     await waitFor(() => runs.listForTask(taskId).every((r) => r.status !== "running"), 8000);
 
     const ordered = [...runs.listForTask(taskId)].sort((a, b) => a.startedAt - b.startedAt);
-    const events = runs.eventsForTask(taskId);
-    expect(events.some((e) => e.runId === ordered[1]!.id && e.stream === "user" && e.data.startsWith("queued first"))).toBe(true);
-    expect(events.some((e) => e.runId === ordered[2]!.id && e.stream === "user" && e.data === "sent second")).toBe(true);
+    // Each bubble is written once, on the run it was typed on; the turns that
+    // send them (runs 2 and 3) write none. The launch order is the send order.
+    expect(userEvents(taskId, runs, "queued first").map((e) => e.runId)).toEqual([firstRunId]);
+    expect(userEvents(taskId, runs, "sent second").map((e) => e.runId)).toEqual([firstRunId]);
+    expect(await deliveringRun(taskId, "queued first")).toBe(ordered[1]!.id);
+    expect(await deliveringRun(taskId, "sent second")).toBe(ordered[2]!.id);
   } finally {
     delete process.env.AGETOR_FAKE_FX_STEER_HOLD_MS;
   }
 });
 
-test("fx steer dropped after the task moved to another fx harness: not re-queued, and no 'sending it as the next turn' line", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx steer dropped after the task moved to another fx harness: not re-queued, and no 'sending it as the next turn' line", async () => {
   process.env.AGETOR_FAKE_FX_STEER_HOLD_MS = "250";
   try {
     const { sendInput } = await import("./orchestrator.ts");
@@ -627,7 +682,7 @@ test("fx steer dropped after the task moved to another fx harness: not re-queued
   }
 });
 
-test("fx steer pending when the task is deleted: the dropped steer is not re-queued, so no turn spawns for the dying task", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx steer pending when the task is deleted: the dropped steer is not re-queued, so no turn spawns for the dying task", async () => {
   process.env.AGETOR_FAKE_FX_STEER_HOLD_MS = "5000";
   try {
     const { sendInput, deleteTask, __enqueueTeardownForTest } = await import("./orchestrator.ts");
@@ -663,7 +718,7 @@ test("fx steer pending when the task is deleted: the dropped steer is not re-que
   }
 });
 
-test("fx steer pending when the task is archived (stopRun): the dropped steer is not re-queued", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx steer pending when the task is archived (stopRun): the dropped steer is not re-queued", async () => {
   process.env.AGETOR_FAKE_FX_STEER_HOLD_MS = "5000";
   try {
     const { sendInput, archiveTask } = await import("./orchestrator.ts");
@@ -685,7 +740,7 @@ test("fx steer pending when the task is archived (stopRun): the dropped steer is
   }
 });
 
-test("fx steer pending when the user presses Stop: the dropped steer re-queues and runs as the next turn, still one bubble", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx steer pending when the user presses Stop: the dropped steer re-queues and runs as the next turn, still one bubble", async () => {
   process.env.AGETOR_FAKE_FX_STEER_HOLD_MS = "300";
   try {
     const { sendInput, cancelRun } = await import("./orchestrator.ts");
@@ -707,7 +762,7 @@ test("fx steer pending when the user presses Stop: the dropped steer re-queues a
   }
 });
 
-test("fx without a steer-capable agent: a busy follow-up still queues into a second run, with its bubble on both runs as before", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx without a steer-capable agent: a busy follow-up still queues into a second run, with one bubble on the run it was typed on", async () => {
   const { sendInput } = await import("./orchestrator.ts");
   const { runs } = await import("./db.ts");
   const { __getFakeDriver } = await import("./agents.ts");
@@ -720,12 +775,11 @@ test("fx without a steer-capable agent: a busy follow-up still queues into a sec
   expect(runs.listForTask(taskId).length).toBe(1);
 
   await waitFor(() => runs.listForTask(taskId).length === 2 && runs.listForTask(taskId).every((r) => r.status !== "running"), 5000);
-  const secondRun = runs.listForTask(taskId).find((r) => r.id !== firstRunId)!;
   const bubbles = userEvents(taskId, runs, "queued plain");
-  expect(bubbles.map((b) => b.runId).sort()).toEqual([firstRunId, secondRun.id].sort());
+  expect(bubbles.map((b) => b.runId)).toEqual([firstRunId]);
 });
 
-test("cancelRun (fx) mid-turn records the run cancelled and returns the task to ready", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("cancelRun (fx) mid-turn records the run cancelled and returns the task to ready", async () => {
   const { createTask, startTask, cancelRun } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
   harnesses.setEnabled("fx", true);
@@ -758,7 +812,7 @@ test("cancelRun (fx) mid-turn records the run cancelled and returns the task to 
   expect(tasks.get(taskId)?.column).toBe("ready");
 });
 
-test("deleteTask (fx) tears down without throwing and removes the task", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("deleteTask (fx) tears down without throwing and removes the task", async () => {
   const { createTask, startTask, deleteTask } = await import("./orchestrator.ts");
   const { tasks, harnesses } = await import("./db.ts");
   harnesses.setEnabled("fx", true);
@@ -784,7 +838,7 @@ test("deleteTask (fx) tears down without throwing and removes the task", async (
   expect(tasks.get(taskId)).toBeNull();
 });
 
-test("deleteTask (fx) mid-turn does not crash on late chunks", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("deleteTask (fx) mid-turn does not crash on late chunks", async () => {
   const { createTask, startTask, deleteTask } = await import("./orchestrator.ts");
   const { tasks, harnesses } = await import("./db.ts");
   harnesses.setEnabled("fx", true);
@@ -845,7 +899,7 @@ function baseTask(overrides: Partial<Task> = {}): Task {
   };
 }
 
-test("reconcileTaskSession drops the fx session and resets mode to the new kind's modes[0] when switching AWAY from fx", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileTaskSession drops the fx session and resets mode to the new kind's modes[0] when switching AWAY from fx", async () => {
   const { reconcileTaskSession } = await import("./orchestrator.ts");
   const { tasks, harnesses } = await import("./db.ts");
   const { AGENT_OPTIONS } = await import("../shared/types.ts");
@@ -876,7 +930,7 @@ test("reconcileTaskSession drops the fx session and resets mode to the new kind'
   expect(updated.fast).toBe(false);
 });
 
-test("reconcileTaskSession resets mode to fx's own modes[0] when switching INTO fx from another kind", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileTaskSession resets mode to fx's own modes[0] when switching INTO fx from another kind", async () => {
   const { reconcileTaskSession } = await import("./orchestrator.ts");
   const { tasks, harnesses } = await import("./db.ts");
   const { AGENT_OPTIONS } = await import("../shared/types.ts");
@@ -907,7 +961,7 @@ test("reconcileTaskSession resets mode to fx's own modes[0] when switching INTO 
   expect(updated.effort).toBeNull();
 });
 
-test("reconcileTaskSession preserves mode/model/effort on a same-kind fx alias swap", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileTaskSession preserves mode/model/effort on a same-kind fx alias swap", async () => {
   const { reconcileTaskSession } = await import("./orchestrator.ts");
   const { tasks, harnesses } = await import("./db.ts");
   harnesses.insert({ id: "fx-alt", kind: "fx", label: "fx alt" });
@@ -934,10 +988,9 @@ test("reconcileTaskSession preserves mode/model/effort on a same-kind fx alias s
   expect(updated.speed).toBe("fast");
 });
 
-test("reconcileOrphans has no reattach path for fx: a mid-boot running fx run always flips to orphaned, task back to ready", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("reconcileOrphans has no reattach path for fx: a mid-boot running fx run always flips to orphaned, task back to ready", async () => {
   const { db, tasks, runs, harnesses } = await import("./db.ts");
   const { reconcileOrphans } = await import("./orchestrator.ts");
-  const { sessionNameFor } = await import("./claude-tmux.ts");
   harnesses.setEnabled("fx", true);
 
   const taskId = `task-fx-orphan-${crypto.randomUUID()}`;
@@ -983,7 +1036,7 @@ test("reconcileOrphans has no reattach path for fx: a mid-boot running fx run al
     startedAt: now,
     endedAt: null,
     exitCode: null,
-    tmuxSession: sessionNameFor(taskId),
+    tmuxSession: `agetor-${taskId.slice(0, 12)}`, // a legacy row: the column outlives the terminal driver
     claudeSessionId: null,
     codexSessionId: null,
     cursorSessionId: null,
@@ -1008,7 +1061,7 @@ test("reconcileOrphans has no reattach path for fx: a mid-boot running fx run al
 /* ─── T11 additions: todo tracker, card × queue interplay, model-null
  * fallback, spawn-throw hardening ────────────────────────────────────── */
 
-test("fx: TaskCreate/TaskUpdate chunks persist tasks.todo_progress the same kind-agnostic way claude's do", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx: TaskCreate/TaskUpdate chunks persist tasks.todo_progress the same kind-agnostic way claude's do", async () => {
   const { createTask, startTask } = await import("./orchestrator.ts");
   const { tasks, harnesses } = await import("./db.ts");
   const { FAKE_CLAUDE_TODOS_PROMPT_MARKER } = await import("./agents.ts");
@@ -1038,7 +1091,7 @@ test("fx: TaskCreate/TaskUpdate chunks persist tasks.todo_progress the same kind
   expect(task?.todoProgress).toEqual({ completed: 0, total: 2 });
 });
 
-test("fx: a follow-up sent while an fx_permission card is open queues (no second run yet); answering the card resolves the turn and drainFxQueue then spawns the queued follow-up", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx: a follow-up sent while an fx_permission card is open queues (no second run yet); answering the card resolves the turn and drainFxQueue then spawns the queued follow-up", async () => {
   const { createTask, startTask, sendInput } = await import("./orchestrator.ts");
   const { runs, harnesses } = await import("./db.ts");
   const { FAKE_FX_PERMISSION_PROMPT_MARKER } = await import("./agents.ts");
@@ -1095,7 +1148,7 @@ test("fx: a follow-up sent while an fx_permission card is open queues (no second
   expect(list.every((r) => r.status !== "running")).toBe(true);
 });
 
-test("fx: yolo-mode never registers a card and completes with an auto-allowed status", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx: yolo-mode never registers a card and completes with an auto-allowed status", async () => {
   const { createTask, startTask } = await import("./orchestrator.ts");
   const { runs, harnesses } = await import("./db.ts");
   const { FAKE_FX_PERMISSION_PROMPT_MARKER } = await import("./agents.ts");
@@ -1133,7 +1186,7 @@ test("fx: yolo-mode never registers a card and completes with an auto-allowed st
   ).toBe(true);
 });
 
-test("model-null fallback regression (fx): task.model=null still resolves via DEFAULT_MODEL.fx at spawn time — no throw", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model-null fallback regression (fx): task.model=null still resolves via DEFAULT_MODEL.fx at spawn time — no throw", async () => {
   const { createTask, startTask } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
   harnesses.setEnabled("fx", true);
@@ -1161,7 +1214,7 @@ test("model-null fallback regression (fx): task.model=null still resolves via DE
   expect(list[0]?.status).toBe("succeeded");
 });
 
-test("model-null fallback regression (claude-code): task.model=null still resolves via DEFAULT_MODEL['claude-code'] at spawn time — no throw", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("model-null fallback regression (claude-code): task.model=null still resolves via DEFAULT_MODEL['claude-code'] at spawn time — no throw", async () => {
   const { createTask, startTask } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
   harnesses.setEnabled("claude-code", true);
@@ -1198,7 +1251,7 @@ test("model-null fallback regression (claude-code): task.model=null still resolv
 // from a test without touching any real CLI. That throw propagates through
 // `spawnAgent` into `spawnAgentOrFail`'s catch, which is exactly the path
 // this test pins.
-test("spawn-throw hardening (gemini): an oversized prompt hits spawnAgentOrFail's catch — startTask returns {error}, the run row is failed, the task is back in ready with runId null", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("spawn-throw hardening (gemini): an oversized prompt hits spawnAgentOrFail's catch — startTask returns {error}, the run row is failed, the task is back in ready with runId null", async () => {
   const { createTask, startTask } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
   const { GEMINI_PROMPT_ARGV_MAX_BYTES } = await import("./agents.ts");
@@ -1261,12 +1314,12 @@ async function waitForRunSettled(runId: string, timeoutMs = 5000) {
   }
 }
 
-test("AGENT_OPTIONS.fx.modes[0] is 'yolo' (Full access) — the fix-fx-harness-rate-limit mode reorder", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("AGENT_OPTIONS.fx.modes[0] is 'yolo' (Full access) — the fix-fx-harness-rate-limit mode reorder", async () => {
   const { AGENT_OPTIONS } = await import("../shared/types.ts");
   expect(AGENT_OPTIONS.fx.modes[0]?.id).toBe("yolo");
 });
 
-test("resumeFxRecovery: storm → paused → resume happy path — the resumed run carries the same fx session, its transcript shows the recovered turn with no user bubble, and a second resume after that is gated (latest run succeeded)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resumeFxRecovery: storm → paused → resume happy path — the resumed run carries the same fx session, its transcript shows the recovered turn with no user bubble, and a second resume after that is gated (latest run succeeded)", async () => {
   const { createTask, startTask, resumeFxRecovery } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
   const { FAKE_FX_RECOVERY_PROMPT_MARKER } = await import("./agents.ts");
@@ -1355,7 +1408,7 @@ test("resumeFxRecovery: storm → paused → resume happy path — the resumed r
   }
 });
 
-test("resumeFxRecovery: unknown task id → {ok:false, status:404}", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resumeFxRecovery: unknown task id → {ok:false, status:404}", async () => {
   const { resumeFxRecovery } = await import("./orchestrator.ts");
   const result = await resumeFxRecovery("does-not-exist-task-id");
   expect(result.ok).toBe(false);
@@ -1365,7 +1418,7 @@ test("resumeFxRecovery: unknown task id → {ok:false, status:404}", async () =>
   }
 });
 
-test("resumeFxRecovery: a non-fx (claude-code) task → 400 'only fx tasks can resume a paused response'", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resumeFxRecovery: a non-fx (claude-code) task → 400 'only fx tasks can resume a paused response'", async () => {
   const { createTask, resumeFxRecovery } = await import("./orchestrator.ts");
   const { harnesses } = await import("./db.ts");
   harnesses.setEnabled("claude-code", true);
@@ -1388,7 +1441,7 @@ test("resumeFxRecovery: a non-fx (claude-code) task → 400 'only fx tasks can r
   }
 });
 
-test("resumeFxRecovery: an archived fx task → 400 'task is archived'", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resumeFxRecovery: an archived fx task → 400 'task is archived'", async () => {
   const { createTask, archiveTask, resumeFxRecovery } = await import("./orchestrator.ts");
   const { harnesses } = await import("./db.ts");
   harnesses.setEnabled("fx", true);
@@ -1415,7 +1468,7 @@ test("resumeFxRecovery: an archived fx task → 400 'task is archived'", async (
   }
 });
 
-test("resumeFxRecovery: an fx task whose latest run succeeded → 400 'no paused fx response to resume'", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resumeFxRecovery: an fx task whose latest run succeeded → 400 'no paused fx response to resume'", async () => {
   const { createTask, startTask, resumeFxRecovery } = await import("./orchestrator.ts");
   const { harnesses } = await import("./db.ts");
   harnesses.setEnabled("fx", true);
@@ -1445,10 +1498,9 @@ test("resumeFxRecovery: an fx task whose latest run succeeded → 400 'no paused
   }
 });
 
-test("resumeFxRecovery: an fx task with a failed run but no recovery sentinel → 400 'no paused fx response to resume'", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resumeFxRecovery: an fx task with a failed run but no recovery sentinel → 400 'no paused fx response to resume'", async () => {
   const { resumeFxRecovery } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
-  const { sessionNameFor } = await import("./claude-tmux.ts");
   harnesses.setEnabled("fx", true);
 
   const taskId = `task-fx-plain-fail-${crypto.randomUUID()}`;
@@ -1469,7 +1521,7 @@ test("resumeFxRecovery: an fx task with a failed run but no recovery sentinel �
     startedAt: now,
     endedAt: now,
     exitCode: 1,
-    tmuxSession: sessionNameFor(taskId),
+    tmuxSession: `agetor-${taskId.slice(0, 12)}`, // a legacy row: the column outlives the terminal driver
     claudeSessionId: null,
     codexSessionId: null,
     cursorSessionId: null,
@@ -1485,7 +1537,7 @@ test("resumeFxRecovery: an fx task with a failed run but no recovery sentinel �
   }
 });
 
-test("resumeFxRecovery: a turn already in flight for the task → 409", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("resumeFxRecovery: a turn already in flight for the task → 409", async () => {
   const { createTask, startTask, resumeFxRecovery } = await import("./orchestrator.ts");
   const { harnesses } = await import("./db.ts");
   const { FAKE_FX_RECOVERY_PROMPT_MARKER } = await import("./agents.ts");
@@ -1525,11 +1577,11 @@ test("resumeFxRecovery: a turn already in flight for the task → 409", async ()
   // since this test doesn't otherwise touch the auto-resume engine at all.
   await waitForRunSettled(runId, 5000);
   const { cancelFxAutoResume, __testing } = await import("./orchestrator.ts");
-  cancelFxAutoResume(taskId, "cancelled");
+  await cancelFxAutoResume(taskId, "cancelled");
   expect(__testing.pendingFxAutoResume(taskId)).toBe(false);
 });
 
-test("spawnFxRun refactor equivalence: an ordinary sendInput follow-up still echoes the user bubble, logs the 'resuming fx session …' status line, and carries fxSessionId forward — guards the spawnFxTurnNow → spawnFxRun refactor", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("spawnFxRun refactor equivalence: an ordinary sendInput follow-up still echoes the user bubble, logs the 'resuming fx session …' status line, and carries fxSessionId forward — guards the spawnFxTurnNow → spawnFxRun refactor", async () => {
   const { createTask, startTask, sendInput } = await import("./orchestrator.ts");
   const { runs, harnesses } = await import("./db.ts");
   harnesses.setEnabled("fx", true);
@@ -1608,10 +1660,9 @@ test("spawnFxRun refactor equivalence: an ordinary sendInput follow-up still ech
  * two-line, directly-readable branch exercising the exact same shape the
  * missing-harness test below proves `spawnFxRun` produces. */
 
-test("spawnFxRun (Phase 8 review #10): missing-harness branch returns { spawned: false, error } instead of a bare truthy runId for a run that never started", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("spawnFxRun (Phase 8 review #10): missing-harness branch returns { spawned: false, error } instead of a bare truthy runId for a run that never started", async () => {
   const { __testing } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
-  const { sessionNameFor } = await import("./claude-tmux.ts");
 
   const taskId = `task-fx-missing-harness-${crypto.randomUUID()}`;
   const now = Date.now();
@@ -1640,7 +1691,7 @@ test("spawnFxRun (Phase 8 review #10): missing-harness branch returns { spawned:
   // row's own status.
   const run = runs.get(result.runId);
   expect(run?.status).toBe("failed");
-  expect(run?.tmuxSession).toBe(sessionNameFor(taskId));
+  expect(run?.tmuxSession).toBeNull();
 
   // The task bounced back to `ready` with no active run, same recovery path
   // as every other spawnFxRun failure branch (and as `startTask`'s own
@@ -1650,7 +1701,7 @@ test("spawnFxRun (Phase 8 review #10): missing-harness branch returns { spawned:
   expect(updated?.runId).toBeNull();
 });
 
-test("spawnFxRun (Phase 8 review #10): the ordinary spawn path still returns { spawned: true } (guards the string → object return-shape refactor for every caller)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("spawnFxRun (Phase 8 review #10): the ordinary spawn path still returns { spawned: true } (guards the string → object return-shape refactor for every caller)", async () => {
   const { createTask, startTask } = await import("./orchestrator.ts");
   const { __testing } = await import("./orchestrator.ts");
   const { tasks, harnesses } = await import("./db.ts");
@@ -1696,7 +1747,7 @@ test("spawnFxRun (Phase 8 review #10): the ordinary spawn path still returns { s
  * by "reconcileTaskSession resets mode to fx's own modes[0] when switching
  * INTO fx from another kind" — not duplicated here. */
 
-test("fx auto-resume: storm → paused (scheduled, attempt 1/3) → timer fires → resumes → recovers, row clears", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx auto-resume: storm → paused (scheduled, attempt 1/3) → timer fires → resumes → recovers, row clears", async () => {
   const { createTask, startTask, subscribeGlobal, __testing } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
   const { FAKE_FX_RECOVERY_PROMPT_MARKER } = await import("./agents.ts");
@@ -1775,7 +1826,7 @@ test("fx auto-resume: storm → paused (scheduled, attempt 1/3) → timer fires 
   }
 }, 10000);
 
-test("fx auto-resume: cap — a repause chain reaches FX_AUTO_RESUME_MAX and stops with autoResumeStopped:'exhausted'; a manual resume afterward still works", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx auto-resume: cap — a repause chain reaches FX_AUTO_RESUME_MAX and stops with autoResumeStopped:'exhausted'; a manual resume afterward still works", async () => {
   const { createTask, startTask, resumeFxRecovery, subscribeGlobal, __testing } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
   const { FAKE_FX_RECOVERY_PROMPT_MARKER } = await import("./agents.ts");
@@ -1859,7 +1910,7 @@ test("fx auto-resume: cap — a repause chain reaches FX_AUTO_RESUME_MAX and sto
   }
 }, 25000);
 
-test("fx auto-resume: cancelFxAutoResume cancels a pending schedule (status line, event, row kept but schedule cleared); a second call is a no-op", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx auto-resume: cancelFxAutoResume cancels a pending schedule (status line, event, row kept but schedule cleared); a second call is a no-op", async () => {
   const { createTask, startTask, cancelFxAutoResume, subscribeGlobal, __testing } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
   const { FAKE_FX_RECOVERY_PROMPT_MARKER } = await import("./agents.ts");
@@ -1886,7 +1937,7 @@ test("fx auto-resume: cancelFxAutoResume cancels a pending schedule (status line
     await waitForRunSettled(runId, 5000);
     expect(__testing.pendingFxAutoResume(taskId)).toBe(true);
 
-    const cancelled = cancelFxAutoResume(taskId, "cancelled");
+    const cancelled = await cancelFxAutoResume(taskId, "cancelled");
     expect(cancelled).toBe(true);
 
     const rec = tasks.get(taskId)?.fxRecovery;
@@ -1902,13 +1953,13 @@ test("fx auto-resume: cancelFxAutoResume cancels a pending schedule (status line
     ).toBe(true);
 
     // A second call has nothing left to cancel.
-    expect(cancelFxAutoResume(taskId, "cancelled")).toBe(false);
+    expect(await cancelFxAutoResume(taskId, "cancelled")).toBe(false);
   } finally {
     unsub();
   }
 }, 8000);
 
-test("fx auto-resume: cancelRun (Stop) on a paused task with no active run cancels the pending auto-resume timer instead of failing", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx auto-resume: cancelRun (Stop) on a paused task with no active run cancels the pending auto-resume timer instead of failing", async () => {
   const { createTask, startTask, cancelRun, __testing } = await import("./orchestrator.ts");
   const { tasks, harnesses } = await import("./db.ts");
   const { FAKE_FX_RECOVERY_PROMPT_MARKER } = await import("./agents.ts");
@@ -1941,7 +1992,7 @@ test("fx auto-resume: cancelRun (Stop) on a paused task with no active run cance
   expect(tasks.get(taskId)?.fxRecovery?.autoResumeStopped).toBe("cancelled");
 }, 8000);
 
-test("fx auto-resume: an ordinary sendInput follow-up while a schedule is pending cancels the timer and clears the row once the new turn spawns", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx auto-resume: an ordinary sendInput follow-up while a schedule is pending cancels the timer and clears the row once the new turn spawns", async () => {
   const { createTask, startTask, sendInput, __testing } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
   const { FAKE_FX_RECOVERY_PROMPT_MARKER } = await import("./agents.ts");
@@ -1979,7 +2030,7 @@ test("fx auto-resume: an ordinary sendInput follow-up while a schedule is pendin
   expect(tasks.get(taskId)?.fxRecovery).toBeNull();
 }, 8000);
 
-test("fx auto-resume: a manual resumeFxRecovery while a schedule is pending cancels the timer first, and the resumed run's opening status uses the manual (not 'auto-resuming') wording", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx auto-resume: a manual resumeFxRecovery while a schedule is pending cancels the timer first, and the resumed run's opening status uses the manual (not 'auto-resuming') wording", async () => {
   const { createTask, startTask, resumeFxRecovery, __testing } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
   const { FAKE_FX_RECOVERY_PROMPT_MARKER } = await import("./agents.ts");
@@ -2023,7 +2074,7 @@ test("fx auto-resume: a manual resumeFxRecovery while a schedule is pending canc
   expect(tasks.get(taskId)?.fxRecovery).toBeNull();
 }, 8000);
 
-test("fx auto-resume: the fxAutoResume preference off marks the pause autoResumeStopped:'disabled' with no timer scheduled", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx auto-resume: the fxAutoResume preference off marks the pause autoResumeStopped:'disabled' with no timer scheduled", async () => {
   const { createTask, startTask, subscribeGlobal, __testing } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses, preferences } = await import("./db.ts");
   const { FAKE_FX_RECOVERY_PROMPT_MARKER } = await import("./agents.ts");
@@ -2070,7 +2121,7 @@ test("fx auto-resume: the fxAutoResume preference off marks the pause autoResume
   }
 }, 8000);
 
-test("fx auto-resume: two synchronous resumeFxRecovery calls on the same paused task → exactly one ok:true, the other {status:409}", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx auto-resume: two synchronous resumeFxRecovery calls on the same paused task → exactly one ok:true, the other {status:409}", async () => {
   const { createTask, startTask, resumeFxRecovery, __testing } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
   const { FAKE_FX_RECOVERY_PROMPT_MARKER } = await import("./agents.ts");
@@ -2115,7 +2166,7 @@ test("fx auto-resume: two synchronous resumeFxRecovery calls on the same paused 
   expect(tasks.get(taskId)?.fxRecovery).toBeNull();
 }, 8000);
 
-test("rearmFxAutoResumes: re-arms a past-due persisted schedule (fires after a real, staggered timer), and clears a stale row whose runId no longer names the task's latest resumable pause", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("rearmFxAutoResumes: re-arms a past-due persisted schedule (fires after a real, staggered timer), and clears a stale row whose runId no longer names the task's latest resumable pause", async () => {
   const { createTask, startTask, rearmFxAutoResumes, cancelFxAutoResume, __testing } = await import("./orchestrator.ts");
   const { tasks, runs, harnesses } = await import("./db.ts");
   const { FAKE_FX_RECOVERY_PROMPT_MARKER } = await import("./agents.ts");
@@ -2154,7 +2205,7 @@ test("rearmFxAutoResumes: re-arms a past-due persisted schedule (fires after a r
   // CURRENT latest resumable pause. Cancel the real schedule the storm just
   // armed, then hand-craft a stale, past-due one in its place.
   const stale = await pausedTask("fx rearm stale");
-  cancelFxAutoResume(stale.taskId, "cancelled");
+  await cancelFxAutoResume(stale.taskId, "cancelled");
   const staleRec = tasks.get(stale.taskId)?.fxRecovery;
   if (!staleRec) throw new Error("expected a paused fxRecovery row");
   tasks.setFxRecovery(stale.taskId, {
@@ -2172,7 +2223,7 @@ test("rearmFxAutoResumes: re-arms a past-due persisted schedule (fires after a r
   // Scenario (a): a valid past-due schedule for a genuinely-still-paused
   // task — rearm must re-arm it (short, staggered), not fire it inline.
   const valid = await pausedTask("fx rearm past-due");
-  cancelFxAutoResume(valid.taskId, "cancelled");
+  await cancelFxAutoResume(valid.taskId, "cancelled");
   const validRec = tasks.get(valid.taskId)?.fxRecovery;
   if (!validRec) throw new Error("expected a paused fxRecovery row");
   tasks.setFxRecovery(valid.taskId, {
@@ -2198,7 +2249,7 @@ test("rearmFxAutoResumes: re-arms a past-due persisted schedule (fires after a r
 /* ── Phase 8 code-review fixes (docs/plans/fx-recovery-follow-ups.md, wave
  * 2 review) ────────────────────────────────────────────────────────────── */
 
-test("startTask (fx): a stored null mode's opening status breadcrumb reports the resolved default (mode=yolo), not the literal string 'auto' (Phase 8 review #3)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("startTask (fx): a stored null mode's opening status breadcrumb reports the resolved default (mode=yolo), not the literal string 'auto' (Phase 8 review #3)", async () => {
   const { createTask, startTask, subscribe } = await import("./orchestrator.ts");
   const { harnesses } = await import("./db.ts");
   harnesses.setEnabled("fx", true);
@@ -2240,7 +2291,7 @@ test("startTask (fx): a stored null mode's opening status breadcrumb reports the
   expect(startedLine).not.toContain("mode=auto");
 }, 8000);
 
-test("startTask (fx): a pre-flight failure leaves a paused fxRecovery row untouched; only a start that reaches the run-row insert clears it (Phase 8 review #2)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("startTask (fx): a pre-flight failure leaves a paused fxRecovery row untouched; only a start that reaches the run-row insert clears it (Phase 8 review #2)", async () => {
   const { createTask, startTask, cancelFxAutoResume } = await import("./orchestrator.ts");
   const { tasks, harnesses } = await import("./db.ts");
   const { FAKE_FX_RECOVERY_PROMPT_MARKER } = await import("./agents.ts");
@@ -2266,7 +2317,7 @@ test("startTask (fx): a pre-flight failure leaves a paused fxRecovery row untouc
   // Cancel the pending auto-resume timer first — this assertion is about the
   // PERSISTED row surviving a pre-flight failure, not about a still-armed
   // timer surviving (that's covered by the other auto-resume tests above).
-  cancelFxAutoResume(taskId, "cancelled");
+  await cancelFxAutoResume(taskId, "cancelled");
   const pausedRec = tasks.get(taskId)?.fxRecovery;
   expect(pausedRec?.state).toBe("paused");
 
@@ -2301,7 +2352,7 @@ test("startTask (fx): a pre-flight failure leaves a paused fxRecovery row untouc
   await waitForRunSettled(secondRunId, 5000);
 }, 15000);
 
-test("noteFxRunSettled clears a stale paused row via clearFxRecovery — cancels a still-armed in-memory auto-resume timer, not just the DB row (Phase 8 review #5)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("noteFxRunSettled clears a stale paused row via clearFxRecovery — cancels a still-armed in-memory auto-resume timer, not just the DB row (Phase 8 review #5)", async () => {
   const { createTask, startTask, __testing } = await import("./orchestrator.ts");
   const { tasks, harnesses } = await import("./db.ts");
   const { FAKE_FX_RECOVERY_PROMPT_MARKER } = await import("./agents.ts");
@@ -2339,7 +2390,7 @@ test("noteFxRunSettled clears a stale paused row via clearFxRecovery — cancels
   // the timer before its own run can reach this hook, so driving
   // `noteFxRunSettled` directly is the only deterministic way to exercise
   // this exact precondition.
-  __testing.noteFxRunSettled(pausedTask, "unrelated-run-id", "succeeded");
+  await __testing.noteFxRunSettled(pausedTask, "unrelated-run-id", "succeeded");
 
   // Before the fix, this branch called `tasks.setFxRecovery(taskId, null)`
   // directly — clearing the DB row but leaving the in-memory timer armed, so
@@ -2350,7 +2401,7 @@ test("noteFxRunSettled clears a stale paused row via clearFxRecovery — cancels
   expect(__testing.pendingFxAutoResume(taskId)).toBe(false);
 }, 8000);
 
-test("fireFxAutoResume: when resumeFxRecovery itself rejects the auto-resume attempt, the row is persisted with autoResumeStopped:'failed' — not 'cancelled', which is reserved for an explicit user/Stop cancel (Phase 8 review #1)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fireFxAutoResume: when resumeFxRecovery itself rejects the auto-resume attempt, the row is persisted with autoResumeStopped:'failed' — not 'cancelled', which is reserved for an explicit user/Stop cancel (Phase 8 review #1)", async () => {
   const { createTask, startTask, __testing } = await import("./orchestrator.ts");
   const { db, tasks, runs, harnesses } = await import("./db.ts");
   const { FAKE_FX_RECOVERY_PROMPT_MARKER } = await import("./agents.ts");
@@ -2468,8 +2519,8 @@ async function pauseFxTask(title: string): Promise<{ taskId: string; runId: stri
   return { taskId: created.task.id, runId };
 }
 
-describe("fx 0.0.15+: no Resume, no auto-resume", () => {
-  test("a manual Resume is refused with the upgrade text, mints no run, and drops the pause and its timer", async () => {
+describe.skipIf(AGETOR_WINDOWS_SKIP)("fx 0.0.15+: no Resume, no auto-resume", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a manual Resume is refused with the upgrade text, mints no run, and drops the pause and its timer", async () => {
     const { resumeFxRecovery, __testing } = await import("./orchestrator.ts");
     const { tasks, runs } = await import("./db.ts");
     const { FX_RESUME_UNSUPPORTED_TEXT } = await import("../shared/fx-recovery.ts");
@@ -2491,7 +2542,7 @@ describe("fx 0.0.15+: no Resume, no auto-resume", () => {
     expect(runs.countForTask(taskId)).toBe(1);
   }, 10_000);
 
-  test("the boot sweep clears a scheduled pause and says why on the paused run", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("the boot sweep clears a scheduled pause and says why on the paused run", async () => {
     const { rearmFxAutoResumes, stopFxAutoResumeTimers } = await import("./orchestrator.ts");
     const { tasks, runs } = await import("./db.ts");
     const { FX_RESUME_UNSUPPORTED_TEXT } = await import("../shared/fx-recovery.ts");
@@ -2511,7 +2562,7 @@ describe("fx 0.0.15+: no Resume, no auto-resume", () => {
     expect(events.some((e) => e.stream === "status" && e.data === `auto-resume cancelled — ${FX_RESUME_UNSUPPORTED_TEXT}`)).toBe(true);
   }, 10_000);
 
-  test("a pause that settles on 0.0.15 records nothing and posts the upgrade text instead of a schedule", async () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a pause that settles on 0.0.15 records nothing and posts the upgrade text instead of a schedule", async () => {
     const { __testing } = await import("./orchestrator.ts");
     const { tasks, runs } = await import("./db.ts");
     const { FX_RESUME_UNSUPPORTED_TEXT } = await import("../shared/fx-recovery.ts");
@@ -2533,7 +2584,7 @@ describe("fx 0.0.15+: no Resume, no auto-resume", () => {
   }, 10_000);
 });
 
-test("fx 0.0.15+ gate: a version probe that throws reads as unknown — the boot sweep keeps the scheduled pause instead of rejecting", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("fx 0.0.15+ gate: a version probe that throws reads as unknown — the boot sweep keeps the scheduled pause instead of rejecting", async () => {
   const { rearmFxAutoResumes, stopFxAutoResumeTimers, __testing } = await import("./orchestrator.ts");
   const { tasks } = await import("./db.ts");
   const { taskId } = await pauseFxTask("fx version probe throws");

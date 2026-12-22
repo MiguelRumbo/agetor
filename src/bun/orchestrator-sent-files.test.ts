@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterAll } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,10 +14,9 @@ import { rmTestDataDir } from "./test-data-dir.ts";
 // ./db.ts or ./orchestrator.ts (same convention as orchestrator-claude-plan.test.ts).
 const DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-sent-files-"));
 process.env.AGETOR_DATA_DIR = DATA_DIR;
-// Drive claude through the in-process fake (no tmux, no real CLI).
+// Drive claude through the in-process fake (no real CLI).
 process.env.AGETOR_CLAUDE_DRIVER = "fake";
 process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
-process.env.AGETOR_TMUX_BIN = "/bin/echo"; // tmux probe in agent-status passes
 process.env.AGETOR_CLAUDE_ARGS = "";
 // Unique port, distinct from every other *.test.ts file's AGETOR_API_PORT —
 // no test here makes an HTTP call, but starting the API server mirrors the
@@ -28,14 +32,14 @@ let tasks: typeof import("./db.ts").tasks;
 let db: typeof import("./db.ts").db;
 let runs: typeof import("./db.ts").runs;
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   ({ createTask, startTask, __dispatchChunkForTest, subscribeGlobal } = await import("./orchestrator.ts"));
   ({ tasks, db, runs } = await import("./db.ts"));
   const { startApiServer } = await import("./server.ts");
   server = startApiServer() as unknown as { stop: () => void };
 });
 
-afterAll(() => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
   server?.stop?.();
   rmTestDataDir(DATA_DIR);
 });
@@ -93,7 +97,7 @@ function toolResult(
   isError = false,
   attachments?: FakeAttachment[],
 ): string {
-  // Mirrors claude-tmux.ts's exact emission: `attachments` is present only
+  // Mirrors claude-session-tailer.ts's exact emission: `attachments` is present only
   // when non-empty — `JSON.stringify` drops the `undefined` key entirely, so
   // an unrelated tool's tool_result (no attachments field at all) round-trips
   // byte-identically through this helper too.
@@ -115,13 +119,13 @@ function collectFilesSentEvents(): { events: GlobalEvent[]; stop: () => void } {
 
 // --- Sent-files detection: delivered pair ----------------------------------
 
-test("a delivered SendUserFile tool_use/tool_result pair persists sentFiles sourced from attachments (relative path resolved under the task's workdir) and fires one files-sent event", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a delivered SendUserFile tool_use/tool_result pair persists sentFiles sourced from attachments (relative path resolved under the task's workdir) and fires one files-sent event", async () => {
   const { id, workdir } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
   const { events, stop } = collectFilesSentEvents();
   const before = tasks.get(id)!;
 
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
@@ -135,7 +139,7 @@ test("a delivered SendUserFile tool_use/tool_result pair persists sentFiles sour
   // Both requested files have a matching attachment here (an attachment can
   // itself carry a relative path — entries are sourced from attachments, so
   // this also exercises relative-path resolution on that source).
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
@@ -183,19 +187,19 @@ test("a delivered SendUserFile tool_use/tool_result pair persists sentFiles sour
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("attachments are the authoritative delivered set: a request for 2 files whose attachments only confirm 1 persists 1 entry, count 1", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("attachments are the authoritative delivered set: a request for 2 files whose attachments only confirm 1 persists 1 entry, count 1", async () => {
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
   const { events, stop } = collectFilesSentEvents();
 
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
     "tool_use",
     toolUse("toolu_s1", "SendUserFile", { files: ["/abs/a.png", "/abs/b.md"], caption: null, status: null }),
   );
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
@@ -222,24 +226,24 @@ test("attachments are the authoritative delivered set: a request for 2 files who
 
 // --- Fix 1: a declined/interrupted (non-error) result is not delivered ------
 
-test("a non-error 'Declined' SendUserFile result (claude-tmux.ts's interrupt rewrite) persists nothing and fires no files-sent event", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a non-error 'Declined' SendUserFile result (the transcript's interrupt rewrite) persists nothing and fires no files-sent event", async () => {
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
   const { events, stop } = collectFilesSentEvents();
 
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
     "tool_use",
     toolUse("toolu_s1", "SendUserFile", { files: ["/abs/a.png"], caption: null, status: null }),
   );
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
     "tool_result",
-    // isError: false — claude-tmux.ts rewrites an interrupted/declined
+    // isError: false — claude-session-tailer.ts rewrites an interrupted/declined
     // SendUserFile tool_result to a non-error result with exactly this text.
     toolResult("toolu_s1", "Declined — Claude is waiting for your direction.", false),
   );
@@ -252,20 +256,20 @@ test("a non-error 'Declined' SendUserFile result (claude-tmux.ts's interrupt rew
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("dispatching the same delivered pair a second time is idempotent — no duplicate sentFiles rows, though the event fires again", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("dispatching the same delivered pair a second time is idempotent — no duplicate sentFiles rows, though the event fires again", async () => {
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
   const { events, stop } = collectFilesSentEvents();
 
-  const dispatchOnce = () => {
-    __dispatchChunkForTest(
+  const dispatchOnce = async () => {
+    await __dispatchChunkForTest(
       runId,
       id,
       "claude-code",
       "tool_use",
       toolUse("toolu_s1", "SendUserFile", { files: ["/abs/a.png"], caption: null, status: "normal" }),
     );
-    __dispatchChunkForTest(
+    await __dispatchChunkForTest(
       runId,
       id,
       "claude-code",
@@ -274,10 +278,10 @@ test("dispatching the same delivered pair a second time is idempotent — no dup
     );
   };
 
-  dispatchOnce();
+  await dispatchOnce();
   expect(tasks.get(id)!.sentFiles?.length).toBe(1);
 
-  dispatchOnce();
+  await dispatchOnce();
   stop();
 
   expect(tasks.get(id)!.sentFiles?.length).toBe(1);
@@ -289,19 +293,19 @@ test("dispatching the same delivered pair a second time is idempotent — no dup
 
 // --- Errored result: nothing persisted, nothing fired -----------------------
 
-test("an errored SendUserFile result persists nothing and fires no files-sent event", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("an errored SendUserFile result persists nothing and fires no files-sent event", async () => {
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
   const { events, stop } = collectFilesSentEvents();
 
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
     "tool_use",
     toolUse("toolu_s1", "SendUserFile", { files: ["/tmp/some-dir"], caption: null, status: null }),
   );
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
@@ -323,7 +327,7 @@ test("an errored SendUserFile result persists nothing and fires no files-sent ev
 
 // --- Map-miss fallback: runs.findToolUseEvent -------------------------------
 
-test("map-miss fallback: a tool_use appended straight to the DB (bypassing the handler entirely) still resolves via runs.findToolUseEvent when only its tool_result is dispatched", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("map-miss fallback: a tool_use appended straight to the DB (bypassing the handler entirely) still resolves via runs.findToolUseEvent when only its tool_result is dispatched", async () => {
   const { id, workdir } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
 
@@ -337,7 +341,7 @@ test("map-miss fallback: a tool_use appended straight to the DB (bypassing the h
   );
 
   const { events, stop } = collectFilesSentEvents();
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
@@ -356,12 +360,12 @@ test("map-miss fallback: a tool_use appended straight to the DB (bypassing the h
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("a tool_result whose text merely resembles a delivery confirmation, with no matching tool_use anywhere, is a no-op", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a tool_result whose text merely resembles a delivery confirmation, with no matching tool_use anywhere, is a no-op", async () => {
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
   const { events, stop } = collectFilesSentEvents();
 
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "claude-code",
@@ -379,7 +383,7 @@ test("a tool_result whose text merely resembles a delivery confirmation, with no
 
 // --- Runs for every agent kind, not just claude-code ------------------------
 
-test("sent-files detection is not gated on agent kind — a non-claude chunk shape still resolves", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("sent-files detection is not gated on agent kind — a non-claude chunk shape still resolves", async () => {
   // Uses a claude-kind task purely as a convenient way to get a real run row
   // (the fake driver requires it, same trick orchestrator-claude-plan.test.ts
   // uses for its todo-progress kind-agnostic test), but dispatches the chunk
@@ -389,14 +393,14 @@ test("sent-files detection is not gated on agent kind — a non-claude chunk sha
   const runId = await startAndGetRunId(id);
   const { events, stop } = collectFilesSentEvents();
 
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "fx",
     "tool_use",
     toolUse("call1:sent-files", "SendUserFile", { files: ["/abs/from-fx.png"], caption: null, status: "normal" }),
   );
-  __dispatchChunkForTest(
+  await __dispatchChunkForTest(
     runId,
     id,
     "fx",
@@ -418,11 +422,11 @@ test("sent-files detection is not gated on agent kind — a non-claude chunk sha
 
 // --- An unrelated chunk never touches sentFiles -----------------------------
 
-test("an unrelated tool_use (no SendUserFile marker) does not touch sentFiles", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("an unrelated tool_use (no SendUserFile marker) does not touch sentFiles", async () => {
   const { id } = await newClaudeTask();
   const runId = await startAndGetRunId(id);
 
-  __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_1", "Read", { file_path: "/tmp/x" }));
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_1", "Read", { file_path: "/tmp/x" }));
   expect(tasks.get(id)!.sentFiles).toBeNull();
 
   await settle();

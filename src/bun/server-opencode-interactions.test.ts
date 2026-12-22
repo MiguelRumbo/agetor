@@ -210,6 +210,23 @@ test("opencode ask: labels, ids and typed text map to the answer record", async 
   await expect(b.answer).resolves.toEqual({ outcome: "answered", answer: { color: "teal", tags: ["x"] } });
 });
 
+test("opencode ask: a single choice with a pick and a note answers one joined string", async () => {
+  const a = await askCard();
+  const res = await post(`/ask-questions/${a.id}/answer`, {
+    answers: [{ selected: ["Red"], custom: "darker" }, { selected: ["X", "Y"] }],
+  });
+  expect(res.status).toBe(200);
+  await expect(a.answer).resolves.toEqual({
+    outcome: "answered",
+    answer: { color: "Red. Notes: darker", tags: ["x", "y"] },
+  });
+  // Text beside a pick on the field that takes none is still a 400 and the card stays.
+  const b = await askCard();
+  const refused = await post(`/ask-questions/${b.id}/answer`, { answers: [{ selected: ["Red"] }, { selected: ["X"], custom: "no" }] });
+  expect(refused.status).toBe(400);
+  expect(await stillPending(b.id)).toBe(true);
+});
+
 test("opencode ask: refusals are 400 and leave the card pending", async () => {
   const a = await askCard();
   const cases: Array<[unknown, string]> = [
@@ -314,10 +331,10 @@ test("ask-questions answer on an unknown id stays ok:false at 200", async () => 
   expect((await res.json()).ok).toBe(false);
 });
 
-test("scraper ask route regression: still requires answers", async () => {
-  const { registerScrapedAskQuestions } = await import("./interactions.ts");
-  const req = registerScrapedAskQuestions({
-    taskId: "t-oc-scraper", runId: "r", questions: [{ question: "?", options: [{ label: "A" }] }], fingerprint: "fp-oc-scraper",
+test("a Claude ask card still requires answers", async () => {
+  const { registerAskQuestions } = await import("./interactions.ts");
+  const req = registerAskQuestions({
+    taskId: "t-oc-claude-card", runId: "r", questions: [{ question: "?", options: [{ label: "A" }] }], fingerprint: "fp-oc-claude-card",
   });
   const res = await post(`/ask-questions/${req.id}/answer`, {});
   expect(res.status).toBe(400);

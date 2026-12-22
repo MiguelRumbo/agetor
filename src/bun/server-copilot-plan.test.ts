@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 // HTTP-level tests for the GitHub Copilot server routes (T9 / TT5 of
 // docs/plans/github-copilot-harness.md): `POST /harnesses` accepts the
 // `copilot` kind, both `/agent-models` maps carry it, and the plan routes
@@ -16,7 +21,7 @@ import { rmTestDataDir } from "./test-data-dir.ts";
 // ./db.ts or ./orchestrator.ts.
 const DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-copilot-plan-"));
 process.env.AGETOR_DATA_DIR = DATA_DIR;
-// Drive copilot through the in-process fake (no tmux, no real CLI).
+// Drive copilot through the in-process fake (no real CLI).
 process.env.AGETOR_COPILOT_DRIVER = "fake";
 // The identity gate in `checkHarness` requires "GitHub Copilot CLI" in
 // `--version` (it rules out AWS Copilot's same-named binary), so `/bin/echo`
@@ -42,7 +47,7 @@ let harnesses: typeof import("./db.ts").harnesses;
 let upsertDetectedPlan: typeof import("./task-plans.ts").upsertDetectedPlan;
 const scratchDirs: string[] = [];
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   ({ createTask, startTask } = await import("./orchestrator.ts"));
   ({ tasks, runs, db, harnesses } = await import("./db.ts"));
   ({ upsertDetectedPlan } = await import("./task-plans.ts"));
@@ -52,7 +57,7 @@ beforeAll(async () => {
   token = API_TOKEN;
 });
 
-afterAll(() => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
   server?.stop?.();
   rmTestDataDir(DATA_DIR);
   rmTestDataDir(STUB_DIR);
@@ -147,7 +152,7 @@ async function deleteWhenSettled(id: string): Promise<void> {
 
 // --- Harness + model routes ----------------------------------------------
 
-test("POST /harnesses accepts kind copilot", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("POST /harnesses accepts kind copilot", async () => {
   const res = await call("/harnesses", {
     method: "POST",
     body: JSON.stringify({ id: "copilot-work", kind: "copilot", label: "Copilot (work)" }),
@@ -159,7 +164,7 @@ test("POST /harnesses accepts kind copilot", async () => {
   db.run(`DELETE FROM harnesses WHERE id = 'copilot-work'`);
 });
 
-test("POST /harnesses with an unknown kind lists copilot in the error copy", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("POST /harnesses with an unknown kind lists copilot in the error copy", async () => {
   const res = await call("/harnesses", {
     method: "POST",
     body: JSON.stringify({ id: "nope", kind: "bogus", label: "x" }),
@@ -168,7 +173,7 @@ test("POST /harnesses with an unknown kind lists copilot in the error copy", asy
   expect(((await res.json()) as { error: string }).error).toContain("'copilot'");
 });
 
-test("GET and POST /agent-models carry a copilot key", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("GET and POST /agent-models carry a copilot key", async () => {
   const got = (await (await call("/agent-models")).json()) as Record<string, unknown>;
   expect(got).toHaveProperty("copilot");
   expect(Array.isArray(got.copilot)).toBe(true);
@@ -181,7 +186,7 @@ test("GET and POST /agent-models carry a copilot key", async () => {
 
 // --- Plan approve ----------------------------------------------------------
 
-test("approve on an unbound plan-mode copilot task flips to auto, embeds the plan, writes no file", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("approve on an unbound plan-mode copilot task flips to auto, embeds the plan, writes no file", async () => {
   const { id, workdir, task } = await newPlannedTask({ mode: "plan" });
   expect(task.mode).toBe("plan");
   const plan = task.plans[0]!;
@@ -234,7 +239,7 @@ test("approve on an unbound plan-mode copilot task flips to auto, embeds the pla
   await deleteWhenSettled(id);
 });
 
-test("approve of an edited plan sends the edited text", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("approve of an edited plan sends the edited text", async () => {
   const { id, workdir, task } = await newPlannedTask();
   const plan = task.plans[0]!;
   const EDITED = "# Edited Plan\n\n- do it differently";
@@ -265,7 +270,37 @@ test("approve of an edited plan sends the edited text", async () => {
   await deleteWhenSettled(id);
 });
 
-test("approve on a profile-bound plan-mode copilot task keeps plan and returns the warning", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a plan record written while the approval is being delivered survives the approve", async () => {
+  const { id, task } = await newPlannedTask();
+  const plan = task.plans[0]!;
+  const LATE_ID = "late-plan-written-during-send";
+  // The approval's `user` event is emitted from the follow-up spawn, inside
+  // the route's `sendInput` await: land a concurrent `plans` write right then.
+  const { subscribe } = await import("./orchestrator.ts");
+  let wrote = false;
+  const unsubscribe = subscribe((e) => {
+    if (wrote || e.taskId !== id || e.stream !== "user" || !e.data.includes("The plan is approved")) return;
+    wrote = true;
+    const cur = tasks.get(id)!;
+    tasks.update(id, { plans: [...cur.plans, { ...plan, id: LATE_ID, status: "superseded" }] });
+  });
+  let res: Response;
+  try {
+    res = await approve(id, plan.id);
+  } finally {
+    unsubscribe();
+  }
+  expect(wrote).toBe(true);
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as Task;
+  expect(body.plans.find((p) => p.id === plan.id)!.status).toBe("approved");
+  expect(body.plans.find((p) => p.id === LATE_ID)?.status).toBe("superseded");
+  expect(tasks.get(id)!.plans.map((p) => p.id)).toContain(LATE_ID);
+
+  await deleteWhenSettled(id);
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("approve on a profile-bound plan-mode copilot task keeps plan and returns the warning", async () => {
   const { id, task } = await newPlannedTask({ mode: "plan" });
   const plan = task.plans[0]!;
   const planRunId = task.runId!;
@@ -293,7 +328,7 @@ test("approve on a profile-bound plan-mode copilot task keeps plan and returns t
   await deleteWhenSettled(id);
 });
 
-test("approve on a Read-only (ask) copilot task keeps the mode, embeds the plan exactly once, and adds no flip line or warning", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("approve on a Read-only (ask) copilot task keeps the mode, embeds the plan exactly once, and adds no flip line or warning", async () => {
   const { id, workdir, task } = await newPlannedTask({ mode: "ask" });
   expect(task.mode).toBe("ask");
   const plan = task.plans[0]!;
@@ -321,7 +356,7 @@ test("approve on a Read-only (ask) copilot task keeps the mode, embeds the plan 
   await deleteWhenSettled(id);
 });
 
-test("an additional-account copilot harness passes the kind guard: approve flips to auto and writes no file", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("an additional-account copilot harness passes the kind guard: approve flips to auto and writes no file", async () => {
   const extra: Pick<Harness, "id" | "kind" | "label" | "home"> = {
     id: "copilot-plan-2",
     kind: "copilot",
@@ -362,7 +397,7 @@ test("an additional-account copilot harness passes the kind guard: approve flips
   await deleteWhenSettled(id);
 });
 
-test("a plan-mode approve whose message is not delivered reverts the flip and leaves the plan pending", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a plan-mode approve whose message is not delivered reverts the flip and leaves the plan pending", async () => {
   const { id, task } = await newPlannedTask({ mode: "plan" });
   const plan = task.plans[0]!;
   // A run row naming a harness that doesn't resolve makes `sendInput` refuse
@@ -381,7 +416,7 @@ test("a plan-mode approve whose message is not delivered reverts the flip and le
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("a concurrent approve of the same plan is refused and the approval is sent once", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a concurrent approve of the same plan is refused and the approval is sent once", async () => {
   const { id, task } = await newPlannedTask();
   const plan = task.plans[0]!;
 
@@ -406,7 +441,7 @@ test("a concurrent approve of the same plan is refused and the approval is sent 
 
 // --- Kind guard ----------------------------------------------------------
 
-test("plan routes 400 on a codex task with the new copy, before any plan lookup", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("plan routes 400 on a codex task with the new copy, before any plan lookup", async () => {
   const created = await createTask({
     title: "codex guard",
     prompt: "noop",
@@ -432,7 +467,7 @@ test("plan routes 400 on a codex task with the new copy, before any plan lookup"
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
 });
 
-test("PATCH plan edit works on a copilot task", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("PATCH plan edit works on a copilot task", async () => {
   const { id, task } = await newPlannedTask();
   const plan = task.plans[0]!;
   const res = await call(`/tasks/${id}/plans/${plan.id}`, {

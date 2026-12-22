@@ -16,7 +16,7 @@ import * as realOutput from "./output.ts";
 const realOutputSnapshot = { ...realOutput };
 const errLines: string[] = [];
 
-mock.module("./output.ts", () => ({
+void mock.module("./output.ts", () => ({
   ...realOutputSnapshot,
   errln: (msg = "") => {
     errLines.push(msg);
@@ -24,7 +24,7 @@ mock.module("./output.ts", () => ({
 }));
 
 afterAll(() => {
-  mock.module("./output.ts", () => realOutputSnapshot);
+  void mock.module("./output.ts", () => realOutputSnapshot);
 });
 
 const {
@@ -330,6 +330,21 @@ test("discoveredExtensionNames: unions every repository's extensions, never the 
     ["claude-code", "/wt/t1/backend", null],
   ]);
   expect(names).toEqual(new Set(["front", "back-ext"]));
+});
+
+test("discoveredExtensionNames: a task with several repositories names itself, so its session's root is read; one repository does not", async () => {
+  const sent: Array<string | null | undefined> = [];
+  const client = {
+    agentDiscovery: async (_agent: string, _workdir: string, _branch: string | null, task?: string | null) => {
+      sent.push(task);
+      return { commands: [], extensions: [] };
+    },
+  } as unknown as AgetorClient;
+  await discoveredExtensionNames(client, { ...multiRepoTask(), id: "t-multi" });
+  expect(sent).toEqual(["t-multi", "t-multi"]);
+  sent.length = 0;
+  await discoveredExtensionNames(client, { ...fakeTask(), id: "t-one" });
+  expect(sent).toEqual([null]);
 });
 
 test("discoveredExtensionNames: a failed repository scope keeps the others' extensions", async () => {

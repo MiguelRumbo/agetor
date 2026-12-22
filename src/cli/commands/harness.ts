@@ -183,13 +183,26 @@ export async function cmdHarness(args: string[], flags: Flags): Promise<void> {
       if (!isTTY) {
         throw new Error(ct("agetor harness shell needs an interactive terminal (TTY)"));
       }
-      const { env, binDir, launch, kind } = await client.harnessShellEnv(id);
-      const shell = process.env.SHELL || "/bin/zsh";
+      let shellEnv: Awaited<ReturnType<typeof client.harnessShellEnv>>;
+      try {
+        shellEnv = await client.harnessShellEnv(id);
+      } catch (e) {
+        // An Antigravity harness holding an API key never hands it to the CLI token.
+        if (e instanceof ApiError && e.status === 403 && e.code === "desktop-only") {
+          throw new Error(
+            `harness ${escapeControlChars(id)} holds an API key, which stays in the Agetor app: open its terminal from Settings → Harnesses`,
+          );
+        }
+        throw e;
+      }
+      const { env, binDir, launch, kind } = shellEnv;
+      const { defaultTerminalShellArgv, pathListSeparator } = await import("../../bun/platform.ts");
+      const shellArgv = defaultTerminalShellArgv();
       const childEnv: Record<string, string | undefined> = { ...process.env, ...env };
-      if (binDir) childEnv.PATH = `${binDir}:${process.env.PATH ?? ""}`;
+      if (binDir) childEnv.PATH = `${binDir}${pathListSeparator()}${process.env.PATH ?? ""}`;
       const loginHint = harnessShellLoginHint(kind, launch);
       out(`${c.green("●")} harness ${c.bold(escapeControlChars(id))} ${ct("— env applied.")} ${loginHint} ${ct("· Ctrl-D to exit")}`);
-      const proc = Bun.spawn([shell], {
+      const proc = Bun.spawn(shellArgv, {
         env: childEnv,
         stdin: "inherit",
         stdout: "inherit",
@@ -307,10 +320,10 @@ export function harnessNoticeLines(harnessId: string, status: Pick<HarnessStatus
 
 /** The `agetor harness shell` banner's login hint. Only the commands we've
  *  verified are asserted (`claude /login`, `cursor-agent login`, `copilot
- *  login`, `opencode auth login`); any other kind keeps the generic wording. */
+ *  login`, `rovo login`, `opencode auth login`); any other kind keeps the generic wording. */
 export function harnessShellLoginHint(kind: AgentKind, launch: string): string {
   if (kind === "claude-code") return `run ${c.cyan(`${launch} /login`)} to authenticate`;
-  if (kind === "cursor" || kind === "copilot") return `run ${c.cyan(`${launch} login`)} to authenticate`;
+  if (kind === "cursor" || kind === "copilot" || kind === "rovo") return `run ${c.cyan(`${launch} login`)} to authenticate`;
   if (kind === "opencode") return `run ${c.cyan(`${launch} auth login`)} to authenticate`;
   return `log in to ${c.cyan(launch)} here`;
 }

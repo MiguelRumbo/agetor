@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterAll, afterEach } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,7 +22,6 @@ const DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-pipeline-stop-claim-"))
 process.env.AGETOR_DATA_DIR = DATA_DIR;
 process.env.AGETOR_CLAUDE_DRIVER = "fake";
 process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
-process.env.AGETOR_TMUX_BIN = "/bin/echo";
 process.env.AGETOR_CODEX_DRIVER = "fake";
 
 // `codex --version` prints the version in VERSION_FILE, and sleeps first
@@ -44,7 +48,7 @@ function setSlowProbe(on: boolean): void {
   else rmSync(SLOW_FLAG, { force: true });
 }
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   const { harnesses } = await import("./db.ts");
   // codex ships disabled by default (migration 016).
   harnesses.setEnabled("codex", true);
@@ -56,13 +60,13 @@ beforeAll(async () => {
   initPipelineRunner();
 });
 
-afterEach(() => {
+if (!AGETOR_WINDOWS_SKIP) afterEach(() => {
   setSlowProbe(false);
   writeFileSync(VERSION_FILE, PASSING_VERSION);
   delete process.env.AGETOR_FAKE_CODEX_RESOLVE_DELAY_MS;
 });
 
-afterAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(async () => {
   const { MODEL_MIN_CLI_VERSION } = await import("../shared/types.ts");
   const codexFloors = MODEL_MIN_CLI_VERSION.codex as Record<string, string>;
   if (previousFloor === undefined) delete codexFloors[MODEL];
@@ -81,10 +85,10 @@ afterAll(async () => {
 
 writeFileSync(VERSION_FILE, PASSING_VERSION);
 
-async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 6000, intervalMs = 10): Promise<T> {
+async function waitFor<T>(fn: () => T | null | undefined | false | Promise<T | null | undefined | false>, timeoutMs = 6000, intervalMs = 10): Promise<T> {
   const start = Date.now();
   for (;;) {
-    const v = fn();
+    const v = await fn();
     if (v) return v;
     if (Date.now() - start > timeoutMs) throw new Error(`waitFor timed out after ${timeoutMs}ms`);
     await new Promise((r) => setTimeout(r, intervalMs));
@@ -98,9 +102,9 @@ const tick = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function waitForClaimWithoutRun(taskId: string, runCount: number): Promise<void> {
   const { isAnyRunOfTaskLive } = await import("./orchestrator.ts");
   const { runs } = await import("./db.ts");
-  await waitFor(() => {
+  await waitFor(async () => {
     const listed = runs.listForTask(taskId);
-    return listed.length === runCount && listed.every((r) => r.status !== "running") && isAnyRunOfTaskLive(taskId);
+    return listed.length === runCount && listed.every((r) => r.status !== "running") && await isAnyRunOfTaskLive(taskId);
   });
 }
 
@@ -163,7 +167,7 @@ async function expectStoppedAfterClaim(parentId: string, stepTaskId: string, run
   return minted.id;
 }
 
-test("a pipeline Stop during a step's send still in its spawn claim cancels the turn it mints and stays stopped", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a pipeline Stop during a step's send still in its spawn claim cancels the turn it mints and stays stopped", async () => {
   const { sendInput } = await import("./orchestrator.ts");
   const { cancelPipelineRun } = await import("./pipeline-runner.ts");
   const { tasks, runs } = await import("./db.ts");
@@ -186,7 +190,7 @@ test("a pipeline Stop during a step's send still in its spawn claim cancels the 
   if (sent.delivered) expect(sent.runId).toBe(minted);
 });
 
-test("a pipeline Stop while a queued follow-up's drain is in its spawn claim cancels the drained turn and keeps it and the rest in the backlog, in send order", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a pipeline Stop while a queued follow-up's drain is in its spawn claim cancels the drained turn and keeps it and the rest in the backlog, in send order", async () => {
   const { sendInput } = await import("./orchestrator.ts");
   const { cancelPipelineRun } = await import("./pipeline-runner.ts");
   const { tasks, runs } = await import("./db.ts");
@@ -218,7 +222,7 @@ test("a pipeline Stop while a queued follow-up's drain is in its spawn claim can
   expect(statusLines.some((l) => l.startsWith("2 queued messages not sent — this pipeline step was stopped"))).toBe(true);
 });
 
-test("a Stop recorded against a claim that ends without a run (a CLI floor decline) does not cancel a later turn", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a Stop recorded against a claim that ends without a run (a CLI floor decline) does not cancel a later turn", async () => {
   const { createTask, startTask, sendInput, cancelLiveRunOfTask } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
 
@@ -285,7 +289,7 @@ async function startOrdinaryCodexTask(label: string) {
   return { taskId: created.task.id, firstRunId: started.runId };
 }
 
-test("a Stop on the step alone during a queued follow-up's drain claim cancels the drained turn, keeps the queue in the backlog in send order, and stops only that execution", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a Stop on the step alone during a queued follow-up's drain claim cancels the drained turn, keeps the queue in the backlog in send order, and stops only that execution", async () => {
   const { sendInput, cancelLiveRunOfTask } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
 
@@ -331,7 +335,11 @@ test("a Stop on the step alone during a queued follow-up's drain claim cancels t
   expect(tasks.get(s.stepTaskId)!.column).toBe("ready");
 });
 
-test("on an ordinary task a Stop during a queued follow-up's drain claim cancels the drained turn and drops the queue: nothing in the backlog, nothing drained", async () => {
+// T61 (docs/plans/agent-host-claude-sdk.md section 8, item 4: "Archive and failed starts keep queued messages in the tray. Today
+// they are dropped"; 7.2: a Stop puts the queue in the tray): the queue of a Stop that lands in the drain claim is no longer
+// dropped silently. The drained message (its agent was stopped before it read it) and the one behind it are in the tray, in
+// send order, under one status line, and nothing is drained.
+test.skipIf(AGETOR_WINDOWS_SKIP)("on an ordinary task a Stop during a queued follow-up's drain claim cancels the drained turn and keeps the queue in the backlog: nothing drained", async () => {
   const { sendInput, cancelLiveRunOfTask } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
 
@@ -359,15 +367,15 @@ test("on an ordinary task a Stop during a queued follow-up's drain claim cancels
   expect(runs.listForTask(t.taskId).map((r) => r.id).sort()).toEqual([t.firstRunId, minted.id].sort());
   const statusLines = runs.events(minted.id).filter((e) => e.stream === "status").map((e) => e.data);
   expect(statusLines).toContain("cancelled by user before the agent launched");
-  expect(statusLines.some((l) => l.includes("queued message"))).toBe(false);
+  expect(statusLines.some((l) => l.startsWith("2 queued messages not sent — the run was stopped before it started; saved to your backlog"))).toBe(true);
   const task = tasks.get(t.taskId)!;
-  expect(task.backlog).toEqual([]);
+  expect(task.backlog.map((b) => b.text)).toEqual(["drained on a plain task", "still queued on a plain task"]);
   expect(task.column).toBe("ready");
   expect(task.runId).toBe(minted.id);
   await deleteAfter(t.taskId);
 });
 
-test("a Stop while startTask still holds its claim (the pre-flight CLI probe) cancels the run it mints, and a later Run starts normally", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a Stop while startTask still holds its claim (the pre-flight CLI probe) cancels the run it mints, and a later Run starts normally", async () => {
   const { createTask, startTask, cancelLiveRunOfTask } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
 
@@ -405,7 +413,7 @@ test("a Stop while startTask still holds its claim (the pre-flight CLI probe) ca
   await deleteAfter(taskId);
 });
 
-test("a turn minted under a claim-adopted Stop whose spawn then fails is recorded failed (not cancelled), and a later turn runs normally", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("a turn minted under a claim-adopted Stop whose spawn then fails is recorded failed (not cancelled), and a later turn runs normally", async () => {
   const { sendInput, cancelLiveRunOfTask } = await import("./orchestrator.ts");
   const { tasks, runs } = await import("./db.ts");
 
@@ -435,11 +443,13 @@ test("a turn minted under a claim-adopted Stop whose spawn then fails is recorde
   expect(events.some((e) => e.stream === "stderr" && e.data.startsWith("failed to start agent:"))).toBe(true);
   expect(events.some((e) => e.stream === "status" && e.data === "cancelled by user before the agent launched")).toBe(false);
   expect(runs.get(minted.id)!.status).toBe("failed");
-  expect(runs.listForTask(t.taskId).length).toBe(2); // the rest of the queue was dropped, not drained
+  expect(runs.listForTask(t.taskId).length).toBe(2); // the rest of the queue was kept in the tray, not drained
   const task = tasks.get(t.taskId)!;
   expect(task.column).toBe("ready");
   expect(task.runId).toBeNull();
-  expect(task.backlog).toEqual([]);
+  // T61: a failed start keeps what it could not send (the message it was minted for, and the one behind it) in the tray, in
+  // send order, instead of dropping them (plan section 8, item 4).
+  expect(task.backlog.map((b) => b.text)).toEqual(["spawn of this one fails", "queued behind it"]);
 
   // Nothing of that Stop is left for the next turn.
   tasks.update(t.taskId, { effort });

@@ -1664,7 +1664,10 @@ export async function startFakeOpencodeServer(opts: FakeOpencodeOptions = {}): P
       if (stopped) return;
       stopped = true;
       for (const r of runtimes.values()) r.exec?.ac.abort("shutdown");
-      await Promise.all([...runtimes.values()].map((r) => r.exec?.done));
+      // One entry per runtime, idle ones included (a resolved promise): the array's
+      // length sets how many microtask ticks pass before the server stops below,
+      // and an empty-array shortcut (flatMap) let stop() hang a test's afterEach.
+      await Promise.all([...runtimes.values()].map((r) => r.exec?.done ?? Promise.resolve()));
       // Stop the server (closing every socket) BEFORE closing the event streams' controllers. Closed
       // the other way round, an `/api/event` stream whose client had just aborted (its cancel()
       // not run yet) after the turn's events were written to it left `server.stop(true)` pending
@@ -1732,8 +1735,7 @@ if (import.meta.main) {
   // (AGETOR_OPENCODE_SERVER_HOST=direct) spawns this as a child of the bun
   // test process or an e2e backend, and when that process exits without
   // stopping it the child was re-parented to launchd and ran forever. Exit as
-  // soon as the parent changes (under tmux the parent is the tmux server, so a
-  // kill-session/kill-server ends it too).
+  // soon as the parent changes.
   // (Bun caches process.ppid, so probe the original parent pid instead.)
   const parent = process.ppid;
   setInterval(() => {

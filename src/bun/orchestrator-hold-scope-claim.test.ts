@@ -1,3 +1,8 @@
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
+// Windows runs its cross-platform core suites via `bun run test:win`;
+// this file skips explicitly on win32 instead of failing on missing /bin/sh.
+const AGETOR_WINDOWS_SKIP = process.platform === "win32";
+
 import { test, expect, beforeAll, afterAll } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,11 +22,10 @@ import { rmTestDataDir } from "./test-data-dir.ts";
 // env) before any dynamic import touches db.ts/orchestrator.ts.
 const DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-hold-scope-claim-"));
 process.env.AGETOR_DATA_DIR = DATA_DIR;
-const ENV_KEYS = ["AGETOR_CLAUDE_DRIVER", "AGETOR_CLAUDE_BIN", "AGETOR_TMUX_BIN", "AGETOR_CODEX_DRIVER", "AGETOR_CODEX_BIN"] as const;
+const ENV_KEYS = ["AGETOR_CLAUDE_DRIVER", "AGETOR_CLAUDE_BIN", "AGETOR_CODEX_DRIVER", "AGETOR_CODEX_BIN"] as const;
 const savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
 process.env.AGETOR_CLAUDE_DRIVER = "fake";
 process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
-process.env.AGETOR_TMUX_BIN = "/bin/echo";
 process.env.AGETOR_CODEX_DRIVER = "fake";
 
 // `codex --version` sleeps first: that sleep is the claim window under test.
@@ -40,8 +44,12 @@ let previousFloor: string | undefined;
 let db: typeof import("./db.ts");
 let orch: typeof import("./orchestrator.ts");
 let restoreHarnesses: () => void;
+// Only the tasks this file made: `bun test` shares one db.ts singleton across
+// files, so sweeping `db.tasks.list()` in afterAll would delete (and tear down
+// worktrees of) every other file's leftovers and can outlast the hook timeout.
+const createdTaskIds: string[] = [];
 
-beforeAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) beforeAll(async () => {
   db = await import("./db.ts");
   restoreHarnesses = (await import("./test-harness-state.ts")).snapshotHarnessState();
   orch = await import("./orchestrator.ts");
@@ -53,12 +61,12 @@ beforeAll(async () => {
   codexFloors[MODEL] = FLOOR;
 });
 
-afterAll(async () => {
+if (!AGETOR_WINDOWS_SKIP) afterAll(async () => {
   const { MODEL_MIN_CLI_VERSION } = await import("../shared/types.ts");
   const codexFloors = MODEL_MIN_CLI_VERSION.codex as Record<string, string>;
   if (previousFloor === undefined) delete codexFloors[MODEL];
   else codexFloors[MODEL] = previousFloor;
-  for (const t of db.tasks.list()) await orch.deleteTask(t.id).catch(() => {});
+  for (const id of createdTaskIds) await orch.deleteTask(id).catch(() => {});
   await Bun.sleep(150);
   restoreHarnesses();
   for (const key of ENV_KEYS) {
@@ -67,19 +75,20 @@ afterAll(async () => {
   }
   rmSync(BIN_DIR, { recursive: true, force: true });
   rmTestDataDir(DATA_DIR);
-});
+}, 20_000);
 
-async function waitFor(fn: () => boolean, ms = 8000): Promise<boolean> {
+async function waitFor(fn: () => boolean | Promise<boolean>, ms = 8000): Promise<boolean> {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
-    if (fn()) return true;
+    if (await fn()) return true;
     await Bun.sleep(10);
   }
   return fn();
 }
 
-test("Stop on a failed card with running background agents, while a Run holds the start claim, cancels the turn that start mints (A2)", async () => {
+test.skipIf(AGETOR_WINDOWS_SKIP)("Stop on a failed card with running background agents, while a Run holds the start claim, cancels the turn that start mints (A2)", async () => {
   const taskId = randomUUID();
+  createdTaskIds.push(taskId);
   const workdir = mkdtempSync(path.join(DATA_DIR, "wd-"));
   db.tasks.insert({
     id: taskId, title: "hold scope claim", prompt: "work", agent: "codex", workdir, isolation: "none", taskType: "task",
@@ -102,13 +111,13 @@ test("Stop on a failed card with running background agents, while a Run holds th
     description: "background review", spawnDepth: 1, sourcePath: path.join(DATA_DIR, `${subagentId}.jsonl`),
     status: "running", startedAt: Date.now() - 1000, endedAt: null,
   } as never);
-  expect(orch.backgroundAgentsHoldTask(taskId)).toBe(true);
+  expect(await orch.backgroundAgentsHoldTask(taskId)).toBe(true);
 
   // Retry on the blocked card: the start holds the claim through the floor
   // probe, before any run row exists.
   const started = orch.startTask(taskId);
-  expect(await waitFor(() => orch.isTaskRunLive(taskId) && db.runs.listForTask(taskId).length === 1)).toBe(true);
-  expect(orch.backgroundAgentsHoldTask(taskId)).toBe(true);
+  expect(await waitFor(async () => await orch.isTaskRunLive(taskId) && db.runs.listForTask(taskId).length === 1)).toBe(true);
+  expect(await orch.backgroundAgentsHoldTask(taskId)).toBe(true);
 
   // The UI's Stop names the card's current (failed) run.
   expect(await orch.cancelRun(failedRunId)).toBe(true);

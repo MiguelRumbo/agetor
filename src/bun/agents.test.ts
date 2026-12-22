@@ -1,4 +1,4 @@
-import { test, expect, beforeEach, afterEach, afterAll } from "bun:test";
+import { test, expect, beforeEach, afterEach, afterAll, beforeAll } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -15,9 +15,11 @@ import {
   type Task,
 } from "../shared/types.ts";
 import { FX_FAILED_SUMMARY_SUFFIX, FX_PAUSED_SUMMARY_SUFFIX } from "../shared/fx-recovery.ts";
+import { AGY_INTERNAL_FLAGS } from "../shared/antigravity-gate.ts";
+import { delegationChannelFor } from "../shared/pipeline.ts";
 
-// agents.ts imports codex-tmux.ts/gemini-tmux.ts, both of which import
-// dataDir from db.ts — db.ts opens its sqlite connection at module-load
+// agents.ts imports db-path.ts/db-async.ts, which read
+// the data dir from db.ts — db.ts opens its sqlite connection at module-load
 // time. A plain top-level `import` is hoisted ahead of any other code in
 // this file, so AGETOR_DATA_DIR must be set before a *dynamic* import
 // instead (same pattern as harnesses.test.ts). Without this, this file (or
@@ -27,10 +29,9 @@ process.env.AGETOR_DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-agents-db-
 const {
   buildCommand,
   buildHarnessTerminalCommand,
-  CLAUDE_PROMPT_ARGV_MAX_BYTES,
   GEMINI_PROMPT_ARGV_MAX_BYTES,
   isValidEnvKey,
-  toTerminalAppleScript,  claudeModelPickerFamily,
+  toTerminalAppleScript,
   toClaudeModelArg,
   claudeModelIdFromArg,
   spawnAgent,
@@ -55,6 +56,7 @@ const {
   FAKE_OPENCODE_SUBAGENT_PROMPT_MARKER,
   FAKE_OPENCODE_ERROR_PROMPT_MARKER,
   FAKE_OPENCODE_RESUME_FAIL_PROMPT_MARKER,
+  FAKE_CLAUDE_MCP_DELEGATE_PROMPT_MARKER,
   fakeOpencodeChildSessionId,
   opencodeTransportOfTurn,
   OPENCODE_ASK_NEEDS_V2_STATUS,
@@ -70,11 +72,17 @@ const { dataDir, tasks, runs, subagents: subagentsDb } = await import("./db.ts")
 // missing binary by default).
 const ENV_KEYS_RESET_PER_TEST = [
   "AGETOR_CLAUDE_BIN", "AGETOR_CODEX_BIN", "AGETOR_CURSOR_BIN", "AGETOR_GEMINI_BIN",
-  "AGETOR_FX_BIN", "AGETOR_ANTIGRAVITY_BIN", "AGETOR_OPENCODE_BIN",
+  "AGETOR_FX_BIN", "AGETOR_OPENCODE_BIN",
   "AGETOR_CLAUDE_ARGS", "AGETOR_CODEX_ARGS", "AGETOR_CURSOR_ARGS", "AGETOR_GEMINI_ARGS",
   "AGETOR_FX_ARGS", "AGETOR_ANTIGRAVITY_ARGS", "AGETOR_OPENCODE_ARGS", "AGETOR_FX_DRIVER",
 ] as const;
 const envBeforeFile = new Map(ENV_KEYS_RESET_PER_TEST.map((k) => [k, process.env[k]] as const));
+// Only the rows this file adds are dropped at the end: a blanket delete hides what earlier files left, or exposes it, by order (N34).
+let dropNewTasks: (() => void) | undefined;
+beforeAll(async () => {
+  dropNewTasks = (await import("./test-data-dir.ts")).snapshotTestTasks((await import("./db.ts")).db);
+});
+
 afterAll(() => {
   for (const [k, v] of envBeforeFile) {
     if (v === undefined) delete process.env[k];
@@ -93,7 +101,10 @@ beforeEach(() => {
   process.env.AGETOR_CURSOR_BIN = "cursor-agent";
   process.env.AGETOR_GEMINI_BIN = "gemini";
   process.env.AGETOR_FX_BIN = "fx";
-  process.env.AGETOR_ANTIGRAVITY_BIN = "agy";
+  // AGETOR_ANTIGRAVITY_BIN stays what src/test-preload.ts pinned (a path that
+  // cannot exist): the real `agy` is signed in to a personal Google account, so
+  // no test in this file, which also hosts the spawnAgent tests, may point it at
+  // a name `PATH` can resolve. The antigravity argv tests compare against `agy()`.
   process.env.AGETOR_OPENCODE_BIN = "opencode";
   delete process.env.AGETOR_CLAUDE_ARGS;
   delete process.env.AGETOR_CODEX_ARGS;
@@ -189,7 +200,7 @@ test("aliased codex with a home override emits CODEX_HOME only (HOME is preserve
     { ...codexDefaults },
   );
   expect(result.env?.HOME).toBeUndefined();
-  expect(result.env?.CODEX_HOME).toBe("/tmp/agetor-test/codex-2/.codex");
+  expect(result.env?.CODEX_HOME).toBe(path.join("/tmp/agetor-test/codex-2", ".codex"));
 });
 
 test("aliased harness bin override beats the AGETOR_*_BIN env fallback", () => {
@@ -232,8 +243,8 @@ test("the config-dir override helpers follow harnessEnv's precedence (env wins o
   expect(claudeConfigDirOverrideFor({ home: null, env: {} })).toBeNull();
 
   expect(codexHomeOverrideFor({ home: "/h", env: { CODEX_HOME: "/c" } })).toBe("/c");
-  expect(codexHomeOverrideFor({ home: "/h", env: {} })).toBe(path.join("/h", ".codex"));
-  expect(codexHomeOverrideFor({ home: "/h", env: { CODEX_HOME: "  " } })).toBe(path.join("/h", ".codex"));
+  expect(codexHomeOverrideFor({ home: "/h", env: {} })).toBe("/h/.codex");
+  expect(codexHomeOverrideFor({ home: "/h", env: { CODEX_HOME: "  " } })).toBe("/h/.codex");
   expect(codexHomeOverrideFor({ home: null, env: {} })).toBeNull();
 });
 
@@ -256,10 +267,9 @@ test("cursor harness without a home override sets neither HOME nor CODEX_HOME (e
 });
 
 // Claude-code launches the *interactive* REPL — `--print` is gone. The
-// argv that buildCommand returns is what we hand to tmux after `--`; the
-// initial prompt rides as the final argv element (claude's documented
-// `claude "query"` form), removing the need to paste it via tmux after
-// spawn. Follow-up turns still go via tmux paste-buffer.
+// argv that buildCommand returns is the command line claude is started with;
+// the initial prompt rides as the final argv element (claude's documented
+// `claude "query"` form), so no separate send is needed after spawn.
 
 test("claude-code with defaults launches interactive REPL with --model opus-4.7 + --permission-mode auto", () => {
   // Default `mode` is `auto`, which now maps to claude's real
@@ -410,58 +420,6 @@ test("claude-code 'haiku-5.5' maps to --model claude-haiku-5-5 and sets effort e
   expect(env?.CLAUDE_CODE_EFFORT_LEVEL).toBe("high");
 });
 
-// ---------------------------------------------------------------------------
-// claudeModelPickerFamily (src/bun/agents.ts) — maps an agetor claude-code
-// model id to the model-FAMILY label claude 2.1.246's bare `/model` picker
-// actually offers as a selectable row. Sole caller: reconcileTaskSession's
-// model mirror (orchestrator.ts), which feeds the result to
-// mirrorModelViaPicker (claude-tmux.ts).
-// ---------------------------------------------------------------------------
-
-test("claudeModelPickerFamily maps each current-release id to its picker row family", () => {
-  expect(claudeModelPickerFamily("opus-5.5")).toBe("Opus");
-  expect(claudeModelPickerFamily("sonnet-5.5")).toBe("Sonnet");
-  // claude 2.1.321's alias table maps fable.default and
-  // latest_per_family.fable to claude-fable-5-2, so fable-5.2 owns the row.
-  expect(claudeModelPickerFamily("fable-5.2")).toBe("Fable");
-  expect(claudeModelPickerFamily("haiku-5.5")).toBe("Haiku");
-});
-
-test("claudeModelPickerFamily returns null for ids the picker's single per-family row would misrepresent, has no row for, or doesn't recognize", () => {
-  // Superseded-within-family ids: the picker's row always resolves to the
-  // family's CURRENT release, which is a DIFFERENT specific version than
-  // these — mirroring would silently switch the session to the wrong one.
-  expect(claudeModelPickerFamily("opus-4.8")).toBeNull();
-  expect(claudeModelPickerFamily("opus-4.7")).toBeNull();
-  expect(claudeModelPickerFamily("opus-4.6")).toBeNull();
-  expect(claudeModelPickerFamily("sonnet-4.6")).toBeNull();
-  // fable-5 is superseded — same "wrong version" hazard.
-  expect(claudeModelPickerFamily("fable-5")).toBeNull();
-  // fable-5.1 is superseded too: claude 2.1.321's alias table maps the bare
-  // `fable` row to claude-fable-5-2, so mirroring 5.1 through it would land
-  // the session on the wrong version.
-  expect(claudeModelPickerFamily("fable-5.1")).toBeNull();
-  // opus-5 is now superseded by opus-5.5 — claude 2.1.280 makes
-  // claude-opus-5-5 the default Opus model, so the picker's Opus row would
-  // land on the wrong version.
-  expect(claudeModelPickerFamily("opus-5")).toBeNull();
-  // sonnet-5 is now superseded by sonnet-5.5 — claude 2.1.284 makes
-  // claude-sonnet-5-5 the default Sonnet model, so the picker's Sonnet row
-  // would land on the wrong version.
-  expect(claudeModelPickerFamily("sonnet-5")).toBeNull();
-  // haiku-4.5 is superseded by haiku-5.5 on CLI 2.1.293 (alias haiku →
-  // claude-haiku-5-5), so the picker's Haiku row would land on the wrong version.
-  expect(claudeModelPickerFamily("haiku-4.5")).toBeNull();
-  // No picker row at all for any Mythos id.
-  expect(claudeModelPickerFamily("mythos-5.2")).toBeNull();
-  expect(claudeModelPickerFamily("mythos-5")).toBeNull();
-  expect(claudeModelPickerFamily("mythos-5.1")).toBeNull();
-  // Unknown/future raw id — never guess.
-  expect(claudeModelPickerFamily("claude-opus-6")).toBeNull();
-  // Empty string.
-  expect(claudeModelPickerFamily("")).toBeNull();
-});
-
 test("every curated claude-code id translates to a claude-* CLI id — the friendly id is never passed verbatim", () => {
   // Invariant (docs/plans/add-fable-5-2.md §7): every Claude Code curated id
   // launches with its exact CLI id, enforced at CLAUDE_MODEL_FLAG via
@@ -481,8 +439,8 @@ test("every curated claude-code id translates to a claude-* CLI id — the frien
 test("claude-code prefixes the prompt with `--` so a leading-dash prompt isn't parsed as a flag", () => {
   // Regression: a prompt like a markdown checklist item starts with `-`.
   // Without the `--` terminator claude's CLI errors `unknown option` and
-  // exits before writing any JSONL — the tmux driver then only sees a dead
-  // session + empty pane + 30s timeout. The `--` must sit immediately before
+  // exits before writing any JSONL — the run then only sees a dead
+  // process and no transcript until a timeout. The `--` must sit immediately before
   // the prompt and after every flag.
   const { cmd } = buildCommand(
     builtin("claude-code"),
@@ -558,64 +516,25 @@ test("claude-code with empty prompt does not append an empty argv element", () =
   expect(cmd).not.toContain("");
 });
 
-// --- deferred prompt (CLAUDE_PROMPT_ARGV_MAX_BYTES) -------------------------
-// Above CLAUDE_PROMPT_ARGV_MAX_BYTES, embedding the prompt in argv blows
-// tmux's ~16KB client-command cap ("command too long"). buildCommand omits
-// the prompt from argv entirely above the threshold and returns it as
-// `deferredPrompt` instead; at-or-below the threshold argv is byte-identical
-// to today's shape.
+// --- the prompt in the claude-code argv -------------------------------------
+// The Claude agent host takes the run's first prompt as its first message, so
+// the argv element is not read by the launch; it is still the command's last
+// element behind `--`, whatever its size.
 
-test("claude-code prompt of exactly CLAUDE_PROMPT_ARGV_MAX_BYTES bytes still rides argv, deferredPrompt undefined", () => {
-  const prompt = "a".repeat(CLAUDE_PROMPT_ARGV_MAX_BYTES);
-  const { cmd, deferredPrompt } = buildCommand(builtin("claude-code"), prompt, { ...claudeDefaults });
-  expect(cmd[cmd.length - 2]).toBe("--");
-  expect(cmd[cmd.length - 1]).toBe(prompt);
-  expect(deferredPrompt).toBeUndefined();
+test("claude-code prompt rides argv behind `--`, whatever its size", () => {
+  for (const prompt of ["a".repeat(4096), "a".repeat(4097), "€".repeat(2000)]) {
+    const { cmd } = buildCommand(builtin("claude-code"), prompt, { ...claudeDefaults });
+    expect(cmd[cmd.length - 2]).toBe("--");
+    expect(cmd[cmd.length - 1]).toBe(prompt);
+  }
 });
 
-test("claude-code prompt one byte over CLAUDE_PROMPT_ARGV_MAX_BYTES is deferred, not in argv", () => {
-  const prompt = "a".repeat(CLAUDE_PROMPT_ARGV_MAX_BYTES + 1);
-  const { cmd, deferredPrompt } = buildCommand(builtin("claude-code"), prompt, { ...claudeDefaults });
-  expect(cmd).not.toContain(prompt);
-  // No dangling `--` terminator left behind for the (now-absent) prompt.
-  expect(cmd[cmd.length - 1]).not.toBe("--");
-  expect(deferredPrompt).toBe(prompt);
-});
-
-test("claude-code deferred prompt still emits --resume <id>; only the prompt itself is deferred", () => {
-  const prompt = "a".repeat(CLAUDE_PROMPT_ARGV_MAX_BYTES + 1);
-  const { cmd, deferredPrompt } = buildCommand(builtin("claude-code"), prompt, {
-    ...claudeDefaults,
-    resumeSessionId: "abc-123-uuid",
-  });
-  const i = cmd.indexOf("--resume");
-  expect(i).toBeGreaterThan(-1);
-  expect(cmd[i + 1]).toBe("abc-123-uuid");
-  expect(cmd).not.toContain(prompt);
-  expect(cmd[cmd.length - 1]).not.toBe("--");
-  expect(deferredPrompt).toBe(prompt);
-});
-
-test("claude-code defers on UTF-8 byte length, not JS string length (multi-byte prompt)", () => {
-  // "€" is 1 UTF-16 code unit (.length counts it as 1) but 3 UTF-8 bytes.
-  // 2000 of them → .length 2000 (well under the threshold) but byteLength
-  // 6000 (over it) — this only defers if the check is Buffer.byteLength.
-  const prompt = "€".repeat(2000);
-  expect(prompt.length).toBeLessThan(CLAUDE_PROMPT_ARGV_MAX_BYTES);
-  expect(Buffer.byteLength(prompt, "utf8")).toBeGreaterThan(CLAUDE_PROMPT_ARGV_MAX_BYTES);
-  const { cmd, deferredPrompt } = buildCommand(builtin("claude-code"), prompt, { ...claudeDefaults });
-  expect(cmd).not.toContain(prompt);
-  expect(deferredPrompt).toBe(prompt);
-});
-
-test("codex is unaffected by prompt size — always delivered via stdin, never deferred", () => {
-  // Codex's prompt never rides argv (it's piped via stdin, the trailing `-`
-  // sentinel), so it has no size-driven argv problem and no deferredPrompt.
-  const prompt = "a".repeat(CLAUDE_PROMPT_ARGV_MAX_BYTES * 4);
+test("codex is unaffected by prompt size: always delivered via stdin, never in argv", () => {
+  // Codex's prompt never rides argv (it's piped via stdin, the trailing `-` sentinel).
+  const prompt = "a".repeat(4096 * 4);
   const result = buildCommand(builtin("codex"), prompt, { ...codexDefaults });
   expect(result.cmd).not.toContain(prompt);
   expect(result.cmd[result.cmd.length - 1]).toBe("-");
-  expect(result.deferredPrompt).toBeUndefined();
 });
 
 test("claude-code resumeSessionId adds --resume <id> to the argv (no --session-id)", () => {
@@ -684,7 +603,7 @@ test("claude-code throws when effort is missing for a model that supports it", (
 // The prompt is delivered on stdin (trailing `-`), not as an argv element, so
 // the driver can pipe it in and a `-`-leading prompt can't be misparsed.
 // `--json --color never --skip-git-repo-check` are the structured-streaming +
-// clean-capture + run-anywhere flags the tmux driver depends on.
+// clean-capture + run-anywhere flags the one-shot runner depends on.
 test("codex with defaults emits --model + reasoning effort + structured-stream flags + --sandbox workspace-write, prompt via stdin", () => {
   const { cmd } = buildCommand(builtin("codex"), "hi", { ...codexDefaults });
   expect(cmd).toEqual([
@@ -1387,103 +1306,216 @@ test("gemini-3.8-flash-cyber (Fairwind-gated) model id is emitted verbatim via -
   ]);
 });
 
-// Antigravity (`agy`): effort lives in the model id suffix, so the builder must
-// never emit `--effort` whatever `opts.effort` carries (owner decision D6/D7,
-// docs/plans/add-gemini-4-argon.md). The prompt rides as the shell wrapper's
-// `$(cat <promptfile>)` after a trailing `-p`.
-const antigravityDefaults = { mode: "auto", model: "gemini-4-argon-high", effort: "high" } as const;
-const ANTIGRAVITY_AUTO_ARGV = [
-  "agy",
-  "--output-format", "stream-json",
-  "--model", "gemini-4-argon-high",
-  "--dangerously-skip-permissions",
-  "-p",
-];
-
-test("antigravity auto mode emits exact argv and never --effort (effort high)", () => {
-  const { cmd } = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults });
-  expect(cmd).toEqual(ANTIGRAVITY_AUTO_ARGV);
-  expect(cmd).not.toContain("--effort");
+// Antigravity (`agy acp`): one ACP child per turn. The argv carries only the
+// subcommand, one `--add-dir` per extra repository and, for Full access, the
+// skip flag. Model, mode and resume are RPCs, never argv
+// (docs/architecture/harness-antigravity.md). Effort lives in the composed
+// model id, which rides `AgentCommand.antigravity`.
+/** The argv[0] `buildCommand` resolves: the preload's pinned, nonexistent path. */
+const agy = (): string => process.env.AGETOR_ANTIGRAVITY_BIN!;
+const antigravityDefaults = { mode: "ask", model: "gemini-4-neon", effort: "high" } as const;
+const antigravityKeyHarness = (env: Record<string, string> = { GEMINI_API_KEY: "k" }) => ({
+  ...builtin("antigravity"),
+  id: "antigravity-key",
+  isBuiltin: false,
+  home: "/tmp/agetor-agy-key-home",
+  env,
 });
 
-test("antigravity ignores effort max: same argv, no --effort", () => {
-  const { cmd } = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, effort: "max" });
-  expect(cmd).toEqual(ANTIGRAVITY_AUTO_ARGV);
-  expect(cmd).not.toContain("--effort");
+test("antigravity argv is `agy acp` and nothing else: no -p, --model, --mode, --conversation, --output-format, --effort", () => {
+  const built = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults });
+  expect(built.cmd).toEqual([agy(), "acp"]);
+  const argv = built.cmd.join(" ");
+  for (const banned of ["-p", "--model", "--mode", "--conversation", "--output-format", "--effort"]) {
+    expect(built.cmd).not.toContain(banned);
+  }
+  expect(argv).not.toContain("dangerously");
 });
 
-test("antigravity ignores null effort: same argv, no --effort", () => {
-  const { cmd } = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, effort: null });
-  expect(cmd).toEqual(ANTIGRAVITY_AUTO_ARGV);
-  expect(cmd).not.toContain("--effort");
+test("antigravity carries the composed model id, the agy mode id and the sign-in class for the ACP driver", () => {
+  const built = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults });
+  expect(built.antigravity).toEqual({
+    modelId: "gemini-4-neon-high",
+    baseModel: "gemini-4-neon",
+    effort: "high",
+    acpMode: "accept-edits",
+    mode: "ask",
+    signInClass: "google-account",
+  });
+  expect(buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, mode: "askAll" }).antigravity?.acpMode).toBe("default");
+  expect(buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, mode: "plan" }).antigravity?.acpMode).toBe("plan");
 });
 
-test("antigravity plan mode uses --mode plan instead of the skip-permissions flag", () => {
-  const { cmd } = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, mode: "plan" });
-  expect(cmd).not.toContain("--dangerously-skip-permissions");
-  expect(cmd).toEqual([
-    "agy",
-    "--output-format", "stream-json",
-    "--model", "gemini-4-argon-high",
-    "--mode", "plan",
-    "-p",
-  ]);
+test("antigravity ignores effort max / null: the same composed id, never --effort", () => {
+  const max = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, effort: "max" });
+  const none = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, effort: null });
+  expect(max.antigravity?.modelId).toBe("gemini-4-neon-high");
+  expect(none.antigravity?.modelId).toBe("gemini-4-neon-high");
+  expect(max.cmd).toEqual([agy(), "acp"]);
 });
 
-test("antigravity ask mode maps to --mode accept-edits", () => {
-  const { cmd } = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, mode: "ask" });
-  expect(cmd).not.toContain("--dangerously-skip-permissions");
-  expect(cmd).toEqual([
-    "agy",
-    "--output-format", "stream-json",
-    "--model", "gemini-4-argon-high",
-    "--mode", "accept-edits",
-    "-p",
-  ]);
+test("a null mode resolves through the class default: Auto on a Google account, Full access on a key", () => {
+  const google = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, mode: null });
+  expect(google.antigravity?.mode).toBe("auto");
+  expect(google.antigravity?.acpMode).toBe("auto");
+  expect(google.cmd).toEqual([agy(), "acp"]);
+  const key = buildCommand(antigravityKeyHarness(), "hi", { ...antigravityDefaults, mode: null });
+  expect(key.antigravity?.mode).toBe("yolo");
+  expect(key.cmd).toEqual([agy(), "acp", "--dangerously-skip-permissions"]);
+  expect(key.antigravity?.acpMode).toBeNull();
 });
 
-test("antigravity resumeSessionId adds --conversation before -p", () => {
+test("extra directories become one --add-dir each, in order", () => {
   const { cmd } = buildCommand(builtin("antigravity"), "hi", {
     ...antigravityDefaults,
-    resumeSessionId: "conv-1",
+    extraDirectories: ["/w/a", "/w/b"],
   });
-  expect(cmd).toEqual([
-    "agy",
-    "--output-format", "stream-json",
-    "--model", "gemini-4-argon-high",
-    "--dangerously-skip-permissions",
-    "--conversation", "conv-1",
-    "-p",
-  ]);
-  expect(cmd.indexOf("--conversation")).toBeLessThan(cmd.indexOf("-p"));
+  expect(cmd).toEqual([agy(), "acp", "--add-dir", "/w/a", "--add-dir", "/w/b"]);
 });
 
-test("AGETOR_ANTIGRAVITY_ARGS is spliced before the trailing -p", () => {
-  process.env.AGETOR_ANTIGRAVITY_ARGS = "--foo bar";
+test("resumeSessionId is not an argv flag: the driver sends session/resume", () => {
+  const { cmd } = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, resumeSessionId: "conv-1" });
+  expect(cmd).toEqual([agy(), "acp"]);
+  expect(cmd).not.toContain("conv-1");
+});
+
+test("AGETOR_ANTIGRAVITY_ARGS changes nothing (the passthrough is gone)", () => {
+  process.env.AGETOR_ANTIGRAVITY_ARGS = "--worker --foo bar";
   const { cmd } = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults });
-  expect(cmd).toEqual([
-    "agy",
-    "--output-format", "stream-json",
-    "--model", "gemini-4-argon-high",
-    "--dangerously-skip-permissions",
-    "--foo", "bar",
-    "-p",
-  ]);
+  expect(cmd).toEqual([agy(), "acp"]);
+});
+
+test("every class takes all five modes: the skip flag is Full access only, and no Google-internal flag", () => {
+  const classes = [
+    ["google-account", builtin("antigravity")],
+    ["api-key", antigravityKeyHarness()],
+    ["enterprise", antigravityKeyHarness({ AGY_ADC_AUTH: "true" })],
+  ] as const;
+  const modes = [
+    ["ask", "accept-edits"],
+    ["askAll", "default"],
+    ["plan", "plan"],
+    ["auto", "auto"],
+    ["yolo", null],
+  ] as const;
+  for (const [cls, harness] of classes) {
+    for (const [mode, acpMode] of modes) {
+      const built = buildCommand(harness, "hi", { ...antigravityDefaults, mode, extraDirectories: ["/w/x"] });
+      expect(built.antigravity).toMatchObject({ mode, acpMode, signInClass: cls });
+      expect(built.cmd).toEqual([
+        agy(), "acp", "--add-dir", "/w/x",
+        ...(mode === "yolo" ? ["--dangerously-skip-permissions"] : []),
+      ]);
+      for (const flag of AGY_INTERNAL_FLAGS) expect(built.cmd).not.toContain(flag);
+    }
+  }
+});
+
+test("a Google account takes a non-Gemini model", () => {
+  const built = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, model: "claude-opus-5-5" });
+  expect(built.antigravity?.baseModel).toBe("claude-opus-5-5");
+});
+
+test("an unknown antigravity mode is refused on every class, never run in agy's own default", () => {
+  for (const harness of [builtin("antigravity"), antigravityKeyHarness()]) {
+    expect(() => buildCommand(harness, "hi", { ...antigravityDefaults, mode: "bogus" })).toThrow(/unknown antigravity mode/);
+  }
+});
+
+test("the fake antigravity driver resolves a null mode through the harness's class default", async () => {
+  // The scripted permission turn raises a card in every mode but Full access,
+  // so it shows which mode the fake was given. The kind-wide default (Auto)
+  // would raise one on the key harness too.
+  const { listPendingForTask } = await import("./interactions.ts");
+  const prev = process.env.AGETOR_ANTIGRAVITY_DRIVER;
+  process.env.AGETOR_ANTIGRAVITY_DRIVER = "fake";
+  const run = async (harness: Harness, taskId: string) => {
+    const status: string[] = [];
+    const handle = await spawnAgent({
+      taskId,
+      runId: `run-${taskId}`,
+      harness,
+      prompt: FAKE_FX_PERMISSION_PROMPT_MARKER,
+      cwd: "/tmp",
+      onChunk: (stream, data) => { if (stream === "status") status.push(data); },
+      opts: { ...antigravityDefaults, mode: null },
+    });
+    return { handle, status };
+  };
+  try {
+    const key = await run(antigravityKeyHarness(), "task-agy-fake-key");
+    expect(listPendingForTask("task-agy-fake-key")).toHaveLength(0);
+    expect(await key.handle.done).toBe(0);
+    expect(key.status).toContain("fake fx permission auto-allowed (yolo)");
+
+    const google = await run(builtin("antigravity"), "task-agy-fake-google");
+    expect(listPendingForTask("task-agy-fake-google")).toHaveLength(1);
+    google.handle.kill();
+  } finally {
+    if (prev === undefined) delete process.env.AGETOR_ANTIGRAVITY_DRIVER;
+    else process.env.AGETOR_ANTIGRAVITY_DRIVER = prev;
+  }
+});
+
+test("antigravity env: HOME = the harness home, plus the harness env", () => {
+  const { env } = buildCommand(antigravityKeyHarness({ GEMINI_API_KEY: "k", FOO: "bar" }), "hi", { ...antigravityDefaults, mode: "yolo" });
+  expect(env?.HOME).toBe("/tmp/agetor-agy-key-home");
+  expect(env?.GEMINI_API_KEY).toBe("k");
+  expect(env?.FOO).toBe("bar");
 });
 
 test("antigravity without a model throws", () => {
   expect(() =>
-    buildCommand(builtin("antigravity"), "hi", { mode: "auto", model: null, effort: null }),
+    buildCommand(builtin("antigravity"), "hi", { mode: "ask", model: null, effort: null }),
   ).toThrow("model is required for antigravity");
 });
 
-test("antigravity gemini-3.8-flash-high model id is emitted verbatim via --model (control)", () => {
-  const { cmd } = buildCommand(builtin("antigravity"), "hi", {
-    ...antigravityDefaults,
-    model: "gemini-3.8-flash-high",
-  });
-  expect(cmd[cmd.indexOf("--model") + 1]).toBe("gemini-3.8-flash-high");
-  expect(cmd).not.toContain("--effort");
+test("antigravity composes grouped base model + effort into the model id without --effort", async () => {
+  const discovery = await import("./agent-discovery.ts");
+  discovery.__testing.resetForTests();
+  const api = antigravityKeyHarness();
+  try {
+    const low = buildCommand(api, "hi", { mode: "ask", model: "gemini-4-argon", effort: "low" });
+    expect(low.antigravity?.modelId).toBe("gemini-4-argon-low");
+    expect(low.antigravity?.effort).toBe("low");
+    expect(low.cmd).not.toContain("--effort");
+
+    // A flat suffixed id stays verbatim (no effort to recover).
+    const flat = buildCommand(builtin("antigravity"), "hi", { ...antigravityDefaults, model: "gemini-3.8-flash-high" });
+    expect(flat.antigravity?.modelId).toBe("gemini-3.8-flash-high");
+
+    // Effort-less models stay verbatim even when effort is set and discovery is empty.
+    const orchEmpty = buildCommand(builtin("antigravity"), "hi", {
+      mode: "ask",
+      model: "gemini-pro-orchestrator-neon",
+      effort: "high",
+    });
+    expect(orchEmpty.antigravity?.modelId).toBe("gemini-pro-orchestrator-neon");
+    expect(orchEmpty.antigravity?.effort).toBeNull();
+
+    // With discovery populated, a discovered base composes its effort suffix
+    // while an effort-less discovered model still stays verbatim.
+    discovery.seedDiscoveryCache({ scope: "kind", kind: "antigravity" }, [
+      {
+        id: "gemini-4-neon",
+        label: "Gemini 4 Neon",
+        efforts: ["xhigh", "high"],
+        antigravity: { effortIds: { xhigh: "gemini-4-neon-xhigh", high: "gemini-4-neon-high" } },
+      },
+      { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
+    ]);
+    const neon = buildCommand(builtin("antigravity"), "hi", { mode: "ask", model: "gemini-4-neon", effort: "xhigh" });
+    expect(neon.antigravity?.modelId).toBe("gemini-4-neon-xhigh");
+
+    const orchDiscovered = buildCommand(builtin("antigravity"), "hi", {
+      mode: "ask",
+      model: "gemini-pro-orchestrator-neon",
+      effort: "high",
+    });
+    expect(orchDiscovered.antigravity?.modelId).toBe("gemini-pro-orchestrator-neon");
+  } finally {
+    discovery.__testing.resetForTests();
+  }
 });
 
 test("gemini 'ask' mode uses --approval-mode plan instead of --yolo", () => {
@@ -1590,7 +1622,7 @@ test("aliased gemini with a home override emits GEMINI_CLI_HOME (not HOME)", () 
 });
 
 // --- fx -----------------------------------------------------------------
-// fx — driven over ACP/stdio (fx-acp.ts), never tmux. The prompt rides over
+// fx — driven over ACP/stdio (fx-acp.ts). The prompt rides over
 // the ACP session/prompt call, not argv, so there's no argv-size budget to
 // enforce here (unlike claude/gemini). Mode rides as an env var
 // (FX_PERMISSION_MODE), not an argv flag; effort is silently ignored (no
@@ -1725,7 +1757,6 @@ test("fx AGETOR_FX_DRIVER=fake yields a fake handle and fires onSessionId with f
   expect(sessionId).toBe("fake-fx-session-task-fx-1");
   expect(handle).toBeDefined();
   expect(typeof handle.kill).toBe("function");
-  expect(typeof handle.writeInput).toBe("function");
   handle.kill();
 });
 
@@ -2759,7 +2790,8 @@ test.each(AGENTS)("AGENT_OPTIONS[%s] has unique ids and no 'default' placeholder
   expect(modeIds).not.toContain("default");
 
   const effortIds = efforts.map((m) => m.id);
-  expect(effortIds.length).toBeGreaterThan(0);
+  if (agent === "rovo") expect(effortIds).toEqual([]);
+  else expect(effortIds.length).toBeGreaterThan(0);
   expect(new Set(effortIds).size).toBe(effortIds.length);
   expect(effortIds).not.toContain("default");
 });
@@ -2789,13 +2821,19 @@ test("a config-dir alias launches with CLAUDE_CONFIG_DIR inline and never HOME (
 
 test("a codex alias re-homes inline via CODEX_HOME only", () => {
   expect(buildHarnessTerminalCommand(alias("codex", { home: "/cfg" }))).toBe(
-    "CODEX_HOME='/cfg/.codex' codex",
+    `CODEX_HOME='${path.join("/cfg", ".codex")}' codex`,
   );
 });
 
 test("an explicit bin override prepends its dir to PATH so the bare name resolves", () => {
   expect(buildHarnessTerminalCommand(alias("claude-code", { bin: "/opt/bin/claude" }))).toBe(
     "PATH='/opt/bin':$PATH claude",
+  );
+});
+
+test("a bin override whose name holds a space is quoted, so the shell runs that file", () => {
+  expect(buildHarnessTerminalCommand(alias("claude-code", { bin: "/home/me/tools/my claude" }))).toBe(
+    "PATH='/home/me/tools':$PATH 'my claude'",
   );
 });
 
@@ -3000,7 +3038,7 @@ test("opencode resolveBin: AGETOR_OPENCODE_BIN override, harness.bin wins over i
 test("harnessEnv drops a blank config-root key from the env map so the spawn reads the resolver's root (S17)", () => {
   expect(harnessEnv(alias("claude-code", { home: "/h/c", env: { CLAUDE_CONFIG_DIR: "", HOME: " ", FOO: "" } })))
     .toEqual({ CLAUDE_CONFIG_DIR: "/h/c", FOO: "" });
-  expect(harnessEnv(alias("codex", { home: "/h/x", env: { CODEX_HOME: "  " } }))).toEqual({ CODEX_HOME: "/h/x/.codex" });
+  expect(harnessEnv(alias("codex", { home: "/h/x", env: { CODEX_HOME: "  " } }))).toEqual({ CODEX_HOME: path.join("/h/x", ".codex") });
   // A non-blank value still wins, as before.
   expect(harnessEnv(alias("codex", { home: "/h/x", env: { CODEX_HOME: "/pinned" } }))).toEqual({ CODEX_HOME: "/pinned" });
 });
@@ -3039,9 +3077,9 @@ test("opencode harnessEnv: a home pins HOME plus all four XDG dirs under it; the
   expect(harnessEnv(builtin("opencode"))).toEqual({});
   expect(harnessEnv(alias("opencode", { home: "/h/oc-2", env: { XDG_CACHE_HOME: "/elsewhere" } }))).toEqual({
     HOME: "/h/oc-2",
-    XDG_CONFIG_HOME: "/h/oc-2/.config",
-    XDG_DATA_HOME: "/h/oc-2/.local/share",
-    XDG_STATE_HOME: "/h/oc-2/.local/state",
+    XDG_CONFIG_HOME: path.join("/h/oc-2", ".config"),
+    XDG_DATA_HOME: path.join("/h/oc-2", ".local", "share"),
+    XDG_STATE_HOME: path.join("/h/oc-2", ".local", "state"),
     XDG_CACHE_HOME: "/elsewhere",
   });
 });
@@ -3051,8 +3089,9 @@ test("gemini harnessEnv stays GEMINI_CLI_HOME after the fall-through became an e
 });
 
 test("opencode buildHarnessTerminalCommand re-homes inline through HOME + XDG", () => {
-  expect(buildHarnessTerminalCommand(alias("opencode", { home: "/h" }))).toBe(
-    "HOME='/h' XDG_CONFIG_HOME='/h/.config' XDG_DATA_HOME='/h/.local/share' XDG_STATE_HOME='/h/.local/state' XDG_CACHE_HOME='/h/.cache' opencode",
+  const h = "/h";
+  expect(buildHarnessTerminalCommand(alias("opencode", { home: h }))).toBe(
+    `HOME='${h}' XDG_CONFIG_HOME='${path.join(h, ".config")}' XDG_DATA_HOME='${path.join(h, ".local", "share")}' XDG_STATE_HOME='${path.join(h, ".local", "state")}' XDG_CACHE_HOME='${path.join(h, ".cache")}' opencode`,
   );
 });
 
@@ -3095,7 +3134,6 @@ test.each(OC_CASES)("opencode argv: $name", ({ harness, opts, cmd }) => {
   expect(built.cmd).toEqual(cmd);
   // The prompt never rides in argv — the driver feeds it on stdin.
   expect(built.cmd).not.toContain("the prompt");
-  expect(built.deferredPrompt).toBeUndefined();
 });
 
 test("opencode resume returns a freshArgv: the same argv without -s, plus --title", () => {
@@ -3134,7 +3172,7 @@ test("opencode env: OPENCODE_DISABLE_AUTOUPDATE defaults to 1; a harness env val
   expect(buildCommand(builtin("opencode"), "p", { ...opencodeDefaults, cliVersion: V2 }).env).toEqual({ OPENCODE_DISABLE_AUTOUPDATE: "1" });
   const env = buildCommand(alias("opencode", { home: "/h", env: { OPENCODE_DISABLE_AUTOUPDATE: "0" } }), "p", { ...opencodeDefaults, cliVersion: V2 }).env;
   expect(env?.OPENCODE_DISABLE_AUTOUPDATE).toBe("0");
-  expect(env?.XDG_DATA_HOME).toBe("/h/.local/share");
+  expect(env?.XDG_DATA_HOME).toBe(path.join("/h", ".local", "share"));
   expect(env?.HOME).toBe("/h");
 });
 
@@ -3441,30 +3479,6 @@ test("claudeModelIdFromArg: the rule, a discovered cliId, and aliases still null
   });
 });
 
-test("claudeModelPickerFamily: the discovered alias rows own the family rows; no catalog keeps the frozen mapping", () => {
-  discoveryTesting.resetForTests();
-  expect(claudeModelPickerFamily("opus-5.5")).toBe("Opus");
-  withDiscovered(
-    { scope: "kind", kind: "claude-code" },
-    [
-      { id: "opus-6", alias: "opus" },
-      { id: "sonnet-6", alias: "sonnet" },
-      { id: "opus-5.5" },
-      { id: "fable-6", alias: "fable" },
-      { id: "haiku-6", alias: "haiku" },
-    ],
-    () => {
-      expect(claudeModelPickerFamily("opus-6")).toBe("Opus");
-      expect(claudeModelPickerFamily("sonnet-6")).toBe("Sonnet");
-      expect(claudeModelPickerFamily("fable-6")).toBe("Fable");
-      expect(claudeModelPickerFamily("haiku-6")).toBe("Haiku");
-      // No longer the alias target: the picker would land on a different version.
-      expect(claudeModelPickerFamily("opus-5.5")).toBeNull();
-      expect(claudeModelPickerFamily("mythos-5.2")).toBeNull();
-    },
-  );
-});
-
 test("claude effort env: known ids pass, a CLI-listed unknown id passes, an unlisted or malformed one is dropped", () => {
   discoveryTesting.resetForTests();
   const envFor = (model: string, effort: string) =>
@@ -3565,3 +3579,182 @@ test("Speed: claude adds the per-run fast setting only for a discovered fast mod
     expect(codex("gpt-6.1-sol", "fast").some((a) => a.includes("service_tier"))).toBe(false);
   });
 });
+
+// ── the `pipeline` MCP server of a pipeline step's launch ──
+
+const MCP_TOKEN = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+const MCP = { url: "http://127.0.0.1:4317/mcp/pipeline/step-1", token: MCP_TOKEN, stepTaskId: "step-1" };
+const mcpFor = (extra: Record<string, string>) => ({ ...MCP, ...extra });
+const launchText = (built: { cmd: string[]; env?: Record<string, string> }) => JSON.stringify([built.cmd, built.env ?? {}]);
+const claudeOpts = { model: "opus-4.8", effort: "high" };
+const codexOpts = { model: "gpt-5.5", effort: "high" };
+
+test("claude launch with a pipeline server: --mcp-config and the two tools allowed, before the prompt, no strict flag", () => {
+  const built = buildCommand(builtin("claude-code"), "do it", {
+    ...claudeOpts,
+    extraDirectories: ["/r/one"],
+    pipelineMcp: mcpFor({ claudeConfigPath: "/d/pipeline-mcp/step-1.claude.json" }),
+  });
+  const at = built.cmd.indexOf("--mcp-config");
+  expect(built.cmd.slice(at, at + 5)).toEqual([
+    "--mcp-config",
+    "/d/pipeline-mcp/step-1.claude.json",
+    "--allowedTools",
+    "mcp__pipeline__delegate",
+    "mcp__pipeline__helper_status",
+  ]);
+  expect(at).toBeGreaterThan(built.cmd.indexOf("--add-dir"));
+  // Both flags are variadic: the next argument has to be the terminator.
+  expect(built.cmd[at + 5]).toBe("--");
+  expect(built.cmd[built.cmd.length - 1]).toBe("do it");
+  expect(built.cmd).not.toContain("--strict-mcp-config");
+  expect(launchText(built)).not.toContain(MCP_TOKEN);
+});
+
+test("claude resume keeps the pipeline server flags", () => {
+  const built = buildCommand(builtin("claude-code"), "again", {
+    ...claudeOpts,
+    resumeSessionId: "sess-1",
+    pipelineMcp: mcpFor({ claudeConfigPath: "/d/c.json" }),
+  });
+  expect(built.cmd).toContain("--mcp-config");
+  expect(built.cmd).toContain("--resume");
+});
+
+test("codex launch with a pipeline server: the four -c overrides precede resume, and carry no token", () => {
+  const built = buildCommand(builtin("codex"), "do it", {
+    ...codexOpts,
+    resumeSessionId: "thread-1",
+    pipelineMcp: mcpFor({ envFile: "/d/pipeline-mcp/step-1.codex.env" }),
+  });
+  const overrides = [
+    'mcp_servers.pipeline.url="http://127.0.0.1:4317/mcp/pipeline/step-1"',
+    'mcp_servers.pipeline.bearer_token_env_var="PIPELINE_MCP_TOKEN"',
+    'mcp_servers.pipeline.default_tools_approval_mode="approve"',
+    // The step's own shell commands get the variable blanked.
+    'shell_environment_policy.set.PIPELINE_MCP_TOKEN=""',
+  ];
+  for (const value of overrides) {
+    const at = built.cmd.indexOf(value);
+    expect(built.cmd[at - 1]).toBe("-c");
+    expect(at).toBeLessThan(built.cmd.indexOf("resume"));
+  }
+  expect(launchText(built)).not.toContain(MCP_TOKEN);
+});
+
+test("without the file a kind reads the token from, claude and codex argv are unchanged", () => {
+  for (const [kind, opts] of [["claude-code", claudeOpts], ["codex", codexOpts]] as const) {
+    expect(buildCommand(builtin(kind), "p", { ...opts, pipelineMcp: MCP }).cmd)
+      .toEqual(buildCommand(builtin(kind), "p", opts).cmd);
+  }
+});
+
+test("a kind that delegates with the block ignores pipelineMcp in argv and env", () => {
+  for (const [kind, opts] of [
+    ["gemini", { model: "gemini-2.5-pro" }],
+    ["cursor", { model: "auto" }],
+  ] as const) {
+    const plain = buildCommand(builtin(kind), "p", opts);
+    const built = buildCommand(builtin(kind), "p", { ...opts, pipelineMcp: mcpFor({ claudeConfigPath: "/d/c.json", envFile: "/d/e" }) });
+    expect(built.cmd).toEqual(plain.cmd);
+    expect(launchText(built)).not.toContain(MCP_TOKEN);
+  }
+});
+
+// Every kind, from the table a new kind must join (not a list kept here): what
+// a launch handed a step's server puts in its argv, env and launch options.
+// The server reaches a kind exactly when its step prompt names the tool.
+test("every kind: only claude and codex argv gain the server's flags, only fx's launch options carry its entry, and no build holds the token", async () => {
+  const { claudeMcpArgs, codexMcpArgs } = await import("./pipeline-mcp-registration.ts");
+  const defaults: Record<AgentKind, Record<string, unknown>> = {
+    "claude-code": claudeDefaults,
+    codex: codexDefaults,
+    cursor: cursorDefaults,
+    gemini: geminiDefaults,
+    fx: fxDefaults,
+    antigravity: antigravityDefaults,
+    copilot: { mode: "auto", model: "gpt-5", runId: "run-1", sessionId: "sess-1" },
+    opencode: opencodeDefaults,
+    rovo: { mode: "ask", model: "auto" },
+  };
+  const full = { ...MCP, claudeConfigPath: "/d/pipeline-mcp.step-1.claude.json", envFile: "/d/pipeline-mcp.step-1.codex.env" };
+  const flags: Partial<Record<AgentKind, string[]>> = {
+    "claude-code": claudeMcpArgs(full.claudeConfigPath),
+    codex: codexMcpArgs(full.url),
+  };
+  /** `cmd` with the run `seq` taken out once. */
+  const without = (cmd: string[], seq: string[]) => {
+    const at = seq.length ? cmd.findIndex((_, i) => seq.every((arg, j) => cmd[i + j] === arg)) : -1;
+    return at < 0 ? cmd : [...cmd.slice(0, at), ...cmd.slice(at + seq.length)];
+  };
+  const kinds = Object.keys(AGENT_OPTIONS) as AgentKind[];
+  const rows: Array<{ kind: AgentKind; carried: boolean }> = [];
+  for (const kind of kinds) {
+    const plain = buildCommand(builtin(kind), "p", defaults[kind]);
+    const built = buildCommand(builtin(kind), "p", { ...defaults[kind], pipelineMcp: full });
+    // Everything the build returns: argv, env and any per-driver launch fields.
+    expect(JSON.stringify(built), kind).not.toContain(MCP_TOKEN);
+    // The flags are the only change to argv.
+    expect(without(built.cmd, flags[kind] ?? []), kind).toEqual(plain.cmd);
+    const inArgv = built.cmd.length > plain.cmd.length;
+    const inOptions = kind === "fx" && (fxLaunch(builtin(kind), { ...defaults[kind], pipelineMcp: full }).mcpServers?.length ?? 0) > 0;
+    rows.push({ kind, carried: inArgv || inOptions });
+  }
+  expect(rows).toEqual(kinds.map((kind) => ({ kind, carried: delegationChannelFor(kind) === "mcp" })));
+});
+
+test("fx launch options carry the one HTTP server entry, and none without pipelineMcp", () => {
+  expect(fxLaunch(builtin("fx"), { ...fxDefaults, pipelineMcp: MCP }).mcpServers).toEqual([
+    { type: "http", name: "pipeline", url: MCP.url, headers: [{ name: "Authorization", value: `Bearer ${MCP_TOKEN}` }] },
+  ]);
+  expect(fxLaunch(builtin("fx"), { ...fxDefaults }).mcpServers).toBeUndefined();
+});
+
+test("the fake MCP delegate turn calls the registered server with its token, and fails when none was registered", async () => {
+  const seen: Array<{ auth: string | null; body: any }> = [];
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      seen.push({ auth: req.headers.get("authorization"), body: await req.json() });
+      return Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "accepted" }], isError: false } });
+    },
+  });
+  const prevDriver = process.env.AGETOR_CLAUDE_DRIVER;
+  process.env.AGETOR_CLAUDE_DRIVER = "fake";
+  const run = async (pipelineMcp?: typeof MCP) => {
+    const chunks: Array<{ stream: string; data: string }> = [];
+    const handle = await spawnAgent({
+      taskId: "task-fake-mcp",
+      runId: `run-fake-mcp-${chunks.length}-${Math.random()}`,
+      harness: builtin("claude-code"),
+      prompt: `${FAKE_CLAUDE_MCP_DELEGATE_PROMPT_MARKER}[Reviewer:check [these] files]`,
+      cwd: "/tmp",
+      onChunk: (stream, data) => { chunks.push({ stream, data }); },
+      opts: { ...claudeOpts, ...(pipelineMcp ? { pipelineMcp } : {}) },
+    });
+    return { code: await handle.done, chunks };
+  };
+  try {
+    const ok = await run({ ...MCP, url: `http://127.0.0.1:${server.port}/mcp/pipeline/step-1` });
+    expect(ok.code).toBe(0);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.auth).toBe(`Bearer ${MCP_TOKEN}`);
+    expect(seen[0]!.body.params).toEqual({
+      name: "delegate",
+      arguments: { requests: [{ persona: "Reviewer", task: "check [these] files" }] },
+    });
+    expect(ok.chunks.map((c) => c.data).join("\n")).not.toContain(MCP_TOKEN);
+
+    const none = await run();
+    expect(none.code).toBe(1);
+    expect(seen).toHaveLength(1);
+  } finally {
+    await server.stop(true);
+    if (prevDriver === undefined) delete process.env.AGETOR_CLAUDE_DRIVER;
+    else process.env.AGETOR_CLAUDE_DRIVER = prevDriver;
+  }
+});
+
+// A `running` row left here is read by the files after this one (boot reconcile, the daemon's idle check).
+afterAll(() => dropNewTasks?.());

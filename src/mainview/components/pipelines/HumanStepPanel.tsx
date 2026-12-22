@@ -8,6 +8,7 @@ import { HandoffCard } from "@/components/handoff/HandoffCard";
 import { HandoffViewContext, stepNameFor, type HandoffViewValue } from "@/components/handoff/handoff-context";
 import { MdImageScopeContext, type MdImageScope } from "@/components/kanban/md-components";
 import { DiffDialog } from "@/components/kanban/DiffDialog";
+import { useSubmitScope } from "../../lib/dictation/submit-scope.ts";
 import { outgoingSteps, stepNameById } from "../../../shared/pipeline.ts";
 import type {
   PipelineGraph,
@@ -107,7 +108,14 @@ export function HumanStepPanel({
   const priorRounds = run.history.filter((h) => h.stepId === gate.stepId && h.human != null);
   const canReturn = comment.trim().length > 0;
 
-  const decide = async (decision: "accept" | "return") => {
+  // Accept and Return clear the comment and close the panel after the request.
+  // A transcript that lands in the comment box meanwhile waits for them (R-M2):
+  // after a failure it joins the comment still in the box, after a success it is
+  // offered behind a Copy button instead of being thrown away with the panel.
+  const submitScope = useSubmitScope();
+  const decide = (decision: "accept" | "return"): Promise<void> => submitScope.track(() => decideNow(decision));
+
+  const decideNow = async (decision: "accept" | "return") => {
     if (archived || busy) return;
     setBusy(true);
     setError(null);
@@ -141,7 +149,7 @@ export function HumanStepPanel({
       className="flex max-h-[85vh] w-[min(720px,92vw)] flex-col"
       labelledBy="pipeline-human-panel-title"
     >
-      <div data-testid="pipeline-human-panel" data-gate-seq={gate.seq} className="flex min-h-0 flex-col">
+      <div ref={submitScope.ref} data-testid="pipeline-human-panel" data-gate-seq={gate.seq} className="flex min-h-0 flex-col">
         <div className="flex items-start gap-2 border-b border-border px-4 py-3">
           <UserCheck className="mt-0.5 size-4 shrink-0 text-info" aria-hidden />
           <div className="min-w-0 flex-1">
@@ -186,7 +194,7 @@ export function HumanStepPanel({
                 onClick={() => setDiffOpen(true)}
               >
                 <GitCompare className="size-3" aria-hidden />
-                View changes
+                {t("View changes")}
               </Button>
             </div>
             {lastArrival ? (
@@ -271,6 +279,7 @@ export function HumanStepPanel({
             placeholder={t("Comment — required to return, optional to accept")}
             className="min-h-[70px] text-xs"
             disabled={archived}
+            dictate="prose"
           />
 
           <div className="mt-2 flex flex-wrap items-center gap-2">
