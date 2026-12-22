@@ -249,3 +249,13 @@ Cuando supere ~2000 líneas, archivar en `bitacora/<año>-Q<n>.md` y dejar aquí
 **Pendientes:** textos en inglés restantes (punto 16), app nativa de Linux sin probar (punto 14), turno real de Antigravity y Codex.
 
 **Aprendizaje:** antes de adoptar una sincronización, aplicar las migraciones a una copia de la base de datos real y comparar los datos: las pruebas no muestran que una migración cambie tus perfiles.
+
+## 2026-12-21 — Instalación de la v1.3.0 y app de Linux desde el fork
+
+**Hecho:** PR #15 fusionado e instalado (copia de la base de datos en `~/agetor-copia-2026-12-21`); 11 perfiles de Antigravity en `yolo`; ramas fusionadas borradas; app nativa compilada desde el fork.
+
+**Decisiones:**
+- [MiguelRumbo] Instalar la sincronización y limpiar las ramas sin uso.
+- [Claude] La app del fork busca actualizaciones en las releases del fork, no en las del original.
+
+**Aprendizaje:** `bun run build:linux` borra `artifacts-linux/`, incluido el binario `agetor` en uso.

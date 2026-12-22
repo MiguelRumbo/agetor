@@ -5,6 +5,7 @@
 ## Mapa
 
 - [CLAUDE.md](../CLAUDE.md) — reglas que aplican a todo cambio y la sección del fork (método de trabajo)
+- [**Compilar e instalar el fork**](guia-linux-fork.md) — qué ejecutar después de cada cambio
 - [Agetor en Linux](linux-port.md) — cómo se ejecuta, qué se verificó, arreglos, problemas conocidos y lo que se rompe en macOS
 - [Arquitectura](architecture/README.md) — un documento por subsistema (equivale a `docs/modulos/` del método)
 - [Bitácora](BITACORA.md) — historial de trabajo y decisiones del fork

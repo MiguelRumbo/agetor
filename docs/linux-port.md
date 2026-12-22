@@ -52,6 +52,14 @@ Con datos desechables y **Claude Code real** (Haiku), desde Chromium:
 
 **Síntoma:** un clic en un enlace solo mostraba un error. **Causa:** `/open-external` responde 501 sin escritorio. **Arreglo:** ante un 501, `api.openExternal` abre una pestaña (solo `http`, `https` y `mailto`) y lo recuerda para abrir sin esperar al core la siguiente vez.
 
+## App de escritorio nativa desde el fork
+
+`bun run build:linux` compila la app con los cambios del fork. **Borra `artifacts-linux/`**, donde vive el binario `agetor`: después hay que ejecutar `scripts/linux.sh build`, o compilar la app en un worktree aparte. El instalador queda en `artifacts-linux/Agetor-linux-<arch>.tar.gz` (extraer y ejecutar `./installer`).
+
+La app descarga sola las actualizaciones, así que `DEFAULT_UPDATE_BASE_URL` (`scripts/build-channel.ts`) apunta a las releases del fork y no a las del original, que pisarían los cambios. Como el fork no publica releases, no se actualiza sola: se recompila. No instalar la app publicada por `alamops/agetor`.
+
+Verificado el 2026-12-21: compila, `verify-release.ts --linux-bundle` la da por buena y arranca (core y ventana) con un `HOME` desechable. No se revisó la interfaz dentro de la ventana.
+
 ## Qué se verificó tras la sincronización (2026-12-22, Linux x86_64, Bun 1.4.5)
 
 Con `scripts/linux.sh`, un directorio de datos desechable y un `codex` de mentira:
