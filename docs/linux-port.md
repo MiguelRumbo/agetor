@@ -24,11 +24,11 @@ Agetor corre en Linux como **core compilado + UI en el navegador**:
 
 ```bash
 bun install
-scripts/linux.sh build     # vite build + binario artifacts-linux/agetor-linux-<arch>
-scripts/linux.sh start     # arranca core + UI e imprime la URL (compila si falta algo)
+scripts/linux.sh build     # bun install + vite build + binario artifacts-linux/agetor-linux-<arch>
+scripts/linux.sh start     # arranca core + UI e imprime la URL (compila si falta algo o cambió el commit)
 scripts/linux.sh open      # abre la URL en el navegador
 scripts/linux.sh status
-scripts/linux.sh stop      # los agentes siguen vivos en sus procesos; el próximo start los reengancha
+scripts/linux.sh stop      # espera hasta 15 s; los agentes siguen vivos en sus procesos; el próximo start los reengancha
 ```
 
 - Datos en `~/.agetor` (override: `AGETOR_DATA_DIR`). Para desarrollo usa otro directorio, p. ej. `AGETOR_DATA_DIR=~/.agetor-dev`.
@@ -36,6 +36,21 @@ scripts/linux.sh stop      # los agentes siguen vivos en sus procesos; el próxi
 - El navegador usa el **token maestro** (está en el hash de la URL, nunca en la query), así que la UI tiene acceso a las mismas rutas que la app de escritorio. Se guarda con permisos 0600 en `$AGETOR_DATA_DIR/linux-run/token`. Queda en el historial del navegador: es aceptable para uso personal en local.
 - El CLI (`artifacts-linux/agetor-linux-<arch> ls`, `add`, `logs`, …) se conecta al mismo core a través de `agetor-core.json`.
 - Para desarrollo de la UI con HMR sigue sirviendo `scripts/dev-headless.sh` (core desde el código fuente + Vite dev).
+
+## Adaptación de la sincronización (2026-12-21)
+
+Con datos desechables y **Claude Code real** (Haiku), desde Chromium:
+
+| Prueba | Resultado |
+|---|---|
+| Confiar en la carpeta, responder una pregunta y que escriba un archivo | ✅ Pasa a **Review** |
+| Reiniciar el core a mitad de un turno | ✅ Reconecta con el mismo agent host y termina |
+| Pestaña de cambios, enlace externo en pestaña nueva, borrar la tarea | ✅ |
+| Perfil de Antigravity en `yolo` por CLI | ✅ (sin turno real de `agy`) |
+
+### Enlaces externos en el navegador (`src/mainview/lib/api.ts`)
+
+**Síntoma:** un clic en un enlace solo mostraba un error. **Causa:** `/open-external` responde 501 sin escritorio. **Arreglo:** ante un 501, `api.openExternal` abre una pestaña (solo `http`, `https` y `mailto`) y lo recuerda para abrir sin esperar al core la siguiente vez.
 
 ## Qué se verificó tras la sincronización (2026-12-22, Linux x86_64, Bun 1.4.5)
 
@@ -135,7 +150,7 @@ Con `scripts/linux.sh`, un directorio de datos desechable y un `codex` de mentir
 | Notificaciones del SO | `src/bun/headless-notifications.ts:271` | El core headless no notifica fuera de macOS | Baja |
 | "Mostrar en el explorador" | `revealPath` solo existe en el escritorio (`src/bun/index.ts`) | La ruta responde 501 en headless | Baja |
 | Arrastrar archivos con ruta real | `src/bun/drag-pasteboard.ts` (AppKit) | Devuelve `[]`. Usar los botones Files/Folder o `@ruta` | Baja |
-| Actualizaciones | `/updates/status` → 501 en headless | Se actualiza con `git pull` + `scripts/linux.sh build` | n/a |
+| Actualizaciones | `/updates/status` → 501 en headless | Se actualiza con `scripts/linux.sh stop`, copia de `~/.agetor/agetor.sqlite*`, `git pull` y `scripts/linux.sh start` | n/a |
 | Ejecutar en segundo plano al iniciar sesión | `src/bun/background-derive.ts:98` | Deshabilitado fuera de macOS. Alternativa futura: unidad systemd `--user` | Baja |
 | Selector nativo de archivos para referencias (botones Files/Folder del prompt) | `/refs/pick` → 501 en headless | Hay que escribir `@ruta` en el prompt. Los proyectos sí tienen fallback (ver arriba) | Media |
 | La UI dejó de cargar una vez (2026-11-15), sin causa conocida | `scripts/linux.sh` | El core del script no tiene modo idle (`AGETOR_DAEMON_IDLE_MS=0`) y siguió vivo, según `~/.agetor/daemon.log`. Lo que se apaga a los 5 min son los cores que arranca el CLI `agetor` cuando no encuentra uno. Ahora `core.log`/`ui.log` se anexan con marca `=== start …`: si vuelve a pasar, mirar ahí antes del `restart` | Media |
@@ -157,11 +172,12 @@ Este fork no se usa en macOS, así que lo siguiente se documenta pero no se arre
 - `scripts/linux.sh` es solo para Linux. En macOS se usa la app (`bun run build`).
 - `src/bun/caller-fs.ts`: en darwin conserva exactamente los flags anteriores (`-f %HT`, `-L`); el `case` solo añade alternativas en minúsculas. No verificado en macOS.
 - `SelectProjectsDialog.tsx`: el fallback solo se activa con un 501, que la app de escritorio no devuelve.
+- El fork quitó los workflows de GitHub Actions: no hay CI ni releases (`architecture/linux.md` y `windows.md` siguen describiendo los del upstream).
 - No se ha cambiado nada más del camino de macOS (Electrobun, ayudantes nativos, firma y actualizaciones).
 
 ## Siguientes pasos
 
-1. Probar con Claude Code real: crear una tarea, responder una pregunta, revisar el diff y hacer commit.
+1. Probar un turno real de Antigravity y de Codex.
 2. Reproducir como usuario no root los 6 tests deterministas que siguen fallando.
 3. Ventana nativa: el upstream ya la trae (`bun run build:linux`, [architecture/linux.md](architecture/linux.md)). Falta probarla en este equipo y decidir si sustituye a `scripts/linux.sh`.
 4. Windows: el mismo core bajo WSL2, con la UI desde el navegador de Windows por `localhost`.

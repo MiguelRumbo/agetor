@@ -174,6 +174,8 @@ El código donde vivían estas piezas ya no existe, así que no había dónde co
 - **Estado en la rama:** el medidor sigue activo. La prueba tiene una excepción solo para ese archivo (`FORK_NETWORK_FILES`).
 - **Propuesta:** dejarlo. Copilot CLI no ofrece otra forma de ver la cuota.
 
+- **Hecho (2026-12-21):** se deja el medidor.
+
 #### 14. Dos formas de usar Agetor en Linux
 
 - **Fork:** `scripts/linux.sh` (core + navegador). Probado en esta sincronización.
@@ -185,10 +187,19 @@ El código donde vivían estas piezas ya no existe, así que no había dónde co
 - El del fork (`linux-terminal.ts`) y el nuevo del upstream hacen casi lo mismo. Se usa el del fork porque entiende `ptyxis` (Ubuntu 24.10 en adelante).
 - **Propuesta:** quedarse con uno cuando el del upstream cubra ese caso.
 
+- **Hecho (2026-12-21):** se deja el lanzador del fork.
+
 #### 16. Textos que siguen en inglés
 
 - Quedan en inglés frases armadas por partes, buena parte de la salida nueva del CLI y el aviso «reconnected to the agent host after agetor restart».
 - **Propuesta:** otra pasada de traducción cuando te estorben.
+
+- **Avance (2026-12-21):** traducidos el tablero, el panel de tarea, las tarjetas y el inicio. Quedan Ajustes, el diálogo de Git, la barra de cuentas, Pipelines, el gestor de extensiones, los estados de la pestaña Runs y algunos textos sueltos («1 tasks», «Select projects…», «drifted»).
+
+### Cambios al adoptar (2026-12-21)
+
+- La migración `098` pasa los perfiles de Antigravity en `auto` a `ask`; se vuelven a poner en `yolo` a mano (ver el plan).
+- Se quitaron los 4 workflows. En la próxima sincronización darán conflicto modificado/borrado: volver a borrarlos.
 
 ### Compilación y pruebas
 

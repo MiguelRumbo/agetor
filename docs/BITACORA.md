@@ -228,3 +228,24 @@ Cuando supere ~2000 líneas, archivar en `bitacora/<año>-Q<n>.md` y dejar aquí
 
 **Descartado:**
 - Mantener tmux en el fork: obligaría a llevar aparte todo el arranque de agentes del upstream.
+
+## 2026-12-21 — Adaptar la sincronización del upstream (v1.3.0)
+
+**Contexto:** se pidió comparar la rama de sincronización con `main`, adaptarla y comprobar que todo siga funcionando. Plan: `docs/plans/2026-12-21-adaptar-sincronizacion-upstream.md`.
+
+**Hecho:**
+- `scripts/linux.sh`: reinstala dependencias, recompila al cambiar de commit y espera 15 s al parar.
+- enlaces externos en pestaña del navegador; textos del tablero, panel de tarea e inicio en español.
+- workflows de GitHub quitados.
+- prueba con Claude Code real y datos desechables (ver `docs/linux-port.md`).
+
+**Decisiones:**
+- [MiguelRumbo] Arreglar, probar, copiar la base de datos y abrir PR a `main`.
+- [MiguelRumbo] Perfiles de Antigravity en `yolo` tras migrar; `revisor-agy` se queda en Gemini.
+- [MiguelRumbo] Quitar los workflows del upstream.
+- [Claude] Cerrar los pendientes 13 y 15 dejando lo que había.
+- [Claude] El 501 de enlaces se resuelve en un solo punto (`api.openExternal`).
+
+**Pendientes:** textos en inglés restantes (punto 16), app nativa de Linux sin probar (punto 14), turno real de Antigravity y Codex.
+
+**Aprendizaje:** antes de adoptar una sincronización, aplicar las migraciones a una copia de la base de datos real y comparar los datos: las pruebas no muestran que una migración cambie tus perfiles.
