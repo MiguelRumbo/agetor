@@ -45,7 +45,7 @@ export function PipelinePicker({
   const selectedPipeline = value ? (pipelines.find((p) => p.id === value) ?? null) : null;
   const items = useMemo<PickerItem[]>(
     () => [
-      { value: NONE, label: "No pipeline", testId: "pipeline-picker-none", searchText: "none no pipeline" },
+      { value: NONE, label: t("No pipeline"), testId: "pipeline-picker-none", searchText: "none no pipeline" },
       ...pipelines.map((p) => ({
         value: p.id,
         label: p.name,
@@ -66,13 +66,13 @@ export function PipelinePicker({
         partsTestId="pipeline-picker"
         id={id}
         aria-describedby={describedBy}
-        aria-label="Pipeline"
+        aria-label={t("Pipeline")}
         labelId={labelId}
         value={value ?? NONE}
         onChange={(v) => onChange(v === NONE ? null : v)}
         items={items}
         searchable
-        emptyLabel="No matches."
+        emptyLabel={t("No matches.")}
         trailing={pipelines.length === 0 ? "No pipelines yet." : undefined}
         disabled={disabled}
         renderValue={() =>

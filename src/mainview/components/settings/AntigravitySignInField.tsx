@@ -34,7 +34,7 @@ const SIGN_IN_DESCRIPTION: Record<AntigravitySignInClass, string> = {
 
 export const SIGN_IN_ITEMS: Array<{ value: AntigravitySignInClass; label: string }> = [
   { value: "google-account", label: "Google account" },
-  { value: "api-key", label: "Gemini API key" },
+  { value: "api-key", label: t("Gemini API key") },
   { value: "enterprise", label: "Gemini Enterprise" },
 ];
 

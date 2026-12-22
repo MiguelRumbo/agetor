@@ -3,6 +3,7 @@ import { Check, ChevronDown, Search } from "lucide-react";
 import { Input } from "./input";
 import { cn } from "@/lib/utils";
 import { IDENTIFIER_INPUT_PROPS } from "@/lib/identifier-input";
+import { t } from "@/lib/i18n";
 
 export interface SearchSelectItem {
   value: string;
@@ -182,7 +183,7 @@ export function SearchSelect({
           )}
           <div className="max-h-64 overflow-y-auto py-1">
             {ordered.length === 0 ? (
-              <div className="px-3 py-2 text-xs text-muted-foreground">No matches.</div>
+              <div className="px-3 py-2 text-xs text-muted-foreground">{t("No matches.")}</div>
             ) : (
               ordered.map((item) => {
                 const active = item.value === value;

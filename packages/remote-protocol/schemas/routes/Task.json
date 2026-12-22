@@ -328,6 +328,12 @@
     "runningSubagents": {
       "type": "number"
     },
+    "queuedInputs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/QueuedInputView"
+      }
+    },
     "stalledSince": {
       "type": [
         "number",
@@ -517,7 +523,8 @@
         "fx",
         "antigravity",
         "opencode",
-        "copilot"
+        "copilot",
+        "rovo"
       ]
     },
     "Speed": {
@@ -1476,6 +1483,9 @@
                 "cleanRetryOf": {
                   "type": "string"
                 },
+                "capBypass": {
+                  "type": "boolean"
+                },
                 "memberReasons": {
                   "type": "array",
                   "items": {
@@ -1519,7 +1529,8 @@
                     "member-disabled",
                     "member-unavailable",
                     "manual-switch",
-                    "switch-now"
+                    "switch-now",
+                    "primary-return"
                   ]
                 }
               },
@@ -1535,6 +1546,9 @@
               "type": "null"
             }
           ]
+        },
+        "autoFailover": {
+          "type": "boolean"
         },
         "scheduledSwitch": {
           "anyOf": [
@@ -1648,6 +1662,10 @@
           "items": {
             "$ref": "#/definitions/TaskReference"
           }
+        },
+        "inserted": {
+          "type": "boolean",
+          "const": true
         }
       },
       "required": [
@@ -2002,6 +2020,67 @@
         "error"
       ],
       "additionalProperties": false
+    },
+    "QueuedInputView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/QueuedInputViewState"
+        },
+        "source": {
+          "$ref": "#/definitions/QueuedInputViewSource"
+        },
+        "text": {
+          "type": "string"
+        },
+        "hidden": {
+          "type": "boolean"
+        },
+        "pos": {
+          "type": "number"
+        },
+        "echoedRunId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "createdAt": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "state",
+        "source",
+        "text",
+        "hidden",
+        "pos",
+        "echoedRunId",
+        "createdAt"
+      ],
+      "additionalProperties": false
+    },
+    "QueuedInputViewState": {
+      "type": "string",
+      "enum": [
+        "queued",
+        "sending",
+        "uncertain"
+      ]
+    },
+    "QueuedInputViewSource": {
+      "type": "string",
+      "enum": [
+        "launch",
+        "turn",
+        "swap-hold",
+        "behind-queue",
+        "steer"
+      ]
     }
   },
   "$id": "https://agetor.dev/schemas/remote/routes/Task.json",

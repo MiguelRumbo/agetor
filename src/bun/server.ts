@@ -1,3 +1,4 @@
+import { answerHostPrompt, answerHostQuestions, hostCardOf, noteSdkTaskColumnChanged } from "./claude-sdk-driver.ts";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
@@ -18,12 +19,13 @@ import {
 } from "./antigravity-caller.ts";
 import { antigravitySignInClass } from "../shared/antigravity-gate.ts";
 import { callerProjectTree, gateCallerPath, probePaths } from "./caller-fs.ts";
-import { readTextNoFollow } from "./no-follow.ts";
 import { openFileBytes, settleFileBytes } from "./core-file-read.ts";
 import { PROJECT_CAPABILITY_PATHSPECS } from "./ref-tree.ts";
 import { taskDirExists, writeTaskDirFileAtomic } from "./task-dir-fs.ts";
 import { DISCLAIM_PREF_KEY, isDisclaimOffValue } from "./disclaim.ts";
 import { applyDisclaimPreferenceWrite } from "./disclaim-switch.ts";
+import { applyKeepAwakePreferenceWrite } from "./keep-awake.ts";
+import { KEEP_AWAKE_PREF, parseKeepAwakePreference } from "../shared/keep-awake.ts";
 import { childEnv, coreSpawn } from "./core-spawn.ts";
 import {
   tasks,
@@ -56,8 +58,9 @@ import { notificationTargetTaskId } from "./notification-hooks.ts";
 import { COMPANION_ENABLED } from "../shared/build-flags.ts";
 import { planApprovalFlipsToAuto } from "../shared/plan-approval.ts";
 import { MAC_NAME_PREF, validateMacName } from "./remote/mac-name.ts";
-import { DEVICE_ID_RE, buildRemoteAccessStatus, detachPhoneTerminal, listDevices, readLog, revokeAllDevices, revokeDevice } from "./remote/remote-status.ts";
-import { HIDDEN_CONTINUATION_REFUSAL, activeRunCount, effectiveAgentProfile, backgroundAgentsHoldTask, isScheduledSwitchUnderway, appendRunStatusLine, archiveTask, beginManualAccountSwitch, cancelFxAutoResume, cancelHarnessRetryForTask, cancelScheduledAccountSwitch, claimTaskForAccountSwitch, clearManualAccountSwitch, createTask, crossKindPickReset, deleteOrphanWorktree, deleteTask, flushPendingAssistantNote, hiddenTaskNoun, invalidatePendingClaudePlanCache, isOrphanedPipelineStep, listWorktrees, minCliVersionError, rearmRetriesAfterCooldownClear, releaseTaskAccountSwitch, startTask, switchTaskAccountNow, SwitchAccountRefusedError, cancelRun, reconcileTaskSession, resumeFxRecovery, sendInput, subscribe, subscribeGlobal, teardownBranchesForTask, unarchiveTask, removeTaskRepository, worktreeGitStatus } from "./orchestrator.ts";
+import { DEVICE_ID_RE, buildRemoteAccessStatus, listDevices, readLog, revokeAllDevices, revokeDevice } from "./remote/remote-status.ts";
+import { legacyNoteFor } from "./legacy-tmux/index.ts";
+import { HIDDEN_CONTINUATION_REFUSAL, activeRunCount, queuedInputViews, removeQueuedInput, reorderQueuedInputs, sendQueuedInputAgain, type QueueRouteResult, answerTrustCard, backgroundTasksOf, stopBackgroundTask, stopSubagent, liveRunTaskIds, effectiveAgentProfile, backgroundAgentsHoldTask, isScheduledSwitchUnderway, appendRunStatusLine, archiveTask, beginManualAccountSwitch, cancelFxAutoResume, cancelHarnessRetryForTask, cancelScheduledAccountSwitch, claimTaskForAccountSwitch, clearManualAccountSwitch, createTask, crossKindPickReset, deleteOrphanWorktree, deleteTask, flushPendingAssistantNote, hiddenTaskNoun, invalidatePendingClaudePlanCache, isOrphanedPipelineStep, listWorktrees, minCliVersionError, rearmRetriesAfterCooldownClear, rearmRetriesAfterHarnessEnable, releaseTaskAccountSwitch, startTask, switchTaskAccountNow, SwitchAccountRefusedError, cancelRun, reconcileTaskSession, resumeFxRecovery, restartClaudeSession, sendInput, subscribe, subscribeGlobal, teardownBranchesForTask, unarchiveTask, removeTaskRepository, worktreeGitStatus } from "./orchestrator.ts";
 import { checkoutSessionBranch, importClaudeSessions, retryImport } from "./claude-session-import.ts";
 import { scanOpencodeSessions } from "./opencode-session-scan.ts";
 import { importOpencodeSessions, retryOpencodeImport } from "./opencode-session-import.ts";
@@ -109,6 +112,7 @@ import { buildTaskDelta } from "./task-delta-route.ts";
 import { readDragPasteboardPaths } from "./drag-pasteboard.ts";
 import { listGitHubTokens, setGitHubToken, deleteGitHubToken } from "./github-tokens.ts";
 import {
+  answerFakeClaudeAsk,
   buildHarnessTerminalCommand,
   harnessEnv,
   isValidEnvKey,
@@ -117,36 +121,23 @@ import {
 } from "./agents.ts";
 import type { UpdaterSnapshot } from "./updater.ts";
 import {
-  bundledTmuxAvailable,
-  bundledTmuxPath,
-  getTmuxSource,
-  isBundledTmuxBin,
-  resolveTmuxBin,
-  setTmuxSource,
-  terminfoDirsFor,
-  TMUX_SOURCE_KEY,
-  tmuxSocketArgs,
-  type TmuxSource,
-} from "./tmux-resolution.ts";
-import { buildTmuxAttachCommand } from "./tmux-attach.ts";
+  awaitTerminalLaunch,
+  NoLinuxTerminalError,
+  spawnLinuxTerminal,
+  spawnWindowsTerminal,
+  terminalLaunchErrorMessage,
+  usesLinuxTerminalLauncher,
+  usesWindowsTerminalLauncher,
+} from "./terminal-launch.ts";
 import { launchLinuxHarnessTerminal, resolveLinuxTerminalArgv } from "./linux-terminal.ts";
-import { awaitTerminalLaunch, spawnWindowsTerminal, terminalLaunchErrorMessage, usesWindowsTerminalLauncher } from "./terminal-launch.ts";
-import { IS_WINDOWS } from "./platform.ts";
-import {
-  answerTmuxPromptInPane,
-  dismissAskModalForMessage,
-  driveAskAnswers,
-  healWindowSize,
-  jsonlPathFor,
-  rebuildEventsFromJsonl,
-  resolveAskCard,
-  sessionExists,
-  sessionNameFor,
-  type PromptAction,
-} from "./claude-tmux.ts";
-import { formatAnswersMessage, planAskAnswers } from "./claude-questions.ts";
+import { rebuildEventsFromJsonlFile, rebuildWindowFromJsonlFile, type JsonlRebuildResult } from "./jsonl-rebuild.ts";
+import { getDbRpc } from "./db-rpc.ts";
+import { CORE_HEARTBEAT_MS, CORE_HEARTBEAT_PARAM, type CoreHeartbeatFrame } from "../shared/core-heartbeat.ts";
+import { questionAnswer } from "./claude-cards.ts";
+import { jsonlPathFor, rememberClaudeCwd } from "./claude-session-path.ts";
 import { CURSOR_ASK_SKIP_FOLLOWUP, cursorAskAnswersFromLabels, cursorAskReply, formatCursorAskFollowup } from "../shared/cursor-ask.ts";
 import {
+  GitAccessError,
   MULTI_REPO_CONCURRENCY,
   getAheadCount,
   getTaskDiff,
@@ -158,10 +149,10 @@ import {
   headBranchState,
   listBranches,
   remoteSyncState,
+  repoMetadataPaths,
   repoRoot,
 } from "./worktree.ts";
 import { isMultiRepoTask } from "../shared/multi-repo.ts";
-import { oauthCodeErrorText, validateOAuthCode } from "../shared/oauth-code.ts";
 import {
   attachSocket,
   closeTerminal,
@@ -261,13 +252,10 @@ import {
   normalizeReplyText,
   opencodeAskAnswerFromBody,
   recordCursorAskToolResult,
-  answerTmuxPrompt,
   findFxPermissionById,
   findTmuxPromptById,
   getAskQuestionsById,
   listPendingForTask,
-  TMUX_CODE_ANSWER,
-  TMUX_ENTER_ANSWER,
   pendingCountsByTask,
   type AskQuestionsAnswer,
 } from "./interactions.ts";
@@ -332,13 +320,17 @@ import type {
   MirrorRestoreResult,
   SwitchAccountRefusal,
   SwitchAccountResult,
+  QuitTasksChoice,
 } from "../shared/types.ts";
-import { REMOTE_ACCESS_PREF_KEY, validateBranchName } from "../shared/types.ts";
-import { armForceQuit, broadcastAppEvent, hasAppEventListeners, requestQuitCompletely, subscribeAppEvents } from "./quit-guard.ts";
+import { QUIT_TASKS_CHOICES, REMOTE_ACCESS_PREF_KEY, validateBranchName } from "../shared/types.ts";
+import { armForceQuit, broadcastAppEvent, hasAppEventListeners, requestQuitCompletely, requestQuitStopTasks, subscribeAppEvents } from "./quit-guard.ts";
 import { BOOT_GATE_EXEMPT_ALWAYS, BOOT_GATE_EXEMPT_HEADLESS, gateRoutesUntilReady } from "./boot-gate.ts";
 import { DICTATION_MAX_BODY_BYTES, createDictationService, dictationFailure, type DictationService } from "./dictation/service.ts";
 import { DRAFT_TEXT_MAX_LENGTH, type DraftAppendRefused } from "./db-core/ops/backlog-ops.ts";
 import { isDictationPreferenceKey } from "../shared/dictation.ts";
+import type { ClaudeExtRoute } from "../shared/claude-ext.ts";
+import { claudeExtAccountSwitchedOff, claudeExtForgetHarness, claudeExtTaskChanged, getClaudeExt } from "./claude-ext/index.ts";
+import { CLAUDE_EXT_PREF_PREFIX, makeClaudeExtRoutes } from "./claude-ext/routes.ts";
 import {
   BackgroundStartError,
   getBackgroundStatus,
@@ -452,7 +444,7 @@ async function withRunningSubagents(t: Task): Promise<Task & { runningSubagents:
   // `stalledSince` rides the same decoration: transient in-memory server
   // state (the turn-stall watchdog's mark) that the DB-derived Task can't
   // carry — see stall-registry.ts.
-  return { ...t, runningSubagents, stalledSince: stalledSince(t.id) };
+  return { ...t, runningSubagents, stalledSince: stalledSince(t.id), queuedInputs: await queuedInputViews(t.id) };
 }
 
 /** `GET /tasks`'s `archived` and `keep` params (`TaskListArchived`). An
@@ -713,6 +705,14 @@ function unauthorized(req: Request): Response {
   );
 }
 
+/** `runs` with the note of any run an earlier build started that this core still follows (`legacyNote`, never stored). */
+export function withLegacyNotes<T extends { id: string }>(list: T[]): Array<T & { legacyNote?: string }> {
+  return list.map((r) => {
+    const note = legacyNoteFor(r.id);
+    return note === null ? r : { ...r, legacyNote: note };
+  });
+}
+
 // Who may call what is decided ONCE, before any handler runs, by the route
 // policy walker (`applyRoutePolicy` over `ROUTE_POLICY`, route-policy.ts): it
 // resolves the caller from the Authorization header (master → "app", CLI token
@@ -751,7 +751,7 @@ function authed<F extends (req: any) => Response | Promise<Response>>(fn: F): F 
  *  `agetor answer` at once) is refused before it can type into the pane: the
  *  drive's identity check can't tell an Enter-only or code screen from the
  *  same screen still on the pane a moment after the first answer. */
-const tmuxAnswersInFlight = new Set<string>();
+const cardAnswersInFlight = new Set<string>();
 
 const WS_TICKET_TTL_MS = 30_000;
 const wsTickets = new Map<string, { terminalId: string; expiresAt: number }>();
@@ -930,6 +930,13 @@ async function backlogGuard(req: { params: { id: string } } & Request): Promise<
   return null;
 }
 
+/** The answer of a queue route: the queue after the change, or the refusal's status and text. */
+function queueRouteResponse(req: Request, result: QueueRouteResult): Response {
+  return result.ok
+    ? json({ queuedInputs: result.queuedInputs }, { headers: corsHeaders(req) })
+    : json({ error: result.error }, { status: result.status, headers: corsHeaders(req) });
+}
+
 /** Shared precondition for the cursor-plan-mutation routes (PATCH edit,
  *  approve): the task must exist and not be archived. Mirrors `backlogGuard`
  *  — same archived-freeze policy applied to the `plans` JSON column. */
@@ -1085,6 +1092,24 @@ function agentProfileModelError(model: string): string | null {
 function agentProfileOptionalField(value: unknown): string | null {
   if (typeof value !== "string") return null;
   return value.trim() || null;
+}
+
+/** An edit or copy across harness kinds must not inherit picks Rovo cannot launch.
+ *  A profile needs a concrete model even though a task can default to null. */
+async function rovoProfileReset(from: string, to: Harness | null) {
+  if (to?.kind !== "rovo" || from === to.id || (await harnesses.getByIdOrKind(from))?.kind === "rovo") return null;
+  return { ...crossKindPickReset(to), model: DEFAULT_MODEL.rovo };
+}
+
+function rovoProfileError(harness: Harness | null, picks: AgentProfilePatch): string | null {
+  if (harness?.kind !== "rovo") return null;
+  const defaults = crossKindPickReset(harness);
+  if (
+    (picks.model !== undefined && picks.model !== DEFAULT_MODEL.rovo) ||
+    (picks.mode != null && picks.mode !== defaults.mode) ||
+    picks.effort != null || (picks.speed !== undefined && picks.speed !== defaults.speed) || picks.maxMode
+  ) return "Rovo CLI requires model auto and Ask mode with no effort, speed or Max overrides";
+  return null;
 }
 
 /**
@@ -1665,14 +1690,28 @@ const notAvailableHeadless = (req: Request) =>
     { status: 501, headers: corsHeaders(req) },
   );
 
+/**
+ * Whether the text in this request was typed by the person (migration 104): the body says so (`claimed`), and the caller is
+ * the desktop app (master token) or the phone (a device the router authenticated). The claim is needed because the app also
+ * sends text it wrote itself (Commit & push, Resolve conflicts with a PR's title, quoted diff lines, saved drafts). It is
+ * ignored from the CLI token, which any program running as the user can read and use. Claude gets such text as the person's
+ * own (`origin: {kind: "human"}`).
+ */
+function typedByPerson(req: Request, claimed: unknown): boolean {
+  if (claimed !== true) return false;
+  const caller = callerOf(req);
+  return caller === "app" || caller === "device";
+}
+
 // A Claude session's folder comes from the transcript, not the request, so the
 // route table can't gate it up front (`pathParamsExempt` on the import route).
 // For a CLI-token caller the importer calls this before its first in-process
 // touch of the folder: the folder is probed in a disclaimed child and a
 // refusal message comes back (D24). The app caller passes no gate.
-function sessionCwdGate(req: Request): { gateCwd?: (cwd: string) => Promise<string | null> } {
+// `createdByCli` goes with it: the tasks an import makes are the CLI's.
+function sessionCwdGate(req: Request): { gateCwd?: (cwd: string) => Promise<string | null>; createdByCli?: boolean } {
   if (callerOf(req) !== "cli") return {};
-  return { gateCwd: async (cwd) => (await gateCallerPath(cwd, "cli", "exists"))?.error ?? null };
+  return { createdByCli: true, gateCwd: async (cwd) => (await gateCallerPath(cwd, "cli", "exists"))?.error ?? null };
 }
 
 // Env keys whose value is an account's config root: the core resolves it
@@ -1715,11 +1754,12 @@ function validateHarnessPath(value: string, field: string): { value: string } | 
  * gate as the path a consumer will touch. Refused for every caller. Other
  * keys pass unchecked.
  */
-function validateHarnessEnv(env: Record<string, string>): { env: Record<string, string> } | { error: string } {
+function validateHarnessEnv(env: Record<string, string>, kind: AgentKind): { env: Record<string, string> } | { error: string } {
   for (const [key, value] of Object.entries(env)) {
     if (!HARNESS_ENV_ROOT_KEYS.has(key)) continue;
     const trimmed = value.trim();
     if (trimmed === "") continue;
+    if (kind === "rovo" && key === "HOME") return { error: "Rovo CLI does not support a custom home" };
     if (hasParentSegment(trimmed)) return { error: `env ${key} must not contain ".." path segments` };
     // Checked on the value as given: one with leading whitespace is absolute
     // only after trimming, but the spawn and every consumer use it untrimmed.
@@ -1973,7 +2013,7 @@ async function previewFile(req: Request, opts: { followSymlinks: boolean; twin: 
   });
 }
 
-/** The device, log, preview and phone-terminal routes answer this when the build ships without the Companion. */
+/** The device, log and preview routes answer this when the build ships without the Companion. */
 function companionUnavailable(req: Request): Response {
   return json({ error: "the Companion is not available in this build", code: "companion-unavailable" }, { status: 404, headers: corsHeaders(req) });
 }
@@ -1993,7 +2033,7 @@ export function startApiServer(
      *  core, `"handoff"` is the app taking the port over (a login-item core
      *  parks instead of exiting). Without it the route keeps its original
      *  remove-creds-and-exit behavior. */
-    onShutdownRequest?: (mode: "stop" | "handoff") => void;
+    onShutdownRequest?: (mode: "stop" | "handoff", opts?: { stopTasks?: boolean }) => void;
     /** Resolves once the caller's boot restore is done (boot-gate.ts). Until
      *  then every route but the ownership probes waits, so a core can bind —
      *  claim the port, take it over from a live core — before it restores. */
@@ -2176,6 +2216,17 @@ export function startApiServer(
   };
   const dictationTooLarge = (req: Request) =>
     json({ error: "the recording is too large", code: "too-long" }, { status: 413, headers: corsHeaders(req) });
+
+  // Claude's MCP servers, plugins, skills, rules, hooks and account. Nothing is built or started before the first request.
+  const claudeExtRoutes = makeClaudeExtRoutes({
+    ext: getClaudeExt,
+    gateAccounts: gateStackMemberRoots,
+    restartSession: restartClaudeSession,
+    taskChanged: claudeExtTaskChanged,
+    tell: broadcastAppEvent,
+    headers: corsHeaders,
+  });
+  const claudeExt = (route: ClaudeExtRoute) => authed((req: Request) => claudeExtRoutes.handle(route, req));
 
   // The routes object is built first and registered in route-table.ts, so the in-process remote router calls the very
   // handlers Bun serves (docs/specs/remote-readiness-spec.md "Remote router and route policy").
@@ -2424,6 +2475,7 @@ export function startApiServer(
                 // The profile validated before the clone, not a post-clone
                 // re-read — an internal argument, never a body field.
                 ...(launchProfile ? { resolvedAgentProfile: launchProfile } : {}),
+                createdByCli: callerOf(req) === "cli",
               });
               if ("error" in created) {
                 eli5Error = created.error;
@@ -2543,7 +2595,39 @@ export function startApiServer(
               if (repo.branch) managed.add(repo.branch);
             }
           }
-          return json(await listBranches(dir, { exclude: managed }), { headers: corsHeaders(req) });
+          try {
+            const caller = callerOf(req);
+            let metadata: Awaited<ReturnType<typeof repoMetadataPaths>> = null;
+            if (caller !== "app") {
+              // A linked worktree's .git pointer can name a protected backing
+              // repository. Resolve its metadata under caller authority (no
+              // AgetorGit grant), probe every path the caller would read, then
+              // pin ref enumeration to those checked dirs.
+              metadata = await repoMetadataPaths(dir, { gitHelper: false });
+              if (metadata) {
+                for (const p of new Set([metadata.root, metadata.gitDir, metadata.commonDir])) {
+                  const refusal = await gateCallerPath(p, caller ?? "cli", "exists");
+                  if (refusal) return gateRefusalResponse(req, refusal);
+                }
+              }
+            }
+            return json(
+              await listBranches(metadata ? metadata.root : dir, {
+                exclude: managed,
+                ...(metadata ? { repo: metadata } : {}),
+                gitHelper: caller === "app",
+              }),
+              { headers: corsHeaders(req) },
+            );
+          } catch (err) {
+            if (err instanceof GitAccessError) {
+              return json(
+                { error: err.message, code: "git-access-denied" },
+                { status: 403, headers: corsHeaders(req) },
+              );
+            }
+            throw err;
+          }
         }),
       },
 
@@ -2582,7 +2666,7 @@ export function startApiServer(
         POST: authed(async (req) => {
           const { path: p } = (await req.json().catch(() => ({}))) as { path?: string };
           if (!p) return json({ error: "path required" }, { status: 400, headers: corsHeaders(req) });
-          const result = await gitFetch(p);
+          const result = await gitFetch(p, { caller: callerOf(req) });
           if (!result.ok) {
             return json({ error: result.error ?? "git fetch failed" }, { status: 400, headers: corsHeaders(req) });
           }
@@ -2599,7 +2683,7 @@ export function startApiServer(
           const { path: p, branch } = (await req.json().catch(() => ({}))) as { path?: string; branch?: string };
           if (!p) return json({ error: "path required" }, { status: 400, headers: corsHeaders(req) });
           if (!branch) return json({ error: "branch required" }, { status: 400, headers: corsHeaders(req) });
-          const result = await gitPull(p, branch);
+          const result = await gitPull(p, branch, { caller: callerOf(req) });
           if (!result.ok) {
             return json({ error: result.error ?? "git pull failed" }, { status: 400, headers: corsHeaders(req) });
           }
@@ -2616,7 +2700,7 @@ export function startApiServer(
           const { path: p, branch } = (await req.json().catch(() => ({}))) as { path?: string; branch?: string };
           if (!p) return json({ error: "path required" }, { status: 400, headers: corsHeaders(req) });
           if (!branch) return json({ error: "branch required" }, { status: 400, headers: corsHeaders(req) });
-          const result = await gitPush(p, branch);
+          const result = await gitPush(p, branch, { caller: callerOf(req) });
           if (!result.ok) {
             return json({ error: result.error ?? "git push failed" }, { status: 400, headers: corsHeaders(req) });
           }
@@ -3440,6 +3524,23 @@ export function startApiServer(
         }),
       },
 
+      "/github/pull-reviews": {
+        GET: authed(async (req) => {
+          const url = new URL(req.url);
+          const dir = url.searchParams.get("path");
+          const number = Number(url.searchParams.get("number"));
+          if (!dir) return json({ error: "path required" }, { status: 400, headers: corsHeaders(req) });
+          if (!Number.isInteger(number) || number <= 0) {
+            return json({ error: "valid pull request number required" }, { status: 400, headers: corsHeaders(req) });
+          }
+          const result = await gitHost.pullReviews({ dir, number });
+          if (!result.ok) {
+            return json({ error: result.error }, { status: 400, headers: corsHeaders(req) });
+          }
+          return json(result, { headers: corsHeaders(req) });
+        }),
+      },
+
       "/github/pull-review-threads": {
         GET: authed(async (req) => {
           const url = new URL(req.url);
@@ -3731,6 +3832,7 @@ export function startApiServer(
             storedBaseSha,
             liveHead,
             listBranches: url.searchParams.get("branches") !== "none",
+            caller: callerOf(req),
           });
           if (!result.ok) return json({ error: result.error }, { status: 400, headers: corsHeaders(req) });
           return json(result, { headers: corsHeaders(req) });
@@ -4670,7 +4772,8 @@ export function startApiServer(
           const all = await preferences.list();
           const app = callerOf(req) === "app";
           for (const key of Object.keys(all)) {
-            if (key.startsWith(MODEL_CATALOG_PREF_PREFIX)) delete all[key];
+            // `claudeExt:*` rows are the extensions manager's own records, which name servers and connectors.
+            if (key.startsWith(MODEL_CATALOG_PREF_PREFIX) || key.startsWith(CLAUDE_EXT_PREF_PREFIX)) delete all[key];
             else if (!app && isDictationPreferenceKey(key)) delete all[key];
           }
           return json(all, { headers: corsHeaders(req) });
@@ -4699,6 +4802,13 @@ export function startApiServer(
             // probes: this route is `app+cli` and the CLI token is readable
             // by an agent, so letting it plant rows would let it shape the
             // model pickers (and the effort ids they offer) for every surface.
+            return json(
+              { error: "this preference is managed by the server", code: "server-managed" },
+              { status: 403, headers: corsHeaders(req) },
+            );
+          }
+          if (req.params.key.startsWith(CLAUDE_EXT_PREF_PREFIX)) {
+            // Which connectors a launch denies is read from here, and an agent can read the CLI token.
             return json(
               { error: "this preference is managed by the server", code: "server-managed" },
               { status: 403, headers: corsHeaders(req) },
@@ -4764,20 +4874,15 @@ export function startApiServer(
             await preferences.set(req.params.key, cleaned);
             return new Response(null, { status: 204, headers: corsHeaders(req) });
           }
-          if (req.params.key === TMUX_SOURCE_KEY) {
-            // Which tmux binary the core runs belongs to the desktop-only
-            // `POST /tmux-source`; this generic key route must not be a way
-            // around that for the CLI token. The app caller goes through the
-            // same validation and `setTmuxSource`, so the in-memory cache
-            // `resolveTmuxBin()` reads never disagrees with the stored value.
-            if (callerOf(req) === "cli") return desktopOnlyResponse(req, corsHeaders);
-            if (body.value !== "system" && body.value !== "bundled") {
-              return json({ error: "source must be 'system' or 'bundled'" }, { status: 400, headers: corsHeaders(req) });
-            }
-            if (body.value === "bundled" && !bundledTmuxAvailable()) {
-              return json({ error: "bundled tmux is not available in this build" }, { status: 409, headers: corsHeaders(req) });
-            }
-            await setTmuxSource(body.value);
+          if (req.params.key === KEEP_AWAKE_PREF) {
+            // Validated and normalized rather than stored opaquely: the value
+            // selects a behavior, and the in-memory controller applies it now
+            // (the setting's hint promises "no relaunch needed"). An unknown
+            // value falls back to the default instead of pinning the machine
+            // awake or asleep by accident.
+            const next = parseKeepAwakePreference(body.value);
+            await preferences.set(KEEP_AWAKE_PREF, next);
+            applyKeepAwakePreferenceWrite(next, (m) => console.log(m));
             return new Response(null, { status: 204, headers: corsHeaders(req) });
           }
           await preferences.set(req.params.key, body.value);
@@ -4795,7 +4900,7 @@ export function startApiServer(
       // so every other database call (nearly every request) waits for its
       // duration (the stats' `compactEstimateSec`). It is refused while any
       // run is live — a stalled writer would freeze the streaming transcripts
-      // and miss tmux/JSONL events — and while a retention pass is mid-yield
+      // and miss transcript events — and while a retention pass is mid-yield
       // (its writes would interleave with the rebuild). Opts out of the idle
       // timeout: a large database can take minutes.
       "/db/compact": {
@@ -4989,45 +5094,6 @@ export function startApiServer(
         }),
       },
 
-      // tmux source: which binary drives the claude-code harness. The UI
-      // reads this to render the install dialog + settings toggle. Writing
-      // here flips the preference; the next `checkAllHarnesses()` call
-      // (polled on `/agents` every 2s) reflects the change.
-      "/tmux-source": {
-        GET: authed((req) =>
-          json(
-            {
-              source: getTmuxSource(),
-              bundledAvailable: bundledTmuxAvailable(),
-              bundledPath: bundledTmuxPath(),
-              resolvedBin: resolveTmuxBin(),
-            },
-            { headers: corsHeaders(req) },
-          )),
-        POST: authed(async (req) => {
-          const body = (await req.json().catch(() => ({}))) as { source?: unknown };
-          if (body.source !== "system" && body.source !== "bundled") {
-            return json(
-              { error: "source must be 'system' or 'bundled'" },
-              { status: 400, headers: corsHeaders(req) },
-            );
-          }
-          // Reject if bundled is requested but the binary isn't present in
-          // this build. The dialog already disables that option client-side,
-          // so this is belt-and-suspenders: prevents the preference from
-          // falling out of sync with reality if any future client misses the
-          // disabled check.
-          if (body.source === "bundled" && !bundledTmuxAvailable()) {
-            return json(
-              { error: "bundled tmux is not available in this build" },
-              { status: 409, headers: corsHeaders(req) },
-            );
-          }
-          await setTmuxSource(body.source as TmuxSource);
-          return json({ ok: true, source: body.source }, { headers: corsHeaders(req) });
-        }),
-      },
-
       // Boot-seed endpoint for the topbar usage tracker
       // (docs/plans/harness-usage-tracker.md, Wave C1): every persisted
       // `HarnessQuota` snapshot, one per harness that's ever been polled.
@@ -5047,7 +5113,10 @@ export function startApiServer(
       // their own status independently.
       "/harnesses": {
         GET: authed(async (req) => {
-          const statuses = await checkAllHarnesses();
+          // `?fresh=1` (onboarding's Check again, a user who just signed in)
+          // bypasses the cached login probes; the polls read from cache.
+          const fresh = new URL(req.url).searchParams.get("fresh") === "1";
+          const statuses = await checkAllHarnesses(fresh ? { freshAuth: true } : undefined);
           // D-14: turn on a disabled built-in harness the first time its CLI
           // shows up installed, BEFORE the response is built, so the
           // `harnesses.list()` read below already shows the flipped rows.
@@ -5091,12 +5160,12 @@ export function startApiServer(
           if (
             body.kind !== "claude-code" && body.kind !== "codex" &&
             body.kind !== "cursor" && body.kind !== "gemini" && body.kind !== "fx" &&
-            body.kind !== "antigravity" && body.kind !== "opencode" && body.kind !== "copilot"
+            body.kind !== "antigravity" && body.kind !== "opencode" && body.kind !== "copilot" && body.kind !== "rovo"
           ) {
             return json(
               {
                 error:
-                  "kind must be 'claude-code', 'codex', 'cursor', 'gemini', 'fx', 'antigravity', 'opencode', or 'copilot'",
+                  "kind must be 'claude-code', 'codex', 'cursor', 'gemini', 'fx', 'antigravity', 'opencode', 'copilot', or 'rovo'",
               },
               { status: 400, headers: corsHeaders(req) },
             );
@@ -5128,6 +5197,9 @@ export function startApiServer(
           // No `..` components (M7); stored as given (R-S7) — see
           // `validateHarnessPath`.
           const homeNorm = home ? validateHarnessPath(home, "home") : null;
+          if (body.kind === "rovo" && home) {
+            return json({ error: "Rovo CLI does not support a custom home" }, { status: 400, headers: corsHeaders(req) });
+          }
           if (homeNorm && "error" in homeNorm) {
             return json({ error: homeNorm.error }, { status: 400, headers: corsHeaders(req) });
           }
@@ -5148,7 +5220,7 @@ export function startApiServer(
               rawEnv[k] = v;
             }
           }
-          const envNorm = validateHarnessEnv(rawEnv);
+          const envNorm = validateHarnessEnv(rawEnv, body.kind);
           if ("error" in envNorm) return json({ error: envNorm.error }, { status: 400, headers: corsHeaders(req) });
           const env = envNorm.env;
           const envRefusal = await gateHarnessEnvPaths(req, env);
@@ -5218,9 +5290,10 @@ export function startApiServer(
             // can be thousands of files). Keep the request alive so a slow
             // volume cannot trip Bun's 255 s idle cap after the stack is saved.
             server.timeout(req, 0);
-            const mirror = await mirrorStack(stack, {});
+            // Nothing else of the result leaves the core: `replaced` holds hashes of the accounts' own values.
+            const { copied, warnings } = await mirrorStack(stack, {});
             return json(
-              { stack: (await harnessStacks.get(stack.id, { warnings: true })) ?? stack, warnings: stack.warnings, mirror },
+              { stack: (await harnessStacks.get(stack.id, { warnings: true })) ?? stack, warnings: stack.warnings, mirror: { copied, warnings } },
               { status: 201, headers: corsHeaders(req) },
             );
           } catch (err) {
@@ -5343,11 +5416,12 @@ export function startApiServer(
               || body.input.kind !== undefined
               || body.input.mirrorMode !== undefined;
             if (mirrorRelevant) server.timeout(req, 0);
-            const mirror = mirrorRelevant
+            // Only these two leave the core, as after POST.
+            const { copied, warnings } = mirrorRelevant
               ? await mirrorStack(stack, {})
               : { copied: [], warnings: [] };
             return json(
-              { stack: (await harnessStacks.get(stack.id, { warnings: true })) ?? stack, warnings: stack.warnings, mirror },
+              { stack: (await harnessStacks.get(stack.id, { warnings: true })) ?? stack, warnings: stack.warnings, mirror: { copied, warnings } },
               { headers: corsHeaders(req) },
             );
           } catch (err) {
@@ -5466,6 +5540,8 @@ export function startApiServer(
           const applyEnabled = async () => {
             if (typeof body.enabled !== "boolean") return;
             await harnesses.setEnabled(req.params.id, body.enabled);
+            // Once, when it is switched off: the manager may be opened for it again on purpose.
+            if (!body.enabled && current.enabled && current.kind === "claude-code") claudeExtAccountSwitchedOff(current.id);
             // Re-enabling a harness that was previously excluded from every
             // discovery sweep (disabled harnesses are skipped — see
             // model-discovery.ts's discoveryTargets) needs its own probe now
@@ -5473,7 +5549,16 @@ export function startApiServer(
             // Disabling needs no such trigger: getHarnessModelMap already
             // skips disabled harnesses, so it drops out of the picker
             // immediately with no probe required.
-            if (body.enabled) void refreshHarnessModels(req.params.id);
+            if (body.enabled) {
+              void refreshHarnessModels(req.params.id);
+              // A stack task blocked because this account was disabled (or
+              // because the retry cap was reached while it was away) can run
+              // again now: re-arm its countdown instead of leaving it parked
+              // until another member's reset or a manual Run.
+              void rearmRetriesAfterHarnessEnable(req.params.id).catch((err) => {
+                console.warn(`[agetor] re-arming stack retries after enabling ${req.params.id} failed:`, err);
+              });
+            }
           };
           if (!hasConfigPatch) {
             await applyEnabled();
@@ -5495,6 +5580,9 @@ export function startApiServer(
           if (typeof body.profileMcpServers === "boolean") patch.profileMcpServers = body.profileMcpServers;
           if (typeof body.label === "string") patch.label = body.label.trim();
           if ("home" in body) {
+            if (current.kind === "rovo" && body.home) {
+              return json({ error: "Rovo CLI does not support a custom home" }, { status: 400, headers: corsHeaders(req) });
+            }
             if (body.home == null || body.home === "") patch.home = null;
             else if (typeof body.home === "string" && path.isAbsolute(body.home)) {
               const norm = validateHarnessPath(body.home, "home");
@@ -5522,7 +5610,7 @@ export function startApiServer(
               }
               rawEnv[k] = v;
             }
-            const envNorm = validateHarnessEnv(rawEnv);
+            const envNorm = validateHarnessEnv(rawEnv, current.kind);
             if ("error" in envNorm) return json({ error: envNorm.error }, { status: 400, headers: corsHeaders(req) });
             const envRefusal = await gateHarnessEnvPaths(req, envNorm.env);
             if (envRefusal) return envRefusal;
@@ -5632,6 +5720,8 @@ export function startApiServer(
             // 409 with its conversation untouched (review R13-S2).
             const copies = await collectHarnessSessionCopies(req.params.id);
             await harnesses.delete(req.params.id);
+            // Only now, or a check under way writes its record back. It waits for that check, so the answer does not wait for it.
+            void claudeExtForgetHarness(req.params.id);
             await removeHarnessSessionCopies(copies);
             // The row (and, with it, its provenance rows) is gone, so the
             // account's mirror backups and records can never be restored. Best effort:
@@ -5784,15 +5874,20 @@ export function startApiServer(
           if (typeof opencodeServer === "object") {
             return json({ error: opencodeServer.error }, { status: 400, headers: corsHeaders(req) });
           }
+          const picks = {
+            model,
+            effort: agentProfileOptionalField(body.effort),
+            mode: agentProfileOptionalField(body.mode),
+            speed: speedInput.speed ?? "off",
+            maxMode: body.maxMode === true,
+          } satisfies AgentProfilePatch;
+          const pickError = rovoProfileError(harness, picks);
+          if (pickError) return json({ error: pickError }, { status: 400, headers: corsHeaders(req) });
           try {
             const created = await agentProfiles.insert({
               name,
               harness: harness.id,
-              model,
-              effort: agentProfileOptionalField(body.effort),
-              mode: agentProfileOptionalField(body.mode),
-              speed: speedInput.speed ?? "off",
-              maxMode: body.maxMode === true,
+              ...picks,
               ...(opencodeServer !== undefined ? { opencodeServer } : {}),
               instructions,
               skills,
@@ -5841,16 +5936,13 @@ export function startApiServer(
           const nameError = agentProfileNameError(name);
           if (nameError) return bad(nameError);
 
-          let harnessId = source.harness;
-          if ("harness" in body) {
-            const harnessRef = typeof body.harness === "string" ? body.harness.trim() : "";
-            if (!harnessRef) return bad("harness required");
-            const harness = await harnesses.getByIdOrKind(harnessRef);
-            if (!harness) return bad(`unknown harness "${harnessRef}"`);
-            harnessId = harness.id;
-          }
-
-          const model = "model" in body ? (typeof body.model === "string" ? body.model.trim() : "") : source.model;
+          const harnessRef = "harness" in body ? (typeof body.harness === "string" ? body.harness.trim() : "") : source.harness;
+          if (!harnessRef) return bad("harness required");
+          const harness = await harnesses.getByIdOrKind(harnessRef);
+          if (!harness && "harness" in body) return bad(`unknown harness "${harnessRef}"`);
+          const harnessId = harness?.id ?? source.harness;
+          const inherited = await rovoProfileReset(source.harness, harness) ?? source;
+          const model = "model" in body ? (typeof body.model === "string" ? body.model.trim() : "") : inherited.model;
           const modelError = agentProfileModelError(model);
           if (modelError) return bad(modelError);
 
@@ -5873,6 +5965,19 @@ export function startApiServer(
             skills = parsedSkills.skills;
           }
 
+          const picks = {
+            model,
+            effort: "effort" in body ? agentProfileOptionalField(body.effort) : inherited.effort,
+            mode: "mode" in body
+              ? agentProfileOptionalField(body.mode)
+              : await modeAfterHarnessMove(inherited.mode, source.harness, harnessId) ?? inherited.mode,
+            speed: speedInput.speed ?? inherited.speed,
+            maxMode: "maxMode" in body ? body.maxMode === true : inherited.maxMode,
+            opencodeServer: opencodeServer ?? inherited.opencodeServer,
+          };
+          const pickError = rovoProfileError(harness, picks);
+          if (pickError) return bad(pickError);
+
           // Each copied worktree task resolves a git ref inside createTask.
           // A profile with many of those can outlast Bun's 255s idle ceiling,
           // which would kill the handler after the profile row already exists.
@@ -5886,19 +5991,12 @@ export function startApiServer(
               {
                 name,
                 harness: harnessId,
-                model,
-                effort: "effort" in body ? agentProfileOptionalField(body.effort) : source.effort,
-                mode: "mode" in body
-                  ? agentProfileOptionalField(body.mode)
-                  // A copy onto another account follows the PATCH rule.
-                  : await modeAfterHarnessMove(source.mode, source.harness, harnessId) ?? source.mode,
-                speed: speedInput.speed ?? source.speed,
-                maxMode: "maxMode" in body ? body.maxMode === true : source.maxMode,
-                opencodeServer: opencodeServer ?? source.opencodeServer,
+                ...picks,
                 instructions,
                 skills,
               },
               body.copyTasks === true,
+              { createdByCli: callerOf(req) === "cli" },
             );
             if ("notFound" in result) return bad("not found", 404);
             return json(
@@ -5934,7 +6032,8 @@ export function startApiServer(
             return json({ error: "invalid body" }, { status: 400, headers: corsHeaders(req) });
           }
           const body = raw as Record<string, unknown>;
-          const patch: AgentProfilePatch = {};
+          let patch: AgentProfilePatch = {};
+          let targetHarness: Harness | null = null;
 
           if ("name" in body) {
             const name = typeof body.name === "string" ? body.name.trim() : "";
@@ -5945,11 +6044,11 @@ export function startApiServer(
           if ("harness" in body) {
             const harnessRef = typeof body.harness === "string" ? body.harness.trim() : "";
             if (!harnessRef) return json({ error: "harness required" }, { status: 400, headers: corsHeaders(req) });
-            const harness = await harnesses.getByIdOrKind(harnessRef);
-            if (!harness) {
+            targetHarness = await harnesses.getByIdOrKind(harnessRef);
+            if (!targetHarness) {
               return json({ error: `unknown harness "${harnessRef}"` }, { status: 400, headers: corsHeaders(req) });
             }
-            patch.harness = harness.id;
+            patch.harness = targetHarness.id;
           }
           if ("model" in body) {
             const model = typeof body.model === "string" ? body.model.trim() : "";
@@ -5974,7 +6073,14 @@ export function startApiServer(
           }
           if (speedInput.speed !== undefined) patch.speed = speedInput.speed;
           if ("maxMode" in body) patch.maxMode = body.maxMode === true;
-          if (patch.harness !== undefined && patch.harness !== current.harness && !("mode" in body)) {
+          const editingPicks = "model" in patch || "mode" in patch || "effort" in patch || "speed" in patch || "maxMode" in patch;
+          if (!targetHarness && editingPicks) targetHarness = await harnesses.getByIdOrKind(current.harness);
+          const pickError = rovoProfileError(targetHarness, patch);
+          if (pickError) return json({ error: pickError }, { status: 400, headers: corsHeaders(req) });
+          const defaults = await rovoProfileReset(current.harness, targetHarness);
+          if (defaults) {
+            patch = { ...defaults, ...patch };
+          } else if (patch.harness !== undefined && patch.harness !== current.harness && !("mode" in body)) {
             const mode = await modeAfterHarnessMove(current.mode, current.harness, patch.harness);
             if (mode) patch.mode = mode;
           }
@@ -6389,8 +6495,8 @@ export function startApiServer(
       "/harnesses/:id/usage/refresh": {
         POST: authed(async (req) => {
           const force = new URL(req.url).searchParams.get("force");
-          // Forced is the stronger call (it skips the floor and consents to
-          // the Cursor IDE read), so an unknown value never falls into it.
+          // Forced is the stronger call (it skips the freshness floor), so an
+          // unknown value never falls into it.
           if (force !== null && force !== "0" && force !== "1") {
             return json({ error: "force must be 0 or 1" }, { status: 400, headers: corsHeaders(req) });
           }
@@ -6437,8 +6543,8 @@ export function startApiServer(
       // interactive prompt. This is the supported way to authenticate or
       // inspect a multi-account alias: `claude /login` run in this shell
       // writes credentials against the alias's own config dir, exactly as a
-      // real run would. macOS-only (osascript + Terminal.app), same as
-      // `/tasks/:id/open-tmux`.
+      // real run would. macOS uses osascript + Terminal.app, Windows Windows
+      // Terminal or cmd.exe, Linux the desktop's terminal emulator.
       "/harnesses/:id/open-terminal": {
         POST: authed(async (req) => {
           const harness = await harnesses.getByIdOrKind(req.params.id);
@@ -6469,7 +6575,7 @@ export function startApiServer(
               return json({ ok: true }, { headers: corsHeaders(req) });
             } catch (e) {
               return json(
-                { error: `Couldn't open Windows Terminal (wt.exe): ${e instanceof Error ? e.message : e}` },
+                { error: `Couldn't open Windows Terminal (wt.exe): ${e instanceof Error ? e.message : String(e)}` },
                 { status: 502, headers: corsHeaders(req) },
               );
             }
@@ -6521,6 +6627,15 @@ export function startApiServer(
               [process.env.COMSPEC || "cmd.exe", "/d", "/k", resolveBin(harness)],
               { env },
             );
+          } else if (usesLinuxTerminalLauncher()) {
+            // Linux: the desktop's terminal emulator runs the same POSIX command
+            // line Terminal.app gets on macOS, then the user's shell.
+            try {
+              proc = spawnLinuxTerminal(buildHarnessTerminalCommand(harness));
+            } catch (e) {
+              if (!(e instanceof NoLinuxTerminalError)) throw e;
+              return json({ error: e.message }, { status: 502, headers: corsHeaders(req) });
+            }
           } else {
             const script = toTerminalAppleScript(buildHarnessTerminalCommand(harness));
             // spawn-exempt(osascript): Terminal.app automation is Agetor's own Automation grant; /usr/bin/osascript is SIP-protected and spawned by absolute path so PATH can't swap it.
@@ -6570,6 +6685,7 @@ export function startApiServer(
               "cursor": getDiscoveredModels("cursor"),
               "gemini": getDiscoveredModels("gemini"),
               "antigravity": getDiscoveredModels("antigravity"),
+              "rovo": getDiscoveredModels("rovo"),
               "fx": getDiscoveredModels("fx"),
               "opencode": getDiscoveredModels("opencode"),
               "copilot": getDiscoveredModels("copilot"),
@@ -6607,6 +6723,7 @@ export function startApiServer(
               "cursor": getDiscoveredModels("cursor"),
               "gemini": getDiscoveredModels("gemini"),
               "antigravity": getDiscoveredModels("antigravity"),
+              "rovo": getDiscoveredModels("rovo"),
               "fx": getDiscoveredModels("fx"),
               "opencode": getDiscoveredModels("opencode"),
               "copilot": getDiscoveredModels("copilot"),
@@ -6650,6 +6767,7 @@ export function startApiServer(
           const agentParam = url.searchParams.get("agent");
           const workdir = url.searchParams.get("workdir");
           const branch = url.searchParams.get("branch")?.trim() || null;
+          const taskId = url.searchParams.get("task")?.trim() || null;
           if (!agentParam) {
             return json({ error: "agent required" }, { status: 400, headers: corsHeaders(req) });
           }
@@ -6687,17 +6805,30 @@ export function startApiServer(
               return json({ commands: [], extensions: [] }, { headers: corsHeaders(req) });
             }
           }
+          // A Claude session of a task with several repositories runs at the task's workspace root, which loads none of a
+          // repository's own servers, plugins or commands (docs/architecture/multi-repo-tasks.md). The folder comes from the
+          // task's own row, never from the caller: `task` is an id, not a path. An unknown id is ignored, so the answer is
+          // what it would be without it.
+          // `multiRepo=1` says the same before there is a task (the New Task form). Its root is not there yet: the data folder
+          // stands for it, which has nothing of a project in it either, and above it the same folders.
+          const sessionTask = taskId === null ? null : await tasks.get(taskId);
+          const sessionRoot = sessionTask
+            ? (isMultiRepoTask(sessionTask) ? (sessionTask.worktreePath ?? sessionTask.workdir) : null)
+            : url.searchParams.get("multiRepo") === "1" ? dataDir : null;
           return json(
             await listAgentCapabilities({
               agent: harness.kind,
               workdir,
               branch,
+              sessionRoot,
               harnessHome: harness.home,
               harnessEnv: harness.env,
+              caller,
               // Live-disk project capability files of a CLI caller's workdir are
               // read through a disclaimed `tar` child (D24); a ref (`branch`) is
-              // read from git objects and needs no loader.
-              ...(caller === "cli" && !branch
+              // read from git objects and needs no loader, but the workspace
+              // root of a multi-repository task is read from disk.
+              ...(caller === "cli" && (!branch || sessionRoot !== null)
                 ? {
                     projectTreeLoader: (root: string, shouldRead: (rel: string) => boolean) =>
                       callerProjectTree(root, "cli", PROJECT_CAPABILITY_PATHSPECS, shouldRead),
@@ -6839,7 +6970,7 @@ export function startApiServer(
           if (!repositories.ok) {
             return json({ error: repositories.error }, { status: 400, headers: corsHeaders(req) });
           }
-          const { fast: _legacyFast, speed: _rawSpeed, opencodeServer: _rawOpencodeServer, repositories: _rawRepositories, issueRepoPath: _rawIssueRepoPath, ...rest } = body;
+          const { fast: _legacyFast, speed: _rawSpeed, opencodeServer: _rawOpencodeServer, repositories: _rawRepositories, issueRepoPath: _rawIssueRepoPath, promptTyped, ...rest } = body as typeof body & { promptTyped?: unknown };
           const result = await createTask({
             ...rest,
             ...(speedInput.speed !== undefined ? { speed: speedInput.speed } : {}),
@@ -6848,6 +6979,10 @@ export function startApiServer(
             prompt: body.prompt,
             references,
             ...(repositories.value ? { repositories: repositories.value } : {}),
+          }, {
+            createdByCli: callerOf(req) === "cli",
+            // The person typed this prompt; `createTask` drops it for an issue-seeded prompt, which carries the issue's text.
+            ...(typedByPerson(req, promptTyped) && typeof body.prompt === "string" ? { typedPrompt: body.prompt } : {}),
           });
           if ("error" in result) {
             return json({ error: result.error }, { status: 400, headers: corsHeaders(req) });
@@ -7165,7 +7300,11 @@ export function startApiServer(
             await beginManualAccountSwitch(before.id, before.agent, patch.agent);
           }
           try {
-            const updated = await tasks.update(req.params.id, { ...patch, ...pickReset });
+            // An edit the person typed keeps a prompt theirs, but never makes one theirs that was not: a word changed in a
+            // prompt a program wrote leaves the rest of it in place.
+            // `tasks.update` decides from the flag the row holds when it writes, in the same statement (migration 104).
+            const keepPromptTyped = typeof patch.prompt === "string" && typedByPerson(req, rawPatch?.promptTyped);
+            const updated = await tasks.update(req.params.id, { ...patch, ...pickReset }, { keepPromptTyped });
             if (!updated) {
               await clearManualAccountSwitch(before.id);
               return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
@@ -7176,6 +7315,9 @@ export function startApiServer(
             if (before.column === "blocked" && updated.column !== "blocked") {
               removeTaskNotification(req.params.id, UNBLOCKED_REMOVAL_KINDS);
             }
+            // A card moved to Done keeps no idle Claude session: an idle one ends now, a working one once it is idle
+            // (docs/architecture/agent-host.md, "Idle Claude sessions").
+            if (updated.column === "done" && before.column !== "done") noteSdkTaskColumnChanged(req.params.id);
             // Moving a card out of `blocked` (or off an all-exhausted stack)
             // is the user taking the task back: an armed quota-reset retry
             // must not fire later and pull it into `running` again. Cancels
@@ -7341,7 +7483,7 @@ export function startApiServer(
           // the next owner, not a bad request.
           const status = !("error" in result)
             ? 200
-            : result.code === "imported-session"
+            : result.code === "imported-session" || result.code === "legacy-session"
             ? 409
             : result.code === "launches-frozen"
             ? 503
@@ -7856,7 +7998,8 @@ export function startApiServer(
       },
 
       "/tasks/:id/runs": {
-        GET: authed(async (req) => json(await runs.listForTask(req.params.id), { headers: corsHeaders(req) })),
+        // A run an earlier build started (followed from its process, §7.5) carries `legacyNote`: the panel shows it.
+        GET: authed(async (req) => json(withLegacyNotes(await runs.listForTask(req.params.id)), { headers: corsHeaders(req) })),
       },
 
       // Snapshot of the background/sub agents tracked for a task — drives the
@@ -7864,6 +8007,43 @@ export function startApiServer(
       // as a backstop to the live `subagent` SSE deltas.
       "/tasks/:id/subagents": {
         GET: authed(async (req) => json(await subagents.listForTask(req.params.id), { headers: corsHeaders(req) })),
+      },
+
+      // The background work an agent host reports for a Claude task: its `tasks` list (a subagent, a command, a monitor;
+      // ambient items marked) and the wake-ups Claude scheduled. This list, not the transcript, is what holds the card in
+      // Running (docs/architecture/harness-claude-code.md). 404: no such task; 409: no agent host serves it in this core.
+      "/tasks/:id/background-tasks": {
+        GET: authed(async (req) => {
+          if (!(await tasks.get(req.params.id))) return json({ error: "task not found" }, { status: 404, headers: corsHeaders(req) });
+          const list = backgroundTasksOf(req.params.id);
+          if (!list) return json({ error: "no agent host serves this task" }, { status: 409, headers: corsHeaders(req) });
+          return json(list, { headers: corsHeaders(req) });
+        }),
+      },
+
+      // Stop one subagent or command of a task's agent host (the host's `stop-task`); the main turn goes on. The id is one
+      // `GET /tasks/:id/background-tasks` lists now. 404: the task or that background task is not there; 409: no live host,
+      // or an ambient item; 503: the host is being reconnected; 502: the host did not take the command.
+      "/tasks/:id/background-tasks/:bgId/stop": {
+        POST: authed(async (req) => {
+          if (!(await tasks.get(req.params.id))) return json({ error: "task not found" }, { status: 404, headers: corsHeaders(req) });
+          const res = await stopBackgroundTask(req.params.id, req.params.bgId);
+          if (!res.ok) return json({ ok: false, error: res.error }, { status: res.status, headers: corsHeaders(req) });
+          return json({ ok: true }, { headers: corsHeaders(req) });
+        }),
+      },
+
+      // Stop one tab of a task: a subagent (or a command or monitor the run panel lists as a tab). The same mechanism as the
+      // route above (the host's `stop-task`); the main turn goes on. 200 `{ok:true}` once the host took it and confirmed;
+      // otherwise `{error}`: 404 the subagent is not known, 409 it is not running or this harness cannot stop one item,
+      // 503 the host is being reconnected, 502 the host did not confirm.
+      "/tasks/:id/subagents/:subId/stop": {
+        POST: authed(async (req) => {
+          if (!(await tasks.get(req.params.id))) return json({ error: "task not found" }, { status: 404, headers: corsHeaders(req) });
+          const res = await stopSubagent(req.params.id, req.params.subId);
+          if (!res.ok) return json({ error: res.error }, { status: res.status, headers: corsHeaders(req) });
+          return json({ ok: true }, { headers: corsHeaders(req) });
+        }),
       },
 
       // Everything the task's worktree changed vs its pinned base ref. Returns
@@ -7876,7 +8056,7 @@ export function startApiServer(
           if (repo && !(t.repositories ?? []).some((r) => r.name === repo)) {
             return json({ error: `unknown repository "${repo}"` }, { status: 400, headers: corsHeaders(req) });
           }
-          return json(await getTaskDiff(t, repo), { headers: corsHeaders(req) });
+          return json(await getTaskDiff(t, repo, { caller: callerOf(req) }), { headers: corsHeaders(req) });
         }),
       },
 
@@ -7917,7 +8097,7 @@ export function startApiServer(
           if (repo && !(t.repositories ?? []).some((r) => r.name === repo)) {
             return json({ error: `unknown repository "${repo}"` }, { status: 400, headers: corsHeaders(req) });
           }
-          const result = await getTaskDiffBlob(t, relPath, side, repo);
+          const result = await getTaskDiffBlob(t, relPath, side, repo, { caller: callerOf(req) });
           if (!result.ok) {
             return json({ error: result.error }, { status: result.status, headers: corsHeaders(req) });
           }
@@ -7943,112 +8123,6 @@ export function startApiServer(
               etag: result.etag,
             },
           });
-        }),
-      },
-
-      // Open the task's claude-code tmux session in a new Terminal.app window.
-      // The session name is deterministic (`agetor-<taskId-prefix>`) so we can
-      // look it up without consulting the run row. We probe tmux availability
-      // and session liveness up-front so the UI gets a clear, distinct error
-      // for each failure mode instead of an empty Terminal that immediately
-      // errors with "can't find session".
-      "/tasks/:id/open-tmux": {
-        POST: authed(async (req) => {
-          const task = await tasks.get(req.params.id);
-          if (!task) {
-            return json({ error: "task not found" }, { status: 404, headers: corsHeaders(req) });
-          }
-          const harness = await harnesses.getByIdOrKind(task.agent);
-          if (harness?.kind !== "claude-code") {
-            return json(
-              { error: "tmux attach is only available for claude-code tasks" },
-              { status: 400, headers: corsHeaders(req) },
-            );
-          }
-          const sessionName = sessionNameFor(task.id);
-          // Distinguish "tmux missing" from "session missing" — both would
-          // otherwise look like sessionExists() === false and tell the user
-          // to restart the task, which doesn't help when the real problem
-          // is the tmux binary itself. Mirror the resolution path used by
-          // checkHarness so the same install hint applies.
-          const tmuxBin = resolveTmuxBin();
-          const tmuxPath = path.isAbsolute(tmuxBin)
-            ? (existsSync(tmuxBin) ? tmuxBin : null)
-            : Bun.which(tmuxBin, { PATH: process.env.PATH });
-          if (!tmuxPath) {
-            return json(
-              {
-                error: IS_WINDOWS
-                  ? "tmux binary not found — install psmux (winget install psmux) or enable the bundled tmux in Settings"
-                  : "tmux binary not found — install tmux (brew install tmux) or enable the bundled tmux in Settings",
-                sessionName,
-                reason: "tmux-missing",
-              },
-              { status: 503, headers: corsHeaders(req) },
-            );
-          }
-          if (!(await sessionExists(task.id))) {
-            return json(
-              {
-                error: `no live tmux session "${sessionName}" — start (or send a message to) the task first`,
-                sessionName,
-                reason: "session-missing",
-              },
-              { status: 404, headers: corsHeaders(req) },
-            );
-          }
-          // Heal a stuck `window-size manual` pin (a prior crash mid pane-grow)
-          // before attaching, so the client's own size wins instead of being
-          // confined to whatever the pin left behind — see `healWindowSize`.
-          // Best-effort: intentionally not awaited — must not block or delay
-          // the attach below. `healWindowSize` never throws (it only awaits
-          // `tmux()`, which itself never throws — see its doc comment), so
-          // this fire-and-forget can't produce an unhandled rejection.
-          // `assumeAlive`: `sessionExists(task.id)` was just checked above, so
-          // skip the internal probe's duplicate round-trip.
-          void healWindowSize(task.id, { assumeAlive: true });
-          // Build the attach command through the pure builder so the exact
-          // string is unit-tested (src/bun/tmux-attach.test.ts): POSIX quoting
-          // for every interpolated value, an optional TERMINFO_DIRS prefix for
-          // the BUNDLED binary only, and a stay-open fallback instead of
-          // `exec` — a failed attach must not close the window (issue #298).
-          let proc: ReturnType<typeof Bun.spawn>;
-          if (IS_WINDOWS) {
-            proc = spawnWindowsTerminal([tmuxPath, ...tmuxSocketArgs(), "attach", "-t", sessionName]);
-          } else {
-            const terminfoDirs = isBundledTmuxBin(tmuxPath) ? terminfoDirsFor(tmuxPath) : null;
-            const command = buildTmuxAttachCommand({
-              tmuxPath,
-              socketArgs: tmuxSocketArgs(),
-              sessionName,
-              terminfoDirs,
-            });
-            const script = toTerminalAppleScript(command);
-            // spawn-exempt(osascript): Terminal.app automation is Agetor's own Automation grant; /usr/bin/osascript is SIP-protected and spawned by absolute path so PATH can't swap it.
-            proc = Bun.spawn(["/usr/bin/osascript", "-e", script], {
-              stdout: "ignore",
-              stderr: "pipe",
-              env: childEnv(),
-            });
-          }
-          // Await the launch so the UI gets real feedback (same contract as
-          // `/harnesses/:id/open-terminal` above, shared through
-          // `awaitTerminalLaunch`). `do script` returns as soon as Terminal
-          // accepts the command — it does NOT wait for the attach itself — so
-          // this resolves quickly on success and fails fast when Automation
-          // permission is denied. Past the ceiling the child is left running
-          // (it is usually waiting on the first-use Automation consent prompt)
-          // and the route answers ok; the in-shell fallback covers the attach.
-          const launch = await awaitTerminalLaunch(proc, {
-            label: `attaching to tmux session "${sessionName}"`,
-          });
-          if (launch.kind === "failed") {
-            return json(
-              { error: terminalLaunchErrorMessage(launch), sessionName },
-              { status: 502, headers: corsHeaders(req) },
-            );
-          }
-          return json({ ok: true, sessionName }, { headers: corsHeaders(req) });
         }),
       },
 
@@ -8425,7 +8499,13 @@ export function startApiServer(
           const q = url.searchParams.has("q") ? (url.searchParams.get("q") ?? "") : undefined;
           const limitParam = url.searchParams.get("limit");
           const limit = limitParam === null ? undefined : Number.parseInt(limitParam, 10);
-          const result = await listProjectFiles({ dir, ref: refParam ? refParam : undefined, q, limit });
+          const result = await listProjectFiles({
+            dir,
+            ref: refParam ? refParam : undefined,
+            q,
+            limit,
+            caller: callerOf(req),
+          });
           if ("error" in result) {
             return json({ error: result.error }, { status: 400, headers: corsHeaders(req) });
           }
@@ -8563,27 +8643,17 @@ export function startApiServer(
         }),
       },
 
-      // ─── Interactions: claude built-in AskUserQuestion (scraper-sourced) ──
-      // The native modal is live on the tmux pane; there's no promise. Plan
-      // the keystrokes from the user's picks and drive them into the modal
-      // (planAskAnswers + driveAskAnswers, which verifies-and-retries the
-      // review-screen confirm rather than trusting send-keys exit codes). A
-      // typed custom answer is driven too: it is typed into the modal's native
-      // `Type something` row (or, beside a pick in the preview layout, Claude's
-      // own notes field) and verified on the pane before Enter; line breaks are
-      // allowed. Only what can't be driven — over-long or control-character
-      // custom text, text with no pick for a question with no `Type something`
-      // row (the preview layout), an unknown option, an arity mismatch — falls back to
-      // Esc'ing the modal (dismissAskModalForMessage, which verifies the modal
-      // left the pane and clears any leftover composer draft) and posting the
-      // answer as a normal follow-up turn. The same fallback runs when the drive returns
-      // `"typed-abort"`: the typed step couldn't be delivered or verified, so
-      // the modal (now holding stray text) is dismissed and the answer goes as
-      // a follow-up message instead. A drive that returns `"notes-abort"` could not
-      // confirm Claude's notes field or that its cursor is on the picked option:
-      // nothing is sent to Claude, the answer text is
-      // saved to the task's Messages tray (`withheld`, `savedToBacklog`). Then drop
-      // the card.
+      // ─── Interactions: question cards (AskUserQuestion and the other agents' forms) ──
+      // One route answers every kind of question card; the card's `source`
+      // picks the path. A question a Claude agent host holds open gets an
+      // `answer` command (the host writes the `answered` record itself, which
+      // withdraws the card). An Antigravity elicitation form, an OpenCode form
+      // and a Cursor question each release the driver's awaiter with the
+      // answer mapped to that agent's wire shape; a Cursor card whose child has
+      // exited takes the answer as a follow-up message instead. The fake
+      // Claude driver's question (tests and e2e only) is answered the same way
+      // as a host's. A card that closed meanwhile returns `{ ok: false }` and
+      // the UI drops it.
       "/ask-questions/:id/answer": {
         POST: authed(async (req) => {
           const body = (await req.json().catch(() => ({}))) as Partial<AskQuestionsAnswer> & { skip?: unknown };
@@ -8597,6 +8667,14 @@ export function startApiServer(
             custom: typeof a?.custom === "string" ? a.custom : undefined,
           }));
           const pending = getAskQuestionsById(req.params.id);
+          if (pending && pending.source === "claude-host") {
+            // A question an agent host holds open: the host gets an
+            // `answer` command and writes the `answered` record itself, which withdraws the card.
+            const sent = await answerHostQuestions(req.params.id, { answers: sanitised, skip: body.skip === true });
+            if (!sent) return json({ ok: false }, { headers: corsHeaders(req) });
+            if (!sent.ok) return json({ error: sent.error }, { status: sent.status, headers: corsHeaders(req) });
+            return json({ ok: true }, { headers: corsHeaders(req) });
+          }
           if (pending && pending.source === "antigravity") {
             // An ACP elicitation form: the answer body is the OpenCode one, and
             // answering releases the driver's awaiter. No in-flight claim: there
@@ -8774,305 +8852,89 @@ export function startApiServer(
           if (sanitised.length === 0) {
             return json({ error: "answers required" }, { status: 400, headers: corsHeaders(req) });
           }
-          if (pending.source === "scraper") {
-            // Claimed synchronously, before the first answer-delivery await: a
-            // second request for the same card must not send keys or a
-            // message. The loser gets a 409 here, before touching anything
-            // else — same contract as the plan-approve route's claim.
-            if (askAnswersInFlight.has(req.params.id)) {
-              return json(
-                { error: "this question is already being answered" },
-                { status: 409, headers: corsHeaders(req) },
-              );
-            }
-            askAnswersInFlight.add(req.params.id);
-            try {
-              const specs = pending.questions.map((q) => ({
-                question: q.question,
-                multiSelect: !!q.multiSelect,
-                options: q.options.map((o) => o.label),
-                hasTypeRow: q.hasTypeRow,
-              }));
-              const plan = planAskAnswers(specs, sanitised);
-              let ok = false;
-              // Only the message-mode fallback routes through `sendInput`
-              // (which is the only thing capable of reporting a withhold — the
-              // "drive" path types keys straight into an already-open modal via
-              // tmux send-keys, with no composer paste for a blocking modal to
-              // hold up). Left undefined on a successful/failed drive; the
-              // response only carries these when the fallback actually ran.
-              let withheld: true | undefined;
-              let savedToBacklog: boolean | undefined;
-              let reason: string | undefined;
-              // The answer text when it did not reach the Messages tray. The card is
-              // dropped all the same (its modal may be past the first question), so the
-              // client keeps the words.
-              let unsavedAnswer: string | undefined;
-              // Which path actually delivered (or attempted) the answer — lets
-              // the UI word a failure toast accurately.
-              let delivery: "drive" | "message" = "drive";
-              // Message-mode fallback — shared by the planner's `mode: "message"`
-              // and a drive that aborted its typed step (`"typed-abort"`):
-              // dismiss the native modal, then deliver the answer as a follow-up
-              // turn.
-              const deliverAsMessage = async (): Promise<void> => {
-                delivery = "message";
-                // Escape the modal, verify it left the pane and clear any
-                // leftover draft from claude's composer before pasting, so the
-                // paste isn't eaten by a dismissing modal or appended to stray
-                // typed text. When a clean composer can't be reached, do NOT
-                // paste: the card still resolves below and the scraper
-                // re-collects a modal that is still open.
-                const clean = await dismissAskModalForMessage(pending.taskId);
-                if (!clean) {
-                  ok = false;
-                  reason = "the question modal could not be dismissed cleanly — answer it in the terminal";
-                  return;
-                }
-                const r = await sendInput(pending.runId, formatAnswersMessage(specs, sanitised));
-                ok = r.delivered;
-                // A withheld paste (e.g. a DIFFERENT blocking modal came up
-                // while the Escape above was settling) must not read to the UI
-                // as an ordinary failure with no indication the answer was
-                // safely saved to the backlog tray rather than lost outright.
-                // Thread the full shape through so the UI can toast the
-                // informational "saved to backlog" framing exactly like
-                // `sendRunInput`'s withheld branch, instead of a bare error.
-                if (!r.delivered) {
-                  withheld = r.withheld;
-                  savedToBacklog = r.savedToBacklog;
-                  reason = r.reason;
-                }
-              };
-              // `"notes-abort"`: the drive could not confirm Claude's notes field or the picked option. Nothing is
-              // sent to Claude (no Escape, no message): the answer text goes to the task's
-              // Messages tray so the user's words are not lost, and the response says so.
-              const saveWithheldNotes = async (): Promise<void> => {
-                const text = formatAnswersMessage(specs, sanitised);
-                let saved = false;
-                try {
-                  saved = (await dbOp("orchestrator.restashText", [pending.taskId, text])) === "saved";
-                } catch (err) {
-                  // Unknown is not "saved": never claim a save the tray did not confirm.
-                  console.warn("[agetor] notes-abort: could not save the answer to the Messages tray:", err);
-                }
-                ok = false;
-                if (saved) {
-                  withheld = true;
-                  savedToBacklog = true;
-                  reason = "Claude's notes field or the picked option couldn't be confirmed, so nothing was sent — your answer is saved in the Messages tray";
-                } else {
-                  // Not in the tray (the write failed, or the task is archived or gone):
-                  // the text goes back to the client instead.
-                  savedToBacklog = false;
-                  unsavedAnswer = text;
-                  reason = "Claude's notes field or the picked option couldn't be confirmed, so nothing was sent, and your answer couldn't be saved to the Messages tray";
-                }
-              };
-              if (plan.mode === "drive") {
-                const driven = await driveAskAnswers(pending.taskId, plan);
-                if (driven === "typed-abort") {
-                  await deliverAsMessage();
-                } else if (driven === "notes-abort") {
-                  await saveWithheldNotes();
-                } else {
-                  ok = driven;
-                }
-              } else {
-                await deliverAsMessage();
-              }
-              // Drop the card either way — including a withheld answer. On the
-              // fallback path the Escape above dismissed the ORIGINAL
-              // AskUserQuestion modal; a withhold there means some OTHER
-              // blocking modal came up while delivering the follow-up turn, an
-              // unrelated problem the "saved to backlog" toast covers. On the
-              // drive path no Escape is sent, and a FAILED drive can leave the
-              // modal still open: `resolveAskCard` also clears the session's
-              // `askCardId` tracker, so the scraper re-collects a fresh card on
-              // its next tick (without clearing it, the `!askCardId` gate would
-              // block re-registration and strand the modal with no card).
-              resolveAskCard(req.params.id, pending.taskId);
-              return json({ ok, withheld, savedToBacklog, reason, unsavedAnswer, delivery }, { headers: corsHeaders(req) });
-            } finally {
-              askAnswersInFlight.delete(req.params.id);
-            }
+          if (pending.source === "claude-fake") {
+            // The fake Claude driver's question (tests and e2e only): the answer is built exactly as it is for an agent host
+            // (`questionAnswer`: the picks, and a note beside a pick as that question's annotation) and handed to the fake
+            // turn that holds the card. Nothing is awaited here, so a second submit finds the card already gone.
+            const made = questionAnswer(pending.questions.map((q) => q.question), { answers: sanitised, skip: body.skip === true });
+            if (!made.ok) return json({ error: made.error }, { status: 400, headers: corsHeaders(req) });
+            const ok = answerFakeClaudeAsk(req.params.id, made.answer);
+            return json({ ok }, { headers: corsHeaders(req) });
           }
-          // No scraper-sourced card matched this id (and there are no
-          // hook-sourced ask cards any more) — nothing to drive.
+          // No card of a source this route answers matched this id: nothing to answer.
           return json({ ok: false }, { headers: corsHeaders(req) });
         }),
       },
 
-      // ─── Interactions: tmux pane scraper (catch-all REPL prompts) ────
-      // The scraper detects modals the PreToolUse hook never sees
-      // (plan-mode safety dialogs that bypass hooks, `/login`, model
-      // picker, …). Answering ships the chosen key — typically a single
-      // digit — back into the tmux pane via send-keys so claude reads
-      // it as the user's keypress and dismisses the modal.
+      // ─── Interactions: Claude cards (`tmux_prompt`, the kept name) ───
+      // Every Claude run is on an agent host, so a card here is a host's request (permission, plan, MCP link) or the
+      // folder-trust question of a run that has no host yet. The route and the card kind keep their names: the app, the
+      // CLI, the TUI and the phone answer through them.
       "/tmux-prompts/:id/answer": {
         POST: authed(async (req) => {
           const body = (await req.json().catch(() => ({}))) as {
             key?: unknown;
             reject?: unknown;
-            enter?: unknown;
-            code?: unknown;
           };
           const pending = findTmuxPromptById(req.params.id);
           if (!pending) {
-            // Either the prompt was auto-cancelled (scraper saw the pane
-            // change) or the id is unknown. Either way return ok:false so
-            // the UI can drop the card on its next poll.
+            // The card was withdrawn (its request ended) or the id is unknown. Either way return ok:false so the UI can
+            // drop the card on its next poll.
             return json({ ok: false }, { headers: corsHeaders(req) });
           }
-          // Closed allow-list. EXACTLY one of `key` (a recorded choice),
-          // `reject`, `enter` (an Enter-only card) or `code` (the OAuth code
-          // card). Anything else is a 400 that never echoes a submitted value:
-          // a key here becomes a keystroke in the user's REPL, and `code` is
-          // free text typed into it.
-          const given = [body.key, body.reject, body.enter, body.code].filter((v) => v !== undefined).length;
+          // Closed allow-list: EXACTLY one of `key` (a recorded choice) or `reject`. Anything else is a 400 that never
+          // echoes a submitted value.
+          const given = [body.key, body.reject].filter((v) => v !== undefined).length;
           if (given !== 1) {
-            return json({ error: "exactly one of key, reject, enter or code" }, { status: 400, headers: corsHeaders(req) });
+            return json({ error: "exactly one of key or reject" }, { status: 400, headers: corsHeaders(req) });
           }
-          if (tmuxAnswersInFlight.has(pending.id)) {
+          if (cardAnswersInFlight.has(pending.id)) {
             // `code` tells the clients this 409 apart from "the prompt changed".
             return json(
               { ok: false, error: "this prompt is already being answered", code: "answer-in-flight" },
               { status: 409, headers: corsHeaders(req) },
             );
           }
-          tmuxAnswersInFlight.add(pending.id);
+          cardAnswersInFlight.add(pending.id);
           try {
-            const cardKind = pending.answerKind ?? "choice";
-            // Reject: the user wants none of the options. Esc the modal and drop
-            // the card. Once no card is pending the message box re-enables, so
-            // the user sends their redirect as a normal, separate turn — no
-            // in-flight Esc-then-send interrupt (which is what corrupts the run
-            // accounting). The modal having been Esc'd, the message reaches claude.
-            // The Escape goes through the same live-pane drive as every answer:
-            // only while the pane still shows THIS card (an Escape on a pane that
-            // moved on would interrupt claude's turn), and a failed send leaves
-            // the card up.
-            let action: PromptAction;
-            let sentinel: string;
-            if (body.reject !== undefined) {
-              if (body.reject !== true) {
-                return json({ error: "reject must be true" }, { status: 400, headers: corsHeaders(req) });
-              }
-              action = { kind: "reject" };
-              sentinel = "__external__";
-            } else if (body.enter !== undefined) {
-              if (body.enter !== true || cardKind !== "enter") {
-                return json({ error: "this prompt does not take Enter" }, { status: 400, headers: corsHeaders(req) });
-              }
-              action = { kind: "enter" };
-              sentinel = TMUX_ENTER_ANSWER;
-            } else if (body.code !== undefined) {
-              if (cardKind !== "code") {
-                return json({ error: "this prompt does not take a code" }, { status: 400, headers: corsHeaders(req) });
-              }
-              const checked = validateOAuthCode(body.code);
-              if (!checked.ok) {
-                // A fixed sentence per error code: the value is never quoted back.
-                return json({ error: oauthCodeErrorText(checked.error) }, { status: 400, headers: corsHeaders(req) });
-              }
-              action = { kind: "code", code: checked.code };
-              sentinel = TMUX_CODE_ANSWER;
-            } else {
-              const key = typeof body.key === "string" ? body.key : "";
-              if (!key) {
-                return json({ error: "key required" }, { status: 400, headers: corsHeaders(req) });
-              }
-              if (cardKind !== "choice") {
-                return json({ error: "this prompt takes no choice" }, { status: 400, headers: corsHeaders(req) });
-              }
-              // Reject anything not in the recorded choice set — the request
-              // ships the exact keys we want the user to be able to send, and
-              // the UI is the only legitimate caller, so an unknown key here
-              // is an attempt to inject arbitrary keystrokes. Letting it
-              // through would let any code that reaches this endpoint type
-              // into the user's REPL.
-              if (!pending.choices.some((c) => c.key === key)) {
-                return json(
-                  { error: `key '${key}' is not one of the registered choices` },
-                  { status: 400, headers: corsHeaders(req) },
-                );
-              }
-              action = { kind: "choice", key };
-              sentinel = key;
+            const choice = {
+              ...(typeof body.key === "string" ? { key: body.key } : {}),
+              ...(body.reject === true ? { reject: true } : {}),
+            };
+            if (body.reject !== undefined && body.reject !== true) {
+              return json({ error: "reject must be true" }, { status: 400, headers: corsHeaders(req) });
             }
-            // Drive tmux FIRST. If the session is gone or send-keys
-            // fails, we must not resolve the interaction — doing so would
-            // remove the card from the UI while leaving claude paused on
-            // the modal. The user clicks "Yes", the card vanishes, and
-            // nothing actually happens. Surface the failure so the UI
-            // can leave the card up for retry.
-            if (!(await sessionExists(pending.taskId))) {
-              return json(
-                { ok: false, error: "tmux session is gone — cancel the run and start a new one" },
-                { status: 410, headers: corsHeaders(req) },
-              );
+            // The folder-trust question of a run that has no host yet: "Trust" or "Don't trust", by the row's label.
+            const trusted = await answerTrustCard(pending.id, choice);
+            if (trusted) {
+              if (!trusted.ok) return json({ ok: false, error: trusted.error }, { status: trusted.status, headers: corsHeaders(req) });
+              return json({ ok: true }, { headers: corsHeaders(req) });
             }
-            const driven = await answerTmuxPromptInPane(pending, action);
-            if (!driven.ok) {
-              if (driven.reason === "no-session") {
-                return json(
-                  { ok: false, error: "tmux session is gone — cancel the run and start a new one" },
-                  { status: 410, headers: corsHeaders(req) },
-                );
-              }
-              if (driven.reason === "dialog-changed") {
-                return json(
-                  { ok: false, error: "the prompt changed on screen — the card will refresh" },
-                  { status: 409, headers: corsHeaders(req) },
-                );
-              }
-              if (driven.reason === "wrong-kind") {
-                return json({ error: "this prompt does not take that answer" }, { status: 400, headers: corsHeaders(req) });
-              }
-              if (driven.reason === "field-not-empty") {
-                // A fixed sentence: whatever is in the field is never quoted.
-                return json(
-                  {
-                    ok: false,
-                    error: "Claude's code field already has text in it — clear it in the terminal, then answer again",
-                    code: "field-not-empty",
-                  },
-                  { status: 409, headers: corsHeaders(req) },
-                );
-              }
-              return json(
-                { ok: false, error: "failed to deliver keystroke to tmux" },
-                { status: 500, headers: corsHeaders(req) },
-              );
+            if (hostCardOf(pending.id)) {
+              // A card an agent host holds open: an `answer` command with a fixed id, so a second click is the same
+              // command. The host's `answered` record withdraws the card.
+              const sent = await answerHostPrompt(pending.id, choice);
+              if (!sent) return json({ ok: false }, { headers: corsHeaders(req) });
+              if (!sent.ok) return json({ ok: false, error: sent.error }, { status: sent.status, headers: corsHeaders(req) });
+              return json({ ok: true }, { headers: corsHeaders(req) });
             }
-            // The drive already stamped the fingerprint as just-answered on the
-            // session that received the keys, so the next scrape tick (which may
-            // catch the modal still on screen mid-repaint) doesn't register a
-            // ghost duplicate. See `markTmuxPromptAnswered`.
-            // A refused confirm already replaced this card with a held one. The
-            // card may also have been settled while the add-dir drive verified the
-            // dialog left (the boot poller / scraper sweeps a card whose dialog is
-            // gone): the keys were delivered, so that is still a success, never
-            // `{ ok: false }` (which the CLI and TUI print as "failed").
-            if (!driven.recarded) answerTmuxPrompt(req.params.id, { key: sentinel });
-            // `held`: claude refused the confirm and the card came back; the CLI
-            // and TUI say so instead of "answered" (the app sees the new card).
-            return json({ ok: true, ...(driven.recarded ? { held: true } : {}) }, { headers: corsHeaders(req) });
+            // A card no host holds: its run ended and its host is gone, so the answer has nowhere to go.
+            return json({ ok: false }, { headers: corsHeaders(req) });
           } finally {
-            tmuxAnswersInFlight.delete(pending.id);
+            cardAnswersInFlight.delete(pending.id);
           }
         }),
       },
 
       // ─── Interactions: fx ACP permission requests ────────────────────
       // fx's `session/request_permission` blocks the driver's in-process
-      // awaiter (`fx-acp.ts`) until we resolve it here — unlike the tmux
-      // kinds above there is no pane and no keystroke leg; resolving the
+      // awaiter (`fx-acp.ts`) until we resolve it here — unlike the
+      // host-card kinds above there is no pane and no keystroke leg; resolving the
       // interaction directly unblocks the awaiter, which sends the ACP
       // JSON-RPC response back to the fx child.
       //
       // Not-found and lost-race outcomes return `{ ok: false }` at HTTP 200,
-      // mirroring the tmux-prompt sibling above: either the request was
+      // mirroring the `tmux_prompt` sibling above: either the request was
       // already resolved by someone else (a concurrent answer, or fx
       // auto-cancelling) or the id is unknown, and in both cases the UI
       // should just drop the card on its next poll rather than treat it as
@@ -9124,7 +8986,7 @@ export function startApiServer(
             return json({ error: "optionId required" }, { status: 400, headers: corsHeaders(req) });
           }
           // Reject anything not in the recorded option set — mirrors the
-          // tmux route's key validation: the request ships the exact
+          // `tmux_prompt` route's key validation: the request ships the exact
           // option ids fx offered, and an unknown id here is an attempt
           // to inject an arbitrary outcome into the ACP reply.
           if (!pending.options.some((o) => o.optionId === optionId)) {
@@ -9257,6 +9119,32 @@ export function startApiServer(
             ? json(updated, { headers: corsHeaders(req) })
             : json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
         }),
+      },
+
+      // The task's message queue (`queued_inputs`, docs/plans/agent-host-claude-sdk.md T61): what the user typed that no turn
+      // has read yet. App and CLI only; not reachable from a phone (the plan opens no remote route for it).
+      // GET lists it; PUT reorders the waiting messages (`{ order: ids }`); DELETE takes a waiting message back, or dismisses one
+      // that may not have been delivered; POST send-again puts such a message back in the queue. Each answer is the queue after the change.
+      "/tasks/:id/queue": {
+        GET: authed(async (req) => {
+          if (!(await tasks.get(req.params.id))) return json({ error: "not found" }, { status: 404, headers: corsHeaders(req) });
+          return json({ queuedInputs: await queuedInputViews(req.params.id) }, { headers: corsHeaders(req) });
+        }),
+        PUT: authed(async (req) => {
+          const body = (await req.json().catch(() => null)) as { order?: unknown } | null;
+          if (!body || !Array.isArray(body.order) || !body.order.every((x) => typeof x === "string")) {
+            return json({ error: "order (array of message ids) required" }, { status: 400, headers: corsHeaders(req) });
+          }
+          return queueRouteResponse(req, await reorderQueuedInputs(req.params.id, body.order as string[]));
+        }),
+      },
+
+      "/tasks/:id/queue/:messageId": {
+        DELETE: authed(async (req) => queueRouteResponse(req, await removeQueuedInput(req.params.id, req.params.messageId))),
+      },
+
+      "/tasks/:id/queue/:messageId/send-again": {
+        POST: authed(async (req) => queueRouteResponse(req, await sendQueuedInputAgain(req.params.id, req.params.messageId))),
       },
 
       // Detach a task from its bound agent profile (docs/plans/
@@ -9652,6 +9540,7 @@ export function startApiServer(
           const body = (await req.json().catch(() => ({}))) as {
             text?: unknown;
             references?: unknown;
+            inserted?: unknown;
           };
           const text = typeof body.text === "string" ? body.text : "";
           // The draft rides the 2s /tasks poll, so an unbounded composer paste
@@ -9666,7 +9555,7 @@ export function startApiServer(
           const references = Array.isArray(body.references)
             ? (body.references as TaskReference[])
             : [];
-          const draft = text.trim() || references.length > 0 ? { text, references } : null;
+          const draft = text.trim() || references.length > 0 ? { text, references, ...(body.inserted === true ? { inserted: true as const } : {}) } : null;
           const updated = await drafts.set(req.params.id, draft);
           return updated
             ? json(updated, { headers: corsHeaders(req) })
@@ -9712,6 +9601,64 @@ export function startApiServer(
           return json(result, { headers: corsHeaders(req) });
         }),
       },
+
+      // Claude's MCP servers, connectors, plugins, skills, permission rules, hooks and account (claude-ext/routes.ts, which also
+      // checks the scope and, for the CLI token, the account folders a change writes to).
+      "/claude-ext/overview": { GET: claudeExt("GET /claude-ext/overview") },
+      "/claude-ext/servers": { GET: claudeExt("GET /claude-ext/servers"), POST: claudeExt("POST /claude-ext/servers") },
+      "/claude-ext/servers/:name": { PUT: claudeExt("PUT /claude-ext/servers/:name"), DELETE: claudeExt("DELETE /claude-ext/servers/:name") },
+      "/claude-ext/servers/:name/toggle": { POST: claudeExt("POST /claude-ext/servers/:name/toggle") },
+      "/claude-ext/servers/:name/reconnect": { POST: claudeExt("POST /claude-ext/servers/:name/reconnect") },
+      "/claude-ext/servers/:name/sign-in": { POST: claudeExt("POST /claude-ext/servers/:name/sign-in") },
+      "/claude-ext/servers/:name/sign-in/callback": { POST: claudeExt("POST /claude-ext/servers/:name/sign-in/callback") },
+      "/claude-ext/servers/:name/sign-in/cancel": { POST: claudeExt("POST /claude-ext/servers/:name/sign-in/cancel") },
+      "/claude-ext/servers/:name/sign-out": { POST: claudeExt("POST /claude-ext/servers/:name/sign-out") },
+      "/claude-ext/connectors": { POST: claudeExt("POST /claude-ext/connectors") },
+      "/claude-ext/census": {
+        GET: claudeExt("GET /claude-ext/census"),
+        POST: claudeExt("POST /claude-ext/census"),
+        PUT: claudeExt("PUT /claude-ext/census"),
+      },
+      "/claude-ext/project-servers/:name/approve": { POST: claudeExt("POST /claude-ext/project-servers/:name/approve") },
+      "/claude-ext/project-servers/:name/reject": { POST: claudeExt("POST /claude-ext/project-servers/:name/reject") },
+      "/claude-ext/asks/:id/answer": { POST: claudeExt("POST /claude-ext/asks/:id/answer") },
+      "/claude-ext/plugins": { GET: claudeExt("GET /claude-ext/plugins") },
+      "/claude-ext/plugins/install": { POST: claudeExt("POST /claude-ext/plugins/install") },
+      "/claude-ext/plugins/:id": { GET: claudeExt("GET /claude-ext/plugins/:id") },
+      "/claude-ext/plugins/:id/update": { POST: claudeExt("POST /claude-ext/plugins/:id/update") },
+      "/claude-ext/plugins/:id/turn-on": { POST: claudeExt("POST /claude-ext/plugins/:id/turn-on") },
+      "/claude-ext/plugins/:id/turn-off": { POST: claudeExt("POST /claude-ext/plugins/:id/turn-off") },
+      "/claude-ext/plugins/:id/uninstall": { POST: claudeExt("POST /claude-ext/plugins/:id/uninstall") },
+      "/claude-ext/plugins/:id/options": { GET: claudeExt("GET /claude-ext/plugins/:id/options"), PUT: claudeExt("PUT /claude-ext/plugins/:id/options") },
+      "/claude-ext/marketplaces": { POST: claudeExt("POST /claude-ext/marketplaces") },
+      "/claude-ext/marketplaces/:name": { DELETE: claudeExt("DELETE /claude-ext/marketplaces/:name") },
+      "/claude-ext/marketplaces/:name/update": { POST: claudeExt("POST /claude-ext/marketplaces/:name/update") },
+      "/claude-ext/skills": { GET: claudeExt("GET /claude-ext/skills"), POST: claudeExt("POST /claude-ext/skills") },
+      "/claude-ext/skills/reload": { POST: claudeExt("POST /claude-ext/skills/reload") },
+      "/claude-ext/skills/:name/state": { PUT: claudeExt("PUT /claude-ext/skills/:name/state") },
+      "/claude-ext/skills/import/preview": {
+        // The path is read here, where the policy test sees it: it is gated for the CLI token (`pathParams`).
+        POST: authed(async (req) => {
+          const body = (await req.json().catch(() => null)) as { path?: unknown; git?: unknown } | null;
+          return claudeExtRoutes.handle("POST /claude-ext/skills/import/preview", req, { path: body?.path, git: body?.git });
+        }),
+      },
+      "/claude-ext/skills/import": { POST: claudeExt("POST /claude-ext/skills/import") },
+      "/claude-ext/rules": { GET: claudeExt("GET /claude-ext/rules"), POST: claudeExt("POST /claude-ext/rules") },
+      "/claude-ext/rules/remove": { POST: claudeExt("POST /claude-ext/rules/remove") },
+      "/claude-ext/folders": { POST: claudeExt("POST /claude-ext/folders") },
+      "/claude-ext/folders/remove": { POST: claudeExt("POST /claude-ext/folders/remove") },
+      "/claude-ext/hooks": { GET: claudeExt("GET /claude-ext/hooks"), POST: claudeExt("POST /claude-ext/hooks") },
+      "/claude-ext/hooks/update": { POST: claudeExt("POST /claude-ext/hooks/update") },
+      "/claude-ext/hooks/remove": { POST: claudeExt("POST /claude-ext/hooks/remove") },
+      "/claude-ext/settings/undo": { POST: claudeExt("POST /claude-ext/settings/undo") },
+      "/claude-ext/account": { GET: claudeExt("GET /claude-ext/account") },
+      "/claude-ext/account/sign-in": { POST: claudeExt("POST /claude-ext/account/sign-in") },
+      "/claude-ext/account/sign-in/code": { POST: claudeExt("POST /claude-ext/account/sign-in/code") },
+      "/claude-ext/reload": { POST: claudeExt("POST /claude-ext/reload") },
+      "/claude-ext/session/apply": { POST: claudeExt("POST /claude-ext/session/apply") },
+      "/claude-ext/session/restart": { POST: claudeExt("POST /claude-ext/session/restart") },
+      "/claude-ext/jobs/:id": { GET: claudeExt("GET /claude-ext/jobs/:id") },
 
       // Voice dictation (docs/plans/agetor-whisper.md §3.11). Every route is
       // desktop-only (`callers: "app"`, no `remote` entry): the CLI token gets
@@ -9805,7 +9752,7 @@ export function startApiServer(
 
       "/runs/:id/input": {
         POST: authed(async (req) => {
-          const body = (await req.json().catch(() => ({}))) as { line?: string };
+          const body = (await req.json().catch(() => ({}))) as { line?: string; typed?: unknown };
           const line = typeof body.line === "string" ? body.line : "";
           if (!line.trim()) {
             return json(
@@ -9814,7 +9761,7 @@ export function startApiServer(
             );
           }
           return json(
-            await sendInput(req.params.id, line, { bounded: true }),
+            await sendInput(req.params.id, line, { bounded: true, ...(typedByPerson(req, body.typed) ? { typed: true } : {}) }),
             { headers: corsHeaders(req) },
           );
         }),
@@ -9879,6 +9826,7 @@ export function startApiServer(
           // built-in's `~/.claude`); an unknown agent falls back to the
           // `configDir: null` branch inside jsonlPathFor.
           const harness = await harnesses.getByIdOrKind(task.agent);
+          await rememberClaudeCwd(cwd); // the transcript folder is named after the real path (resolved disclaimed)
           const jsonlPath = jsonlPathFor(
             cwd,
             run.claudeSessionId,
@@ -9910,18 +9858,29 @@ export function startApiServer(
               ts: baseTs + i++,
             });
           };
-          // No-follow: an agent can replace its own transcript with a symlink
-          // into a protected folder; the core must not read through it.
-          let jsonlText: string;
+          // Read in chunks and mapped in ~20 ms slices, never in one pass: a
+          // session transcript can be hundreds of MB (jsonl-rebuild.ts). The
+          // windowed (`?limit=`) rebuild reads only as much of the end of the
+          // file as fills the window. The open is no-follow: an agent can
+          // replace its own transcript with a symlink into a protected folder;
+          // the core must not read through it.
+          // Read before the file is opened: every row stored at or below it
+          // came from a transcript line already written, so the rebuild covers
+          // it. The panel judges the replay rows it is still receiving by it
+          // (src/mainview/lib/rebuilt-mask.ts), not by when they arrive.
+          const throughEventId = await runs.eventIdHighWater();
+          let tail: JsonlRebuildResult;
           try {
-            jsonlText = readTextNoFollow(jsonlPath);
-          } catch {
+            tail = hasLimit
+              ? await rebuildWindowFromJsonlFile(jsonlPath, onChunk, () => { events.length = 0; i = 0; }, { limit })
+              : await rebuildEventsFromJsonlFile(jsonlPath, onChunk);
+          } catch (e) {
+            if (typeof (e as NodeJS.ErrnoException).code !== "string") throw e;
             return json(
               { events: [], reason: `JSONL at ${jsonlPath} is not a readable regular file`, ...(hasLimit ? { hasMore: false } : {}) },
               { headers: corsHeaders(req) },
             );
           }
-          rebuildEventsFromJsonl(jsonlText, onChunk);
           if (hasLimit) {
             // Two cuts, both from the END (newest events), same as the SSE
             // replay / page routes above: first the event-count cap
@@ -9984,8 +9943,10 @@ export function startApiServer(
               });
             }
             const windowed = events.slice(start);
-            const hasMore = start > 0;
-            return json({ events: windowed, hasMore, source: jsonlPath }, { headers: corsHeaders(req) });
+            // Older lines exist when the window cut events, or when only the
+            // end of the transcript was read.
+            const hasMore = start > 0 || tail.startOffset > 0;
+            return json({ events: windowed, hasMore, source: jsonlPath, throughEventId }, { headers: corsHeaders(req) });
           }
           // No `?limit=`: the panel's manual "Rebuild from session JSONL"
           // button and the CLI call the route this way, and both are
@@ -9996,8 +9957,8 @@ export function startApiServer(
           // fires on every panel open): capping here would drop the oldest
           // JSONL-only events with no way to page them back, since "Load
           // earlier" reads the persisted rows, not the JSONL (review finding
-          // on PR #230). Response shape unchanged: `{ events, source }`.
-          return json({ events, source: jsonlPath }, { headers: corsHeaders(req) });
+          // on PR #230). Response shape: `{ events, source, throughEventId }`.
+          return json({ events, source: jsonlPath, throughEventId }, { headers: corsHeaders(req) });
         } catch (e) {
           if (isDbWorkerError(e)) throw e; // the routes layer's 503
           const msg = (e as Error).message ?? String(e);
@@ -10106,6 +10067,9 @@ export function startApiServer(
       // RunPanel — different mechanism, different shape.
       "/events": authed((req) => {
         let teardown: (() => void) | null = null;
+        // `?beat=1` (the webview): a heartbeat every second with the database
+        // backlog, which the busy banner reads (src/shared/core-heartbeat.ts).
+        const beat = new URL(req.url).searchParams.get(CORE_HEARTBEAT_PARAM) === "1";
         const stream = new ReadableStream({
           start(controller) {
             attachedClients++;
@@ -10115,7 +10079,7 @@ export function startApiServer(
             } catch {
               // Client already gone before the first byte — cleanup runs below.
             }
-            const send = (e: GlobalEvent | { type: "ping" }) => {
+            const send = (e: GlobalEvent | { type: "ping" } | CoreHeartbeatFrame) => {
               try {
                 controller.enqueue(enc.encode(`data: ${JSON.stringify(e)}\n\n`));
               } catch {
@@ -10123,7 +10087,9 @@ export function startApiServer(
               }
             };
             const unsubscribe = subscribeGlobal((e) => send(e));
-            const ping = setInterval(() => send({ type: "ping" }), 15_000);
+            const ping = beat
+              ? setInterval(() => send({ type: "ping", beat: true, db: getDbRpc().backlog() }), CORE_HEARTBEAT_MS)
+              : setInterval(() => send({ type: "ping" }), 15_000);
             let closed = false;
             const cleanup = () => {
               if (closed) return;
@@ -10258,13 +10224,6 @@ export function startApiServer(
           return json(await readLog({ limit, beforeSeq }), { headers: corsHeaders(req) });
         }),
       },
-      // The Mac's Detach button for a phone's terminal: ends the phone's tmux client, never the session.
-      "/tasks/:id/phone-terminal": {
-        DELETE: authed(async (req) => {
-          if (!COMPANION_ENABLED) return companionUnavailable(req);
-          return json({ ok: true, detached: detachPhoneTerminal(req.params.id) }, { headers: corsHeaders(req) });
-        }),
-      },
 
       // Bridge from webview to native macOS notifications. The webview can't
       // call electrobun's FFI directly — it lives in WKWebView and the
@@ -10397,24 +10356,27 @@ export function startApiServer(
         });
       }),
 
-      // Confirm-on-quit follow-up. The QuitConfirmDialog POSTs here when the
-      // user picks "Quit anyway"; we arm the force-quit flag and re-issue
-      // Utils.quit(), which fires `before-quit` again — index.ts sees the
-      // flag and allows the second pass through. Desktop-only (master token,
-      // never the CLI token) so neither a foreign page that knows the port nor
+      // Confirm-on-quit follow-up. The QuitConfirmDialog POSTs here with its choice: `{tasks: "keep"}` quits and leaves the
+      // agents working in their hosts (an earlier build's terminal sessions are kept too); `{tasks: "stop"}` is "Stop all
+      // and quit" (every host of this data folder is stopped, the runs are cancelled, the old sessions are ended). A body
+      // without a valid `tasks` is a 400. `completely: true` also stops the background core. We arm the force-quit flag and
+      // re-issue Utils.quit(), which fires `before-quit` again — index.ts sees the flag and allows the second pass
+      // through. Desktop-only (master token, never the CLI token) so neither a foreign page that knows the port nor
       // an agent holding the credentials file can forcibly close the app.
       "/app/force-quit": {
         POST: authed(async (req) => {
           if (!native) return notAvailableHeadless(req);
+          const body = (await req.json().catch(() => null)) as { tasks?: unknown; completely?: unknown } | null;
+          const tasksChoice = body !== null && typeof body === "object" ? body.tasks : undefined;
+          if (typeof tasksChoice !== "string" || !(QUIT_TASKS_CHOICES as readonly string[]).includes(tasksChoice)) {
+            return json({ error: 'tasks must be "keep" or "stop"' }, { status: 400, headers: corsHeaders(req) });
+          }
           // Only the first call queues Utils.quit() — subsequent POSTs
           // (rapid double-click on "Quit anyway", a buggy/looping caller,
           // etc.) short-circuit. Electrobun's own `isQuitting` guard is a
           // backstop, but no point spawning extra timers + log-spamming in
           // the meantime.
-          // The confirm dialog's "Quit completely" button sends `completely:
-          // true`; absent/invalid bodies mean a plain quit-anyway.
-          const body = (await req.json().catch(() => ({}))) as { completely?: unknown };
-          const armed = armForceQuit({ completely: body?.completely === true });
+          const armed = armForceQuit({ completely: body?.completely === true, tasks: tasksChoice as QuitTasksChoice });
           if (!armed) {
             return json({ ok: true, alreadyArmed: true }, { headers: corsHeaders(req) });
           }
@@ -10438,8 +10400,8 @@ export function startApiServer(
       // lets the 200 flush before the process goes away (same pattern as
       // force-quit).
       //
-      // Optional body `{mode?: "stop" | "handoff"}` (missing, empty or invalid
-      // → "stop"; never a 400). "handoff" is the app asking a running headless
+      // Optional body `{mode?: "stop" | "handoff", stopTasks?: boolean}` (missing, empty or invalid
+      // → "stop" and the tasks keep running; never a 400). "handoff" is the app asking a running headless
       // core to give up the port: a core the login item launched parks instead
       // of exiting (`deps.onShutdownRequest("handoff")` in headless.ts decides),
       // so the supervisor can bring it back when the app quits. "stop" is
@@ -10447,8 +10409,10 @@ export function startApiServer(
       // through its own before-quit flow either way.
       "/daemon/shutdown": {
         POST: authed(async (req) => {
-          const body = (await req.json().catch(() => null)) as { mode?: unknown } | null;
+          const body = (await req.json().catch(() => null)) as { mode?: unknown; stopTasks?: unknown } | null;
           const mode: "stop" | "handoff" = body?.mode === "handoff" ? "handoff" : "stop";
+          // `agetor daemon stop --stop-tasks`: the agents are stopped too. Absent, or anything but `true`, they keep working.
+          const stopTasks = mode === "stop" && body?.stopTasks === true;
           setTimeout(() => {
             // On the app, quitting goes through the before-quit confirm, which
             // removes the creds file only once the quit is actually allowed —
@@ -10459,14 +10423,21 @@ export function startApiServer(
               // just take the port back (a handoff). "handoff" never reaches an
               // app in practice — only cores hand off to the app.
               if (mode === "stop") requestQuitCompletely();
+              // A quit with tasks running still asks first; its dialog's answer decides. One that asks nothing stops them.
+              if (stopTasks) requestQuitStopTasks();
               native.quit();
-            } else if (deps.onShutdownRequest) deps.onShutdownRequest(mode);
+            } else if (deps.onShutdownRequest) deps.onShutdownRequest(mode, { stopTasks });
             else {
               removeCoreCreds(dataDir);
               process.exit(0);
             }
           }, 0);
-          return json({ ok: true }, { headers: corsHeaders(req) });
+          // `stopTasks: true` in the answer is a headless core saying it took the request (an older core answers `{ok: true}` and
+          // ignores the field), which is what `agetor daemon stop --stop-tasks` reports; the tasks are stopped as the core exits.
+          // The app does not take it: with tasks running its own quit dialog asks and the answer there decides, so the request
+          // is answered `tasksDecidedBy: "app"` and the CLI tells the user to look at the app (S44).
+          if (stopTasks && native) return json({ ok: true, tasksDecidedBy: "app" }, { headers: corsHeaders(req) });
+          return json({ ok: true, ...(stopTasks ? { stopTasks: true } : {}) }, { headers: corsHeaders(req) });
         }),
       },
 

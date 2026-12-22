@@ -1,4 +1,6 @@
+import { writeOnboardingChoice } from "@/lib/onboarding-choice";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import { DndContext, type DragEndEvent, KeyboardSensor, PointerSensor, useSensor, useSensors } from "@dnd-kit/core";
 import {
@@ -15,6 +17,7 @@ import {
   GitPullRequest,
   Mail,
   MailOpen,
+  Pencil,
   Play,
   PlayCircle,
   Square,
@@ -31,6 +34,7 @@ import { parseIssueUrl } from "../shared/issue-task.ts";
 import { Column } from "@/components/kanban/Column";
 import { ContextMenu, type ContextMenuItem, type ContextMenuLeafItem } from "@/components/ui/context-menu";
 import { DiffDialog } from "@/components/kanban/DiffDialog";
+import { EditTaskDialog } from "@/components/kanban/EditTaskDialog";
 import { GitHubDialog, type GitHubItemDetailPrefill, type GitHubPullPrefill } from "@/components/kanban/GitHubDialog";
 import { AppBar } from "@/components/app-bar/AppBar";
 import { isAppMenuAction, isSettingsShortcut, MENU_ACTION_BLOCKING_LAYERS } from "@/lib/app-menu";
@@ -38,7 +42,7 @@ import { KanbanFilters } from "@/components/kanban/KanbanFilters";
 import { isMacPlatform } from "@/lib/platform";
 import { activeLeaveGuard } from "@/lib/leave-guard";
 import { FIND_SHORTCUT_BLOCKING_LAYERS, isFindShortcut } from "@/lib/find-shortcut";
-import { NewTaskForm } from "@/components/kanban/NewTaskForm";
+import { NewTaskForm, type NewTaskFocusRequest } from "@/components/kanban/NewTaskForm";
 import { EXIT_DURATION_MS as RUN_PANEL_EXIT_MS, RunPanel } from "@/components/kanban/RunPanel";
 import { useAgentProfiles } from "@/lib/agent-profiles";
 import { humanReviewSubtitle, newHumanGateSeqs } from "../shared/pipeline.ts";
@@ -48,31 +52,31 @@ import { PipelineEditor, PipelinesPage, PipelineRunView } from "@/components/pip
 import { SettingsDialog } from "@/components/settings/SettingsDialog";
 import { FontSizeProvider, useFontSize } from "@/components/font-size-provider";
 import { ThemeProvider, useTheme } from "@/components/theme-provider";
-import { TmuxInstallDialog } from "@/components/tmux/TmuxInstallDialog";
 import { CoreBusyBanner } from "@/components/CoreBusyBanner";
-import { TmuxMissingBanner, errorIsTmuxMissing, isTmuxMissing } from "@/components/tmux/TmuxMissingBanner";
 import { UpdateBanner } from "@/components/updater/UpdateBanner";
 import { WorktreesDialog } from "@/components/worktrees/WorktreesDialog";
 import { ImportSessionsDialog } from "@/components/kanban/ImportSessionsDialog";
 import { WelcomeDialog } from "@/components/onboarding/WelcomeDialog";
+import { ClaudeExtDialog } from "@/components/claude-ext/ClaudeExtDialog";
 import { OnboardingChecklist } from "@/components/onboarding/OnboardingChecklist";
+import { AgentProfileFormDialog, type AgentProfileStarter } from "@/components/kanban/AgentProfileFormDialog";
 import type { UpdateSnapshot } from "@/lib/api";
 import { useConfirm } from "@/components/ui/confirm";
 import { BOARD_KEYBOARD_CODES, BOARD_SCREEN_READER_INSTRUCTIONS, boardKeyboardCoordinates, isBoardCancelInProgress, makeBoardAnnouncements, setBoardDragging } from "@/lib/board-keyboard";
 import { toast } from "sonner";
 import { Toaster } from "@/components/ui/sonner";
 import { createPresenceReporter, type PresenceReport, type PresenceReporter } from "@/lib/presence-report";
-import { dismissPending, dismissTaskToast, hasPendingToast, notifyFilesSent, notifyWaitingInput, toastApiError, toastError, toastFxAutoResumeExhausted, toastFxAutoResumeFired, toastHarnessExhausted, toastHarnessSwap, toastHarnessUnusable, toastPending, toastPipelineReview, toastSendFailed, toastSessionEnded, toastSuccess, toastUnknownCommand, type ToastArgs } from "@/lib/toasts";
+import { dismissPending, dismissTaskToast, hasPendingToast, notifyFilesSent, notifyWaitingInput, toastApiError, toastError, toastFxAutoResumeExhausted, toastFxAutoResumeFired, toastHarnessExhausted, toastHarnessSwap, toastHarnessUnusable, toastPending, toastPipelineReview, toastSendFailed, toastSessionEnded, toastSuccess, type ToastArgs } from "@/lib/toasts";
 import { PendingInputTracker } from "@/lib/pending-input-tracker";
 import { runStatusToastKind } from "@/lib/run-status-toast";
 import { OwedPipelineAlerts } from "@/lib/owed-pipeline-alerts";
 import { findTaskById } from "@/lib/notification-open";
 import { publishCloneProgress } from "@/lib/clone-progress";
+import { publishClaudeExtChanged, setClaudeExtStreamReady } from "@/lib/claude-ext-store";
 import { DictationProvider } from "@/components/dictation/DictationProvider";
 import { applyDictationModelEvent } from "@/lib/dictation/store";
 import { publishBackgroundStatus } from "@/lib/background";
 import { publishRemoteChanged, remoteActionToast } from "@/lib/remote-access-store";
-import { applyPhoneTerminalEvent, seedPhoneTerminals } from "@/lib/phone-terminal";
 import { QuitConfirmDialog } from "@/components/QuitConfirmDialog";
 import type { QuitRequestEvent } from "@/lib/quit-dialog";
 import { publishPipelineGlobalEvent } from "@/lib/pipeline-events";
@@ -187,6 +191,7 @@ const EMPTY_COLUMN_HINT: Partial<Record<ColumnId, string>> = {
  *  as a type error here instead of rendering an icon-less menu item. */
 const ICON_BY_ACTION: Record<TaskMenuAction, LucideIcon> = {
   open: FolderOpen,
+  edit: Pencil,
   "open-pipeline": Workflow,
   "review-pipeline": UserCheck,
   start: Play,
@@ -279,7 +284,7 @@ function AppInner() {
   // tabs/panels never re-triggers a redundant `GET /agent-profiles` — see
   // `useAgentProfiles`'s own doc comment.
   const { profiles, loaded: profilesLoaded, refresh: refreshProfiles } = useAgentProfiles();
-  const [agentModels, setAgentModels] = useState<AgentModelMap>({ "claude-code": [], codex: [], cursor: [], gemini: [], antigravity: [], fx: [], opencode: [], copilot: [] });
+  const [agentModels, setAgentModels] = useState<AgentModelMap>({ "claude-code": [], codex: [], cursor: [], gemini: [], antigravity: [], fx: [], opencode: [], copilot: [], rovo: [] });
   // Per-harness model catalog (fx account-scoped) — see `HarnessModelMap`.
   // `discoveryReady` mirrors the daemon's boot discovery sweep: false until
   // the first `GET /agent-models/harnesses` reports `ready: true`, which is
@@ -296,6 +301,17 @@ function AppInner() {
   // Full-page view — see `AppView`'s doc comment above.
   const [view, setView] = useState<AppView>({ kind: "board" });
   const [diffTask, setDiffTask] = useState<Task | null>(null);
+  // The repository the diff dialog opens on (a multi-repository task's
+  // Changes tab passes its selected one); null lets the dialog pick.
+  const [diffRepo, setDiffRepo] = useState<string | null>(null);
+  const showDiff = useCallback((t: Task, repo?: string | null) => {
+    setDiffRepo(repo ?? null);
+    setDiffTask(t);
+  }, []);
+  // Task opening in the Edit details dialog (title / prompt / type). Kept as
+  // a snapshot like `diffTask`: the dialog seeds once, and a poll updating the
+  // row underneath must not overwrite an in-progress edit.
+  const [editTask, setEditTask] = useState<Task | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [textQuery, setTextQuery] = useState("");
@@ -305,6 +321,9 @@ function AppInner() {
   const [harnessFilter, setHarnessFilter] = useState<string[]>([]);
   const [typeFilter, setTypeFilter] = useState<TaskType[]>([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // Bumped each time Settings is asked for, so a Settings already open beneath another dialog (the Claude extensions manager
+  // opened from it) comes to the front (`ui/dialog.tsx` `frontKey`).
+  const [settingsFront, setSettingsFront] = useState(0);
   // Missing preference intentionally resolves to sticky so existing users
   // retain the last-sent-message reminder until they opt into the standard
   // scrolling chat list in Settings.
@@ -368,9 +387,12 @@ function AppInner() {
   // "Get started" in WelcomeDialog is session-only (doesn't write the
   // server pref) — only "Skip" and the checklist's own dismiss persist.
   const [welcomeAcknowledged, setWelcomeAcknowledged] = useState(false);
-  // Nonce bumped by onboarding's "Choose a project…" / "Create your first
-  // task" actions — NewTaskForm reacts to increments (expand + focus Title).
-  const [newTaskFocusNonce, setNewTaskFocusNonce] = useState(0);
+  // The setup guide's "Take the tour": the welcome tour again, on demand.
+  const [tourReplayOpen, setTourReplayOpen] = useState(false);
+  // The setup guide's agent step: the New agent dialog, with an optional
+  // starter (name + instructions) the user reviews before saving.
+  const [onboardingAgentDialog, setOnboardingAgentDialog] = useState<{ starter: AgentProfileStarter | null } | null>(null);
+  const [newTaskFocus, setNewTaskFocus] = useState<NewTaskFocusRequest>();
   const [githubOpen, setGithubOpen] = useState(false);
   // Set by RunPanel's "Open PR" chip to open GitHubDialog pre-seeded for a
   // specific task; cleared when the dialog closes so a later plain "GitHub"
@@ -388,7 +410,6 @@ function AppInner() {
   const [importSessionsOpen, setImportSessionsOpen] = useState(false);
   // Pending `quit_request` (Cmd+Q / window close with runs active); null = closed.
   const [quitRequest, setQuitRequest] = useState<QuitRequestEvent | null>(null);
-  const [tmuxDialogOpen, setTmuxDialogOpen] = useState(false);
   const [updateSnapshot, setUpdateSnapshot] = useState<UpdateSnapshot | null>(null);
   const [homeDir, setHomeDir] = useState<string>("");
   // Active data dir resolved server-side (~/.agetor for the packaged .app,
@@ -802,9 +823,29 @@ function AppInner() {
     (): Promise<Task[] | null> => taskDeltaRef.current!.refresh(),
     [],
   );
-  const refreshAgents = useCallback(async () => {
+  // Harness fetches overlap (the 2 s poll, a refocus, onboarding's Check
+  // again): a response older than one already applied is dropped, so a slow
+  // cached poll can't put back a sign-in state a fresh check just cleared.
+  // While a fresh check is out, an ordinary (cached) response is not applied
+  // at all: it may carry the sign-in state the fresh check is replacing.
+  const harnessFetchSeqRef = useRef(0);
+  const harnessAppliedSeqRef = useRef(0);
+  const freshHarnessChecksRef = useRef(0);
+  const refreshAgents = useCallback(async (opts?: { fresh?: boolean }) => {
+    const seq = ++harnessFetchSeqRef.current;
+    const fresh = opts?.fresh === true;
+    // An ordinary request that starts while a fresh check is out may read the
+    // cache that check is replacing, so it is never applied, even if it lands
+    // after the check has finished.
+    const startedDuringFresh = !fresh && freshHarnessChecksRef.current > 0;
+    if (fresh) freshHarnessChecksRef.current += 1;
     try {
-      const payload = await api.listHarnesses();
+      const payload = await api.listHarnesses(opts).finally(() => {
+        if (fresh) freshHarnessChecksRef.current -= 1;
+      });
+      if (seq < harnessAppliedSeqRef.current) return;
+      if (!fresh && (startedDuringFresh || freshHarnessChecksRef.current > 0)) return;
+      harnessAppliedSeqRef.current = seq;
       setHarnesses((prev) => reconcileById(prev, payload.harnesses, (h) => h.id));
       // Reconcile by id like tasks/harnesses: TaskCard's memo and every
       // Column's stack prop depend on an unchanged array staying
@@ -1391,13 +1432,13 @@ function AppInner() {
       if (ev.type === "claude_sessions_found") {
         const n = ev.count;
         toast(`${n} Claude Code session${n === 1 ? "" : "s"} found outside Agetor — Review`, {
-          action: { label: "Review", onClick: () => setImportSessionsOpen(true) },
+          action: { label: tr("Review"), onClick: () => setImportSessionsOpen(true) },
         });
         return;
       }
       if (ev.type === "opencode_sessions_found") {
         toast(opencodeSessionsFoundText(ev.count), {
-          action: { label: "Review", onClick: () => setImportSessionsOpen(true) },
+          action: { label: tr("Review"), onClick: () => setImportSessionsOpen(true) },
         });
         return;
       }
@@ -1415,6 +1456,7 @@ function AppInner() {
                 setSettingsInitialAgentId(null);
                 setSettingsInitialStackHistoryId(null);
                 setSettingsOpen(true);
+                setSettingsFront((k) => k + 1);
               },
             },
           });
@@ -1435,6 +1477,12 @@ function AppInner() {
         // A dictation model's download progress: folded into the dictation
         // store the setup panel reads, never a stream of its own.
         applyDictationModelEvent(ev);
+        return;
+      }
+      if (ev.type === "claude_ext_changed") {
+        // Forwarded to the extensions manager's store: the run panel, the
+        // pickers and the manager read it there, with no stream of their own.
+        publishClaudeExtChanged(ev);
         return;
       }
       if (ev.type === "agent_models_changed") {
@@ -1492,12 +1540,6 @@ function AppInner() {
         })();
         return;
       }
-      if (ev.type === "phone_terminal") {
-        // A phone's terminal attached to a task or detached: the run panel's banner reads this module store.
-        applyPhoneTerminalEvent(ev);
-        publishRemoteChanged();
-        return;
-      }
       if (ev.type === "remote_action") {
         // A phone allowed, approved or decided something, or a device was paired or revoked: say so, and let Settings refresh.
         toast.message(remoteActionToast(ev));
@@ -1513,18 +1555,9 @@ function AppInner() {
       }
       if (ev.type !== "quit_request") return;
       setQuitRequest(ev);
-    });
+    }, setClaudeExtStreamReady); // The store reads nothing again before this stream is open, and catches up when it comes back.
     return cancel;
   }, [refreshAgents, refreshAgentModels, refreshHarnessModels, openTask, openPipelineAttention]);
-
-  // The phone terminals attached right now (a banner for one attached before this window opened), read once; live changes arrive as
-  // `phone_terminal` app events, handled in the single subscription above.
-  useEffect(() => {
-    void api
-      .getRemoteAccess()
-      .then((s) => seedPhoneTerminals(s.attachedTerminals ?? []))
-      .catch(() => undefined);
-  }, []);
 
   // App-wide lifecycle subscription. Drives toasts + native notifications.
   //
@@ -1912,8 +1945,6 @@ function AppInner() {
           toastApiError({ taskId: ev.taskId, title, subtitle, isSelected, isFocused, onOpen });
         } else if (ev.reason === "session-died") {
           toastSessionEnded({ taskId: ev.taskId, title, subtitle, isSelected, isFocused, onOpen });
-        } else if (ev.reason === "unknown-command") {
-          toastUnknownCommand({ taskId: ev.taskId, title, subtitle, isSelected, isFocused, onOpen });
         } else if (ev.reason === "harness-exhausted") {
           toastHarnessExhausted({ taskId: ev.taskId, title, subtitle, isSelected, isFocused, onOpen });
         } else if (ev.reason === "harness-swap-failed") {
@@ -2028,8 +2059,16 @@ function AppInner() {
     [harnessesLoaded, harnesses],
   );
   const onboardingSteps = useMemo(
-    () => deriveOnboardingSteps({ statuses: agents, enabledHarnessIds, projectCount: projects.length, tasks }),
-    [agents, enabledHarnessIds, projects.length, tasks],
+    () =>
+      deriveOnboardingSteps({
+        statuses: agents,
+        enabledHarnessIds,
+        projectCount: projects.length,
+        tasks,
+        agentCount: profiles.length,
+        pipelineCount: pipelines.length,
+      }),
+    [agents, enabledHarnessIds, projects.length, tasks, profiles.length, pipelines.length],
   );
   const onboardingVisibility = useMemo(
     () => resolveOnboardingVisibility({
@@ -2058,6 +2097,20 @@ function AppInner() {
       welcomeAcknowledged,
     ],
   );
+  // While the guide shows, an agent or a pipeline made elsewhere (the CLI, a
+  // bundle import in another window) checks its step off when the window
+  // regains focus. Neither list is polled otherwise.
+  useEffect(() => {
+    if (!onboardingVisibility.showChecklist) return;
+    const onFocus = () => {
+      if (document.hidden) return;
+      void refreshProfiles();
+      void refreshPipelines();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [onboardingVisibility.showChecklist, refreshProfiles, refreshPipelines]);
+
   // Existing-user upgrade path: write the dismissal pref once, the instant
   // `resolveOnboardingVisibility` signals every step already derives as
   // done and the pref was never set — a ref guard (not just relying on the
@@ -2079,15 +2132,39 @@ function AppInner() {
   // both permanently hide onboarding.
   const dismissOnboarding = useCallback(() => {
     setOnboardingDismissedPref("true");
-    void api.setPreference(ONBOARDING_DISMISSED_PREF, "true").catch(() => {
-      /* best-effort, matching the theme/defaultHarness write idiom elsewhere */
-    });
+    void writeOnboardingChoice("true");
   }, []);
+  // "Get started" (or Escape) on the first-run tour: starts the setup guide.
+  // Writing "false" (in progress) keeps the guide up through its completion
+  // state, and keeps the existing-user auto-dismiss from hiding it the moment
+  // the core steps are done.
+  const startOnboarding = useCallback(() => {
+    setWelcomeAcknowledged(true);
+    setOnboardingDismissedPref("false");
+    void writeOnboardingChoice("false");
+  }, []);
+  const onboardingAgentNames = useMemo(() => profiles.map((p) => p.name), [profiles]);
+  const readyHarnessLabels = useMemo(() => {
+    const labelById = new Map(harnesses.map((h) => [h.id, h.label] as const));
+    return agents
+      .filter((a) => a.available && a.loggedIn !== false && (enabledHarnessIds === null || enabledHarnessIds.has(a.harnessId)))
+      .map((a) => labelById.get(a.harnessId) ?? a.harnessId);
+  }, [agents, harnesses, enabledHarnessIds]);
+  const onboardingCreateAgent = useCallback((starter: AgentProfileStarter | null) => {
+    setOnboardingAgentDialog({ starter });
+  }, []);
+  const onboardingNewPipeline = useCallback(() => {
+    navigate({ kind: "pipelines", pipelineId: null, editing: true });
+  }, [navigate]);
+  const onboardingCheckHarnesses = useCallback(async () => {
+    await refreshAgents({ fresh: true });
+  }, [refreshAgents]);
   const openSettingsHarnesses = useCallback(() => {
     setSettingsInitialSection("harnesses");
     setSettingsInitialAgentId(null);
     setSettingsInitialStackHistoryId(null);
     setSettingsOpen(true);
+    setSettingsFront((k) => k + 1);
   }, []);
   /** The app bar's Settings button and the native "Settings…" item: the plain
    *  open, landing on General. */
@@ -2096,6 +2173,7 @@ function AppInner() {
     setSettingsInitialAgentId(null);
     setSettingsInitialStackHistoryId(null);
     setSettingsOpen(true);
+    setSettingsFront((k) => k + 1);
   }, []);
   /** The Harnesses panel's "Swap history": Settings → Harnesses, on that
    *  stack's history subpage. */
@@ -2104,6 +2182,7 @@ function AppInner() {
     setSettingsInitialAgentId(null);
     setSettingsInitialStackHistoryId(stackId);
     setSettingsOpen(true);
+    setSettingsFront((k) => k + 1);
   }, []);
   // `profileId` deep-links to that profile's edit subpage; no argument opens
   // the plain Agents list. The `typeof` guard is load-bearing: callers may
@@ -2114,6 +2193,7 @@ function AppInner() {
     setSettingsInitialAgentId(typeof profileId === "string" ? profileId : null);
     setSettingsInitialStackHistoryId(null);
     setSettingsOpen(true);
+    setSettingsFront((k) => k + 1);
   }, []);
   /** Switch the app-level `view` to the full-page pipelines list — the
    *  app bar's Pipelines button (m2: routed through `navigate` so leaving a
@@ -2203,8 +2283,8 @@ function AppInner() {
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [runMenuAction]);
-  const onFocusNewTask = useCallback(() => {
-    setNewTaskFocusNonce((n) => n + 1);
+  const onFocusNewTask = useCallback((target: NewTaskFocusRequest["target"]) => {
+    setNewTaskFocus({ target });
   }, []);
   const onOpenOnboardingTerminal = useCallback((harnessId: string) => {
     void api.openHarnessTerminal(harnessId).catch((e: unknown) => {
@@ -2310,14 +2390,7 @@ function AppInner() {
       setError(null);
       await startAndNotifyBranch(t.id, t.branch);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      // tmux-missing errors get a guided fix dialog instead of a toast — the
-      // toast is a dead end, the dialog routes to a resolution.
-      if (errorIsTmuxMissing(msg)) {
-        setTmuxDialogOpen(true);
-      } else {
-        surfaceError(e);
-      }
+      surfaceError(e);
       void refreshAgents();
     }
   }, [startAndNotifyBranch, surfaceError, refreshAgents]);
@@ -2356,8 +2429,8 @@ function AppInner() {
       return;
     }
     void confirm({
-      title: "Stop this pipeline?",
-      description: "Live steps will be cancelled and the pending review dismissed. History is kept.",
+      title: tr("Stop this pipeline?"),
+      description: tr("Live steps will be cancelled and the pending review dismissed. History is kept."),
       confirmLabel: "Stop",
       variant: "destructive",
     }).then((ok) => {
@@ -2693,6 +2766,7 @@ function AppInner() {
     selected?.id,
     view.kind === "pipeline-run" ? view.taskId : undefined,
     diffTask?.id,
+    editTask?.id,
     taskMenu?.task.id,
   ].filter((id): id is string => !!id);
   const keepTaskIdsKey = keepTaskIds.join(",");
@@ -2729,6 +2803,9 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
       case "open":
         setSelected(t);
         break;
+      case "edit":
+        setEditTask(t);
+        break;
       case "open-pipeline":
         openPipelineRun(t.id, { fromBoardCard: true });
         break;
@@ -2763,7 +2840,7 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
         void unarchive(t);
         break;
       case "diff":
-        setDiffTask(t);
+        showDiff(t);
         break;
       case "open-in-finder":
         openInFinder(t);
@@ -2833,7 +2910,7 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
         return exhaustive;
       }
     }
-  }, [start, stopFromBoard, markDone, archive, unarchive, openInFinder, viewPullRequest, viewIssue, markRead, markUnread, copyToClipboard, del, openPipelineRun, reviewPipelineFromBoard]);
+  }, [start, stopFromBoard, markDone, archive, unarchive, openInFinder, viewPullRequest, viewIssue, markRead, markUnread, copyToClipboard, del, openPipelineRun, reviewPipelineFromBoard, showDiff]);
 
   const handleCloseRunPanel = useCallback(() => {
     setSelected(null);
@@ -2952,7 +3029,7 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
           agentModels={agentModels}
           harnessModels={harnessModels}
           onRefreshModels={onRefreshModels}
-          focusNonce={newTaskFocusNonce}
+          focusRequest={newTaskFocus}
           onSubmit={async (input, { start }) => {
             try {
               setError(null);
@@ -2988,17 +3065,13 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
         />
         <main className="flex min-w-0 flex-1 flex-col">
           {/* Chrome that stays mounted regardless of `view` (D5,
-              docs/plans/pipelines.md): update/tmux banners and the global
+              docs/plans/pipelines.md): update banners and the global
               error toast + Toaster are cross-cutting concerns, not
               board-specific content. Only what's below (the board grid, or
               the pipelines page/editor/run view) swaps. */}
           <UpdateBanner
             snapshot={updateSnapshot}
             onChange={() => { void api.getUpdateStatus().then(setUpdateSnapshot).catch(() => {}); }}
-          />
-          <TmuxMissingBanner
-            show={isTmuxMissing(agents)}
-            onResolve={() => setTmuxDialogOpen(true)}
           />
           <CoreBusyBanner />
           <ErrorToast error={error} onDismiss={() => setError(null)} />
@@ -3018,13 +3091,23 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
                   <div className="px-4 pt-3">
                     <OnboardingChecklist
                       steps={onboardingSteps}
+                      complete={onboardingVisibility.complete}
                       statuses={agents}
                       harnessRows={harnessesLoaded ? harnesses : null}
-                      compact
+                      projects={projects}
+                      agentNames={onboardingAgentNames}
                       onOpenSettingsHarnesses={openSettingsHarnesses}
+                      onOpenSettingsAgents={openSettingsAgents}
                       onFocusNewTask={onFocusNewTask}
                       onOpenTerminal={onOpenOnboardingTerminal}
+                      onCheckHarnesses={onboardingCheckHarnesses}
+                      onCreateAgent={onboardingCreateAgent}
+                      onNewPipeline={onboardingNewPipeline}
+                      onOpenPipelines={openPipelinesPage}
+                      onOpenGit={openGitDialog}
+                      onTakeTour={() => setTourReplayOpen(true)}
                       onDismiss={dismissOnboarding}
+                      compact
                     />
                   </div>
                 )}
@@ -3103,16 +3186,26 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
                           must scroll inside the card, never push the board past
                           the viewport. `max-h-full` resolves against the
                           fixed top/bottom wrapper. */}
-                      <div className="pointer-events-auto max-h-full overflow-y-auto overscroll-contain">
+                      <div className="pointer-events-auto flex h-fit max-h-full w-full max-w-4xl overscroll-contain">
                         <OnboardingChecklist
                           steps={onboardingSteps}
+                          complete={onboardingVisibility.complete}
                           statuses={agents}
                           harnessRows={harnessesLoaded ? harnesses : null}
-                          compact={false}
+                          projects={projects}
+                          agentNames={onboardingAgentNames}
                           onOpenSettingsHarnesses={openSettingsHarnesses}
+                          onOpenSettingsAgents={openSettingsAgents}
                           onFocusNewTask={onFocusNewTask}
                           onOpenTerminal={onOpenOnboardingTerminal}
+                          onCheckHarnesses={onboardingCheckHarnesses}
+                          onCreateAgent={onboardingCreateAgent}
+                          onNewPipeline={onboardingNewPipeline}
+                          onOpenPipelines={openPipelinesPage}
+                          onOpenGit={openGitDialog}
+                          onTakeTour={() => setTourReplayOpen(true)}
                           onDismiss={dismissOnboarding}
+                          compact={false}
                         />
                       </div>
                     </div>
@@ -3225,7 +3318,7 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
         homeDir={homeDir}
         onTaskFieldsChanged={mergeTaskFields}
         onClose={handleCloseRunPanel}
-        onShowDiff={setDiffTask}
+        onShowDiff={showDiff}
         onArchive={archive}
         onUnarchive={unarchive}
         onOpenPullRequest={handleOpenPullRequest}
@@ -3237,7 +3330,24 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
         <DiffDialog
           open
           task={tasks.find((t) => t.id === diffTask.id) ?? diffTask}
+          initialRepo={diffRepo}
           onClose={handleCloseDiffDialog}
+        />
+      )}
+      {editTask && (
+        <EditTaskDialog
+          task={tasks.find((t) => t.id === editTask.id) ?? editTask}
+          onClose={() => setEditTask(null)}
+          onSaved={(updated) => {
+            // Merge only the fields this dialog owns, so a concurrent
+            // optimistic patch elsewhere (column, unread, profiles…) survives.
+            mergeTaskFields(updated.id, {
+              title: updated.title,
+              prompt: updated.prompt,
+              taskType: updated.taskType,
+              updatedAt: updated.updatedAt,
+            });
+          }}
         />
       )}
       <ContextMenu
@@ -3259,16 +3369,23 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
         onOpenSettings={() => {
           closeGithubDialog();
           setSettingsOpen(true);
+          setSettingsFront((k) => k + 1);
         }}
         onOpenPipelines={openPipelinesFromGit}
         onOpenSettingsAgents={openSettingsAgentsFromGit}
       />
+      {/* Portals to the end of <body> itself: it is the top layer over anything, the extensions manager included. */}
       <QuitConfirmDialog request={quitRequest} onClose={() => setQuitRequest(null)} />
-      <ImportSessionsDialog
-        open={importSessionsOpen}
-        onClose={() => setImportSessionsOpen(false)}
-        onImported={() => { void refresh(); }}
-      />
+      {/* A toast's "Review" opens it, also while the extensions manager is open: portaled to the end of <body> when it opens, it
+          comes over the manager, whose form stays as it was underneath. */}
+      {createPortal(
+        <ImportSessionsDialog
+          open={importSessionsOpen}
+          onClose={() => setImportSessionsOpen(false)}
+          onImported={() => { void refresh(); }}
+        />,
+        document.body,
+      )}
       <WorktreesDialog
         open={worktreesOpen}
         onClose={() => setWorktreesOpen(false)}
@@ -3282,8 +3399,11 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
           openTask(t);
         }}
       />
-      <SettingsDialog
+      {/* Over the extensions manager when a toast's "Settings" opens it (the manager's form stays underneath), and under the
+          manager when the manager is opened from here: each portals to the end of <body> as it opens. */}
+      {createPortal(<SettingsDialog
         open={settingsOpen}
+        frontKey={settingsFront}
         usage={usage}
         stickyUserMessages={stickyUserMessages}
         onStickyUserMessagesChange={(sticky) => {
@@ -3341,17 +3461,31 @@ const runTaskMenuAction = useCallback((action: TaskMenuAction, snapshot: Task, r
         initialAgentProfileId={settingsInitialAgentId}
         initialStackHistoryId={settingsInitialStackHistoryId}
         onOpenPipelines={onSettingsOpenPipelines}
-      />
-      <TmuxInstallDialog
-        open={tmuxDialogOpen}
-        onClose={() => setTmuxDialogOpen(false)}
-        onResolved={refreshAgents}
-      />
+      />, document.body)}
       <WelcomeDialog
-        open={onboardingVisibility.showWelcome}
-        onAcknowledge={() => setWelcomeAcknowledged(true)}
-        onSkip={dismissOnboarding}
+        open={onboardingVisibility.showWelcome || tourReplayOpen}
+        variant={onboardingVisibility.showWelcome ? "first-run" : "replay"}
+        readyHarnessLabels={readyHarnessLabels}
+        onAcknowledge={() => {
+          if (onboardingVisibility.showWelcome) startOnboarding();
+          setTourReplayOpen(false);
+        }}
+        onSkip={() => {
+          setTourReplayOpen(false);
+          dismissOnboarding();
+        }}
       />
+      <AgentProfileFormDialog
+        open={onboardingAgentDialog !== null}
+        profileId={null}
+        starter={onboardingAgentDialog?.starter ?? null}
+        onClose={() => setOnboardingAgentDialog(null)}
+        onSaved={() => void refreshProfiles()}
+      />
+      {/* Claude's MCP servers, plugins, skills, permissions, hooks and account.
+          Once for the whole app: `openClaudeExt` opens it from a task or from
+          an account in Settings, above which it shows. */}
+      <ClaudeExtDialog />
     </div>
   );
 }

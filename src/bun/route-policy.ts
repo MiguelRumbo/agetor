@@ -1,6 +1,8 @@
 import { timingSafeEqual } from "node:crypto";
 import { levelAtLeast, levelRank, type RemoteLevel } from "@agetor/remote-protocol/levels";
 import { API_TOKEN, CLI_TOKEN } from "./api-config.ts";
+import { isDbWorkerError } from "./db-core/errors.ts";
+import { withGitHelperAuthority } from "./core-spawn.ts";
 import type { DevicePrincipal } from "./remote/types.ts";
 
 /**
@@ -199,6 +201,10 @@ const EXEMPT_SESSION_IMPORT =
   "no path in the request: the cwd comes from the transcript and is gated in the handler via the importer's gateCwd option";
 const EXEMPT_OPENCODE_SESSION_IMPORT =
   "no path in the request: the cwd comes from the listed OpenCode session and is gated in the handler via the importer's gateCwd option";
+/** The entry it names is looked up in the `.mcp.json` files on the task's own path. */
+const EXEMPT_EXT_DECISION = "compared with the chain as text, never opened";
+const EXEMPT_EXT_MARKETPLACE = "read only by the `claude` child";
+const EXEMPT_EXT_FOLDER = "stored as text in a settings file, never opened";
 
 // ── the table ───────────────────────────────────────────────────────────────
 
@@ -281,6 +287,7 @@ export const ROUTE_POLICY: Record<string, PolicyEntry> = {
   },
   "/github/pull-line-comment": { POST: GH_BODY },
   "/github/pull-review-comments": { GET: GH_QUERY },
+  "/github/pull-reviews": { GET: GH_QUERY },
   "/github/pull-review-threads": { GET: GH_QUERY },
   "/github/review-thread-resolve": { POST: GH_BODY },
   "/github/pull-line-comment-reply": { POST: GH_BODY },
@@ -355,10 +362,6 @@ export const ROUTE_POLICY: Record<string, PolicyEntry> = {
   "/updates/status": { GET: app({ headless501: true }) },
   "/updates/check": { POST: app({ headless501: true }) },
   "/updates/apply": { POST: app({ headless501: true }) },
-  "/tmux-source": {
-    GET: CLI,
-    POST: APP,
-  },
 
   // Harnesses, agents, saved prompts, pipelines and bundles.
   "/usage": { GET: CLI },
@@ -428,10 +431,11 @@ export const ROUTE_POLICY: Record<string, PolicyEntry> = {
   "/bundle/import": { POST: CLI },
   "/harnesses/:id/usage": { GET: CLI },
   "/harnesses/:id/account-usage": { GET: CLI },
-  // Desktop-only: a forced refresh grants the usage poller's cross-app read
-  // (Cursor's IDE database, opened in-process), which would prompt under
-  // Agetor's name — and the stored ok/error snapshot keeps it on for every
-  // later background sweep. No CLI command calls it.
+  // Desktop-only: a forced refresh starts the agent's own CLI or SDK to read
+  // its usage (Claude's through the host, Codex's `app-server`, Antigravity's
+  // `agy usage`), the one on-demand read the user asks for from the window.
+  // Usage comes only from those; Agetor reads no login token, cookie or IDE
+  // database for it. No CLI command calls it.
   "/harnesses/:id/usage/refresh": { POST: APP },
   "/harnesses/:id/shell-env": { GET: CLI },
   "/harnesses/:id/open-terminal": { POST: APP },
@@ -482,9 +486,11 @@ export const ROUTE_POLICY: Record<string, PolicyEntry> = {
   "/worktrees/:id/git-status": { GET: CLI },
   "/tasks/:id/runs": { GET: remote("observe") },
   "/tasks/:id/subagents": { GET: remote("observe") },
+  "/tasks/:id/background-tasks": { GET: CLI },
+  "/tasks/:id/background-tasks/:bgId/stop": { POST: CLI },
+  "/tasks/:id/subagents/:subId/stop": { POST: CLI },
   "/tasks/:id/diff": { GET: CLI },
   "/tasks/:id/diff/blob": { GET: APP },
-  "/tasks/:id/open-tmux": { POST: APP },
   "/tasks/:id/git-status": { GET: remote("observe", "none", "heavy") },
   "/tasks/:id/teardown-preview": { GET: CLI },
   "/runs/:id/cancel": { POST: remote("respond", "none", "stop") },
@@ -521,6 +527,10 @@ export const ROUTE_POLICY: Record<string, PolicyEntry> = {
     // Deleting a draft only removes: no unlock needed.
     DELETE: remote("respond"),
   },
+  // The task's message queue (T61): app and CLI. The plan opens no phone route for it.
+  "/tasks/:id/queue": { GET: CLI, PUT: CLI },
+  "/tasks/:id/queue/:messageId": { DELETE: CLI },
+  "/tasks/:id/queue/:messageId/send-again": { POST: CLI },
   "/tasks/:id/agent-profile": { DELETE: CLI },
   "/tasks/:id/seen": {
     POST: remote("respond"),
@@ -530,10 +540,61 @@ export const ROUTE_POLICY: Record<string, PolicyEntry> = {
   "/tasks/:id/plans/:planId/approve": { POST: remote("respond", "signed") },
   "/tasks/:id/fx-resume": { POST: remote("respond", "signed") },
   "/tasks/:id/fx-auto-resume": { DELETE: CLI },
+  // Desktop-only: the message box sends the draft as text the person typed (docs/architecture/agent-host.md, "Who typed a
+  // message"), so a program holding the CLI token must not be able to write it.
   "/tasks/:id/draft": {
-    PUT: CLI,
-    DELETE: CLI,
+    PUT: APP,
+    DELETE: APP,
   },
+  // Claude's MCP servers, plugins, skills, rules, hooks and account (docs/plans/claude-mcp-plugins-parity.md §3.13): the app and
+  // the CLI, never a phone. They name a task or an account, not a path: for the CLI token `claude-ext/routes.ts` probes the folders
+  // of every account a change can write to (`gateStackMemberRoots` in server.ts).
+  "/claude-ext/overview": { GET: CLI },
+  "/claude-ext/servers": { GET: CLI, POST: CLI },
+  "/claude-ext/servers/:name": { PUT: CLI, DELETE: CLI },
+  "/claude-ext/servers/:name/toggle": { POST: CLI },
+  "/claude-ext/servers/:name/reconnect": { POST: CLI },
+  "/claude-ext/servers/:name/sign-in": { POST: CLI },
+  "/claude-ext/servers/:name/sign-in/callback": { POST: CLI },
+  "/claude-ext/servers/:name/sign-in/cancel": { POST: CLI },
+  "/claude-ext/servers/:name/sign-out": { POST: CLI },
+  "/claude-ext/connectors": { POST: CLI },
+  "/claude-ext/census": { GET: CLI, POST: CLI, PUT: CLI },
+  "/claude-ext/project-servers/:name/approve": { POST: cli({ pathParamsExempt: EXEMPT_EXT_DECISION }) },
+  "/claude-ext/project-servers/:name/reject": { POST: cli({ pathParamsExempt: EXEMPT_EXT_DECISION }) },
+  "/claude-ext/asks/:id/answer": { POST: CLI },
+  "/claude-ext/plugins": { GET: CLI },
+  "/claude-ext/plugins/install": { POST: CLI },
+  "/claude-ext/plugins/:id": { GET: CLI },
+  "/claude-ext/plugins/:id/update": { POST: CLI },
+  "/claude-ext/plugins/:id/turn-on": { POST: CLI },
+  "/claude-ext/plugins/:id/turn-off": { POST: CLI },
+  "/claude-ext/plugins/:id/uninstall": { POST: CLI },
+  "/claude-ext/plugins/:id/options": { GET: CLI, PUT: CLI },
+  "/claude-ext/marketplaces": { POST: cli({ pathParamsExempt: EXEMPT_EXT_MARKETPLACE }) },
+  "/claude-ext/marketplaces/:name": { DELETE: CLI },
+  "/claude-ext/marketplaces/:name/update": { POST: CLI },
+  "/claude-ext/skills": { GET: CLI, POST: CLI },
+  "/claude-ext/skills/reload": { POST: CLI },
+  "/claude-ext/skills/:name/state": { PUT: CLI },
+  "/claude-ext/skills/import/preview": { POST: cli({ pathParams: BODY_PATH }) },
+  "/claude-ext/skills/import": { POST: CLI },
+  "/claude-ext/rules": { GET: CLI, POST: CLI },
+  "/claude-ext/rules/remove": { POST: CLI },
+  "/claude-ext/folders": { POST: cli({ pathParamsExempt: EXEMPT_EXT_FOLDER }) },
+  "/claude-ext/folders/remove": { POST: cli({ pathParamsExempt: EXEMPT_EXT_FOLDER }) },
+  "/claude-ext/hooks": { GET: CLI, POST: CLI },
+  "/claude-ext/hooks/update": { POST: CLI },
+  "/claude-ext/hooks/remove": { POST: CLI },
+  "/claude-ext/settings/undo": { POST: CLI },
+  "/claude-ext/account": { GET: CLI },
+  "/claude-ext/account/sign-in": { POST: CLI },
+  "/claude-ext/account/sign-in/code": { POST: CLI },
+  "/claude-ext/reload": { POST: CLI },
+  "/claude-ext/session/apply": { POST: CLI },
+  "/claude-ext/session/restart": { POST: CLI },
+  "/claude-ext/jobs/:id": { GET: CLI },
+
   // Voice dictation (docs/plans/agetor-whisper.md §3.11): every route is desktop-only, and none has a `remote` entry, so a phone
   // gets 403 too. The settings write is `PUT /dictation/settings` alone; `PUT /preferences/dictation.*` is refused for everyone.
   "/tasks/:id/draft/append": { POST: APP },
@@ -577,8 +638,6 @@ export const ROUTE_POLICY: Record<string, PolicyEntry> = {
   "/remote-access/devices": { GET: CLI, DELETE: CLI },
   "/remote-access/devices/:id": { DELETE: CLI },
   "/remote-access/log": { GET: CLI },
-  // The Mac's Detach button for a phone's terminal.
-  "/tasks/:id/phone-terminal": { DELETE: CLI },
   "/tasks/:id/terminals": {
     GET: APP,
     POST: APP,
@@ -824,17 +883,9 @@ async function gatePaths(
   return jsonResponse(body, status, opts.cors(req));
 }
 
-/**
- * A database call that failed because the database worker crashed and is
- * restarting (`DbRestartingError`) or cannot be reached (`DbUnavailableError`;
- * both in `db-rpc.ts`). Matched by name so this module stays free of the
- * database layer: `db-rpc.ts` creates both on the main thread and sets `name`.
- * A handler that catches every error to answer its own 500 rethrows these, so
- * the routes layer answers them (see {@link applyRoutePolicy}).
- */
-export function isDbWorkerError(err: unknown): err is Error {
-  return err instanceof Error && (err.name === "DbRestartingError" || err.name === "DbUnavailableError");
-}
+/** A handler that catches every error to answer its own 500 rethrows these, so
+ *  the routes layer answers them (see {@link applyRoutePolicy}). */
+export { isDbWorkerError };
 
 /** The 503 a route answers when its database call hit a worker crash, or the
  *  database is unavailable. `Retry-After: 1` goes only on a safe method (GET,
@@ -886,7 +937,7 @@ function wrapHandler(
     if (req.method === "OPTIONS") {
       return functionValued
         ? new Response(null, { headers: opts.cors(req) })
-        : runHandler(handler, req, rest, opts);
+        : withGitHelperAuthority(false, () => runHandler(handler, req, rest, opts));
     }
     // A request the remote router marked: a phone's call, authenticated by a Noise session (invariant 7). It never carries
     // a token, so `resolveCaller` is not consulted. The order is the contract (docs/plans/remote-readiness.md §3.3).
@@ -916,17 +967,19 @@ function wrapHandler(
       }
       // 5: the handler, with the caller readable through `callerOf(req)`.
       callers.set(req, "device");
-      return runHandler(handler, req, rest, opts);
+      return withGitHelperAuthority(false, () => runHandler(handler, req, rest, opts));
     }
 
-    if (policy.callers === "public") return runHandler(handler, req, rest, opts);
+    if (policy.callers === "public") {
+      return withGitHelperAuthority(false, () => runHandler(handler, req, rest, opts));
+    }
 
     if (policy.callers === "step") {
       if (!stepAuthorized(req, opts.verifyStepToken)) {
         return jsonResponse({ error: "unauthorized" }, 401, opts.cors(req));
       }
       callers.set(req, "step");
-      return runHandler(handler, req, rest, opts);
+      return withGitHelperAuthority(false, () => runHandler(handler, req, rest, opts));
     }
 
     const caller = resolveCaller(req, policy);
@@ -949,7 +1002,7 @@ function wrapHandler(
       if (refused) return refused;
     }
     callers.set(req, caller);
-    return runHandler(handler, req, rest, opts);
+    return withGitHelperAuthority(caller === "app", () => runHandler(handler, req, rest, opts));
   };
 }
 

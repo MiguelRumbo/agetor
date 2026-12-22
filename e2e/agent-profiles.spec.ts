@@ -34,7 +34,7 @@ import { gotoApp } from "./helpers";
  * polling) and `e2e/tagged-user-messages.spec.ts` (opening a task's run
  * panel and reading its rendered transcript). The fake claude-code driver
  * (`AGETOR_CLAUDE_DRIVER=fake`, wired by `e2e/fixtures.ts`'s `backend`
- * fixture) stands in for tmux + the real CLI — `startTask` unconditionally
+ * fixture) stands in for the real CLI — `startTask` unconditionally
  * echoes the (preamble-prefixed, once a profile is attached) prompt back as
  * a `user` stream event regardless of driver, which is what lets scenario 2
  * and 3 assert on the injected "Agent instructions" block without needing a
@@ -452,7 +452,7 @@ test.describe("agent profiles", () => {
     // Harness dropdown (the manual harness picker, renamed from "Agent" —
     // docs/plans/task-details-agent-row.md D1/D3) has no <select> while
     // locked, matching the hint text.
-    await panel.getByText("Task details", { exact: true }).click();
+    await panel.getByRole("tab", { name: "Details" }).click();
     await expect(panel.getByTestId("task-agent-profile-hint")).toBeVisible();
     const agentRow = detailsRow(panel, "Agent");
     const detailsChip = agentRow.getByTestId("task-agent-profile-open");
@@ -597,7 +597,7 @@ test.describe("agent profiles", () => {
     // Task details' own Agent-row chip carries the same "(deleted)" marker,
     // and the details dialog reflects it too: a visible deleted badge and no
     // "Edit in Settings" (there's nothing live left to edit).
-    await panel.getByText("Task details", { exact: true }).click();
+    await panel.getByRole("tab", { name: "Details" }).click();
     const detailsChip = detailsRow(panel, "Agent").getByTestId("task-agent-profile-open");
     await expect(detailsChip).toContainText(PROFILE_NAME);
     await expect(detailsChip.getByTestId("agent-profile-card-deleted")).toBeVisible();

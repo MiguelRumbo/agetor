@@ -134,6 +134,72 @@ El 2026-12-11 se aplicaron las propuestas 1, 2, 3, 4, 10 y 11; cada punto lo dic
 - **Tras aplicar las propuestas (2026-12-11):** `typecheck`, `vite build` y `build:cli` sin errores. Suite completa: 17 878 pruebas pasan y fallan 94, todas en los archivos de la lista del upstream de arriba. Los 10 fallos del punto 1 pasan. Un fallo nuevo (`issue-thread-endpoint`, error en español cuando corre en el mismo lote que `i18n.test.ts`) se arregló: la prueba ahora devuelve el idioma del core a inglés al terminar.
 - No se probó: la app de escritorio (Electrobun) ni nada de macOS o Windows, ni los harnesses reales (solo los stubs de las pruebas).
 
+## Segunda sincronización (2026-12-22)
+
+Sobre la misma rama. Trae 82 commits nuevos del upstream (desde `946b2e59` hasta `5fe63727`, versión 1.3.0 y lo posterior) con otro merge commit. `main` del fork no tenía nada que la rama no tuviera ya.
+
+### Qué trae
+
+- **Sin tmux.** Cada agente corre en un proceso propio (*agent host*) que sobrevive a cerrar, actualizar o reiniciar Agetor. Claude Code va por el Agent SDK. Los mensajes en espera se guardan en la base de datos (`queued_inputs`).
+- **Gestor de extensiones de Claude:** servidores MCP, plugins, skills, reglas, hooks y ajustes desde la interfaz.
+- **Panel de tarea rediseñado** (pestañas, barra «Waiting for you», pestaña de cambios) y **diálogo de Git** convertido en espacio de trabajo, con revisión de PR y respuesta a comentarios por un agente.
+- **App de escritorio para Linux** (x64 y arm64), bienvenida nueva con guía de seis pasos, harness experimental Rovo, guía para arreglar credenciales de Git, mantener el equipo despierto y mejoras del dictado.
+- Arreglos: congelamientos del core, mensajes a Claude atascados en «Sending», reconexiones repetidas y Git en volúmenes externos.
+
+### Conflictos y cómo quedaron
+
+- **Migraciones del fork:** el upstream volvió a ocupar los números 100 y 101. Las del fork pasan a `900_run_usage` y `901_retain_run_usage`, lejos de su numeración, con los ids viejos como alias. Probado con una base de `main` y otra de la rama anterior: las dos se actualizan y conservan la telemetría.
+- **`orchestrator.ts`:** se conserva la traducción de líneas de estado, la recogida de tokens y el bloqueo de Antigravity por cuota. El bloqueo se llevó a la cola nueva: un mensaje rechazado vuelve a la lista de pendientes.
+- **`server.ts`:** el lanzador de terminal del fork (WSL y Linux, con el caso de `ptyxis`) va primero y el del upstream queda detrás.
+- **`event-loop-lag.ts`:** la línea de aviso lleva el CPU (fork) y la evidencia nueva (upstream).
+- **`.claude/settings.json`:** los plugins de dev-stack siguen, junto a los ajustes nuevos del upstream.
+- **Interfaz:** se tomó el diseño nuevo del upstream y se volvieron a envolver los textos con `t()`. Se añadieron unas 640 traducciones y se quitaron 42 claves sin uso. El fondo de los mensajes fijos se conserva.
+- **`scripts/linux.sh`:** el binario ahora sale en `artifacts-linux/`; el script no arrancaba hasta ajustarlo.
+- **Prueba `task-dir-realpath-guard`:** se añadió `linux-terminal.ts` a su lista, porque resuelve la ruta del emulador de terminal y no la carpeta de una tarea.
+
+### Qué desapareció con el upstream
+
+El código donde vivían estas piezas ya no existe, así que no había dónde conservarlas:
+
+- **`agetor attach` y abrir la sesión tmux** (con sus traducciones): ya no hay sesión tmux a la que conectarse.
+- **Arreglo de codex en Linux (`3<&0`)** y **arreglo de credenciales de Claude (`creds.ts`)**: los dos problemas desaparecen con el diseño nuevo.
+- **Medidor de uso de Cursor**: era del upstream, que lo quitó porque leía una cookie del navegador.
+
+### Decisiones pendientes
+
+#### 13. Medidor de cuota de Copilot
+
+- **Fork:** `copilot-usage.ts` pregunta la cuota a GitHub con el token que guardó Copilot CLI.
+- **Upstream:** prohíbe leer credenciales o abrir conexiones para medir el uso, y una prueba lo comprueba (`usage-sources.test.ts`).
+- **Estado en la rama:** el medidor sigue activo. La prueba tiene una excepción solo para ese archivo (`FORK_NETWORK_FILES`).
+- **Propuesta:** dejarlo. Copilot CLI no ofrece otra forma de ver la cuota.
+
+#### 14. Dos formas de usar Agetor en Linux
+
+- **Fork:** `scripts/linux.sh` (core + navegador). Probado en esta sincronización.
+- **Upstream:** app nativa (`bun run build:linux`, [architecture/linux.md](architecture/linux.md)). Sin probar aquí.
+- **Propuesta:** probar la app nativa en tu equipo antes de decidir si reemplaza al script. Mientras tanto conviven, pero no deben correr a la vez sobre `~/.agetor`.
+
+#### 15. Dos lanzadores de terminal en Linux
+
+- El del fork (`linux-terminal.ts`) y el nuevo del upstream hacen casi lo mismo. Se usa el del fork porque entiende `ptyxis` (Ubuntu 24.10 en adelante).
+- **Propuesta:** quedarse con uno cuando el del upstream cubra ese caso.
+
+#### 16. Textos que siguen en inglés
+
+- Quedan en inglés frases armadas por partes, buena parte de la salida nueva del CLI y el aviso «reconnected to the agent host after agetor restart».
+- **Propuesta:** otra pasada de traducción cuando te estorben.
+
+### Compilación y pruebas
+
+- `bun run typecheck`, `bun run lint:async`, `vite build` y `bun run build:cli` (Linux x64): sin errores.
+- Suite completa (990 archivos) en un contenedor de Linux, ejecutada como root. Cada archivo que falló se volvió a correr solo, en la rama y en el `main` del upstream:
+  - **Fallos del merge, corregidos:** migraciones, `no-tmux`, `usage-sources`, `usage/poller` y `task-dir-realpath-guard`.
+  - **Fallos que da igual el upstream en este mismo entorno** (36 archivos, las mismas pruebas): los de `task-dir-fs`, `core-file-read`, `harness-mirror*`, `harness-*-transfer`, `claude-ext/*`, `claude-trust.git`, `orchestrator-ops-worker`, `worktree-multi-repo-safety`, `remote/*`, `host/process-tree`, `host/launcher` y otros sueltos. La causa probable es correr como root y dentro de un contenedor; no se aisló una por una.
+  - **Inestables en los dos lados:** `fixtures/opencode/fake-serve`. `fx-acp-host` falló una vez con la máquina cargada y pasó en las repeticiones.
+- `scripts/linux.sh` de principio a fin con un `codex` de mentira: ver [linux-port.md](linux-port.md).
+- No se probó: la interfaz en un navegador, la app de escritorio, nada de macOS o Windows, ni los agentes reales.
+
 ## Cómo quitar la sincronización
 
 La rama no toca `main`. Si no te convence, basta con borrar la rama `chore/sync-upstream-2026-12`.

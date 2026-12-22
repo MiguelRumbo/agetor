@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { CredentialFixButton } from "@/components/git-credentials/GitCredentialsFix";
 import { toast } from "sonner";
 import { ExternalLink as ExternalLinkIcon, GitPullRequest, Loader2, TriangleAlert } from "lucide-react";
 import { api } from "@/lib/api";
@@ -21,6 +22,7 @@ import {
   type PrRow,
   type PrRowResult,
 } from "@/lib/pr-plan";
+import { t as tr } from "@/lib/i18n";
 
 const BASE_SOURCE_LABEL: Record<PrBaseSource, string> = {
   task: "from the task",
@@ -84,7 +86,7 @@ function safeHref(url: string | null): string | null {
   return url && /^https?:\/\//i.test(url) ? url : null;
 }
 
-function ResultLine({ result, slug }: { result: PrRowResult; slug: string }) {
+function ResultLine({ result, slug, projectPath }: { result: PrRowResult; slug: string; projectPath: string }) {
   const testId = `create-prs-result-${slug}`;
   switch (result.status) {
     case "creating":
@@ -99,7 +101,7 @@ function ResultLine({ result, slug }: { result: PrRowResult; slug: string }) {
           Created ·{" "}
           {safeHref(result.url) ? (
             <ExternalLink className="inline-flex items-center gap-1 underline" href={safeHref(result.url)!}>
-              View <ExternalLinkIcon className="size-3" />
+              {tr("View")}{" "}<ExternalLinkIcon className="size-3" />
             </ExternalLink>
           ) : (
             "done"
@@ -114,7 +116,7 @@ function ResultLine({ result, slug }: { result: PrRowResult; slug: string }) {
             <>
               {" · "}
               <ExternalLink className="underline" href={safeHref(result.url)!}>
-                View
+                {tr("View")}
               </ExternalLink>
             </>
           ) : null}
@@ -123,7 +125,7 @@ function ResultLine({ result, slug }: { result: PrRowResult; slug: string }) {
     case "failed":
       return (
         <p className="text-xs text-danger" data-testid={testId}>
-          Failed: {result.error}
+          Failed: {result.error} <CredentialFixButton error={result.error} scope={{ path: projectPath }} />
         </p>
       );
     case "skipped":
@@ -173,7 +175,7 @@ export function CreatePrsDialogView(props: CreatePrsDialogViewProps) {
         )}
         {phase === "error" && (
           <p className="text-sm text-danger" data-testid="create-prs-error">
-            {error ?? "Couldn't plan the pull requests."}
+            {error ?? "Couldn't plan the pull requests."} <CredentialFixButton error={error} />
           </p>
         )}
         {phase === "ready" && rows.length === 0 && (
@@ -246,7 +248,7 @@ export function CreatePrsDialogView(props: CreatePrsDialogViewProps) {
                   />
                   {row.body && (
                     <details className="mt-1.5" data-testid={`create-prs-body-${slug}`}>
-                      <summary className="cursor-pointer text-xs text-muted-foreground">Description</summary>
+                      <summary className="cursor-pointer text-xs text-muted-foreground">{tr("Description")}</summary>
                       <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded bg-muted/40 p-2 text-xs">
                         {row.body}
                       </pre>
@@ -260,7 +262,7 @@ export function CreatePrsDialogView(props: CreatePrsDialogViewProps) {
                   )}
                   {row.baseError && !row.disabledReason && (
                     <p className="mt-1.5 flex items-center gap-1 text-xs text-danger" data-testid={`create-prs-base-error-${slug}`}>
-                      <TriangleAlert className="size-3" /> {row.baseError}
+                      <TriangleAlert className="size-3" /> {row.baseError} <CredentialFixButton error={row.baseError} scope={{ path: row.projectPath }} />
                     </p>
                   )}
                   {row.hints.map((hint) => (
@@ -268,7 +270,7 @@ export function CreatePrsDialogView(props: CreatePrsDialogViewProps) {
                       {hint}
                     </p>
                   ))}
-                  {result && <ResultLine result={result} slug={slug} />}
+                  {result && <ResultLine result={result} slug={slug} projectPath={row.projectPath} />}
                 </li>
               );
             })}
@@ -277,7 +279,7 @@ export function CreatePrsDialogView(props: CreatePrsDialogViewProps) {
 
         <div className="flex items-center justify-end gap-2">
           <Button size="sm" variant="outline" onClick={onClose} data-testid="create-prs-close">
-            {finished ? "Close" : "Cancel"}
+            {finished ? tr("Close") : tr("Cancel")}
           </Button>
           {!finished && (
             <Button

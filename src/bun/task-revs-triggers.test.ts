@@ -157,8 +157,8 @@ describe("migration 093 through the runner", () => {
     expect(migrations[idx - 1]!.id).toBe("092_task_base_branch_and_prs");
     const mem = new Database(":memory:");
     expect(migrate(mem, migrations.slice(0, idx))).not.toContain("093_task_revs");
-    // Later migrations (094-099, and the fork's 100-101 run usage) apply on top of 093 in the same run.
-    expect(migrate(mem, migrations)).toEqual(["093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_run_usage", "101_retain_run_usage"]);
+    // Later migrations (094-099) apply on top of 093 in the same run.
+    expect(migrate(mem, migrations)).toEqual(["093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_agent_host", "101_queued_inputs", "102_trusted_repositories", "103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
     const epoch = mem.query<{ epoch: string }, []>(`SELECT epoch FROM task_rev_meta`).get()!.epoch;
     expect(migrate(mem, migrations)).toEqual([]);
     expect(mem.query<{ epoch: string }, []>(`SELECT epoch FROM task_rev_meta`).get()!.epoch).toBe(epoch);

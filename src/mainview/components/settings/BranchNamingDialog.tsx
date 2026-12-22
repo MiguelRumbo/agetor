@@ -202,7 +202,7 @@ export function BranchNamingDialog({ open, onClose, projectPath, projectName, ac
       <DialogFooter>
         <Button variant="ghost" onClick={onClose}>{t("Cancel")}</Button>
         <Button onClick={() => void save()} disabled={loading || saving || !validation.ok}>
-          {saving ? "Saving…" : "Save"}
+          {saving ? t("Saving…") : t("Save")}
         </Button>
       </DialogFooter>
     </Dialog>

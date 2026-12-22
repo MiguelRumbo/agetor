@@ -217,8 +217,8 @@ export function TaskLaunchPickers({
       type="button"
       variant="ghost"
       size="sm"
-      title="Refresh model list"
-      aria-label="Refresh model list"
+      title={t("Refresh model list")}
+      aria-label={t("Refresh model list")}
       data-testid="launch-refresh-models"
       disabled={launch.refreshingModels || disabled}
       onClick={() => void launch.refreshModels()}
@@ -352,7 +352,7 @@ export function TaskLaunchPickers({
 
   const variantField = variantsShown ? (
     <Field controlId={id("variant")}>
-      <FieldLabel id={id("variant-label")}>Approvals</FieldLabel>
+      <FieldLabel id={id("variant-label")}>{t("Approvals")}</FieldLabel>
       <ModeVariantPicker
         id={id("variant")}
         labelId={id("variant-label")}

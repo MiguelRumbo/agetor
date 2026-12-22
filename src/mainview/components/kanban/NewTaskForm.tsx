@@ -19,6 +19,7 @@ import {
   type TaskReference,
   type TaskType,
 } from "../../../shared/types.ts";
+import { SelectProjectsDialog } from "./SelectProjectsDialog";
 import { useProjectSelection } from "./ProjectSelection";
 import { repositoryFileScopes } from "@/lib/repo-selection";
 import { selectionPayload } from "@/lib/worktree-payload";
@@ -49,11 +50,17 @@ import {
   writeNewTaskPanelWidth,
 } from "@/lib/panel-width";
 
+export interface NewTaskFocusRequest {
+  target: "project" | "title";
+}
+
 interface Props {
   onSubmit: (
     input: {
       title: string;
       prompt: string;
+      /** The person typed the whole prompt: nothing in it came from a saved prompt (`promptTyped` of `POST /tasks`). */
+      promptTyped: boolean;
       /** Harness id — looked up in the harness list to resolve kind/env. */
       agent: string;
       workdir: string;
@@ -117,12 +124,8 @@ interface Props {
    *  at boot; this prop backs the picker's manual ↻ button for "I just ran
    *  fx login, check now". */
   onRefreshModels: (harnessId?: string) => Promise<void>;
-  /** Bumped by the onboarding checklist when it wants to draw attention to
-   *  this panel (e.g. the "create your first task" step). On increment
-   *  (never on mount, never while `undefined`) the panel expands if
-   *  collapsed, the Title field gets focus, and the panel root flashes a
-   *  brief highlight ring. */
-  focusNonce?: number;
+  /** A fresh object for each checklist click, including repeated requests. */
+  focusRequest?: NewTaskFocusRequest;
 }
 
 
@@ -133,7 +136,7 @@ const RAIL_WIDTH = 44;
 const NEW_TASK_PROMPT_SINK = "new-task-prompt";
 const NEW_TASK_TITLE_SINK = "new-task-title";
 
-export function NewTaskForm({ onSubmit, agents, harnesses, stacks = [], onOpenSettingsAgents, onOpenPipelines, agentModels, harnessModels, onRefreshModels, focusNonce }: Props) {
+export function NewTaskForm({ onSubmit, agents, harnesses, stacks = [], onOpenSettingsAgents, onOpenPipelines, agentModels, harnessModels, onRefreshModels, focusRequest }: Props) {
   // Collapsed = thin icon rail; the board's `flex-1` <main> takes the freed
   // width on its own. Seeded synchronously from localStorage (lazy initial
   // state) so a restart repaints in the state the user left it in — an async
@@ -164,21 +167,20 @@ export function NewTaskForm({ onSubmit, agents, harnesses, stacks = [], onOpenSe
   }, []);
   const asideRef = useRef<HTMLElement>(null);
   const titleRef = useRef<HTMLInputElement>(null);
-  // Transient "look here" ring around the panel root, driven by `focusNonce`.
+  const [choosingProject, setChoosingProject] = useState(false);
   const [spotlight, setSpotlight] = useState(false);
   const spotlightTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Guards against firing on mount (initial ref value equals the first prop
-  // value, so the first render never counts as an "increment") and against
-  // `focusNonce` being permanently `undefined` for callers that don't pass it.
-  const prevFocusNonceRef = useRef(focusNonce);
+  // Ignore a stale request when the form remounts.
+  const previousRequest = useRef(focusRequest);
   useEffect(() => {
-    const prev = prevFocusNonceRef.current;
-    prevFocusNonceRef.current = focusNonce;
-    if (focusNonce === undefined || focusNonce === prev) return;
-    // Expand exactly like the collapse toggle button does, so the persisted
-    // preference and the in-memory state agree — the effect above persists
-    // on `[collapsed]` change, so no separate write is needed here.
+    if (previousRequest.current === focusRequest) return;
+    previousRequest.current = focusRequest;
+    if (!focusRequest) return;
     setCollapsed(false);
+    if (focusRequest.target === "project") {
+      setChoosingProject(true);
+      return;
+    }
     // Expansion may need a paint before the Title input exists/lays out —
     // defer the focus by a frame (same idiom as RunPanel's post-open focus).
     requestAnimationFrame(() => {
@@ -187,8 +189,7 @@ export function NewTaskForm({ onSubmit, agents, harnesses, stacks = [], onOpenSe
     if (spotlightTimeoutRef.current) clearTimeout(spotlightTimeoutRef.current);
     setSpotlight(true);
     spotlightTimeoutRef.current = setTimeout(() => setSpotlight(false), 1600);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focusNonce]);
+  }, [focusRequest]);
   useEffect(() => {
     return () => {
       if (spotlightTimeoutRef.current) clearTimeout(spotlightTimeoutRef.current);
@@ -196,6 +197,14 @@ export function NewTaskForm({ onSubmit, agents, harnesses, stacks = [], onOpenSe
   }, []);
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
+  // Whether a saved prompt went into the prompt (see `RunPanel`'s `insertedTextRef`): such a prompt is not the person's own
+  // words. Over once the field is empty.
+  const insertedTextRef = useRef(false);
+  const noteTextInserted = useCallback(() => { insertedTextRef.current = true; }, []);
+  const onPromptChange = useCallback((next: string) => {
+    if (!next.trim()) insertedTextRef.current = false;
+    setPrompt(next);
+  }, []);
   const [taskType, setTaskType] = useState<TaskType>(DEFAULT_TASK_TYPE);
 
   // The launch state — harness / mode / model / effort / speed / max-mode, the
@@ -285,7 +294,7 @@ export function NewTaskForm({ onSubmit, agents, harnesses, stacks = [], onOpenSe
   // will ACTUALLY run under (the selected profile's, a pipeline's start step's,
   // else the manual pick).
   const { overageKind, overageLabel } = launch;
-  // Gemini's one-shot tmux launch has no deferred-paste fallback for an
+  // Gemini's one-shot launch has no deferred-paste fallback for an
   // oversized prompt — surfaced here (and blocking submit) rather than letting
   // it fail at spawn time. Includes the agent-instructions preamble
   // (`composeLaunchPrompt`) so this pre-check sees the same bytes `startTask`
@@ -327,6 +336,7 @@ export function NewTaskForm({ onSubmit, agents, harnesses, stacks = [], onOpenSe
       {
         title: title.trim(),
         prompt: prompt.trim(),
+        promptTyped: !insertedTextRef.current,
         // The harness id a launch will ACTUALLY run under — a selected profile's
         // or a pipeline's start step's, else the manual pick. The server
         // re-resolves and overrides from the profile/pipeline anyway; sending
@@ -361,7 +371,7 @@ export function NewTaskForm({ onSubmit, agents, harnesses, stacks = [], onOpenSe
     // or "last used pipeline" preference (plan D12).
     launch.rememberPicks();
     setTitle("");
-    setPrompt("");
+    onPromptChange("");
     setReferences([]);
     capture.clearDropHint();
     wt.resetAfterSubmit();
@@ -448,6 +458,17 @@ export function NewTaskForm({ onSubmit, agents, harnesses, stacks = [], onOpenSe
         spotlight && "ring-2 ring-info",
       )}
     >
+      {/* Workspace unmounts its controls when collapsed. Keep the onboarding
+          picker independent of that preference and share the form selection. */}
+      {choosingProject && (
+        <SelectProjectsDialog
+          open
+          onClose={() => setChoosingProject(false)}
+          value={repos}
+          onSave={setRepos}
+          isolate={wt.effectiveIsolate}
+        />
+      )}
       {/* VS Code-style collapse control: straddles the border between the
           sidebar and the board (half of it overhangs into the board's p-4
           gutter, so it never covers a card). z-20 keeps it above the board and
@@ -457,8 +478,8 @@ export function NewTaskForm({ onSubmit, agents, harnesses, stacks = [], onOpenSe
         type="button"
         onClick={() => setCollapsed((c) => !c)}
         aria-expanded={!collapsed}
-        aria-label={collapsed ? "Expand new task panel" : "Collapse new task panel"}
-        title={collapsed ? "Expand new task panel" : "Collapse new task panel"}
+        aria-label={collapsed ? t("Expand new task panel") : t("Collapse new task panel")}
+        title={collapsed ? t("Expand new task panel") : t("Collapse new task panel")}
         className="absolute -right-2.5 top-3 z-20 flex size-5 items-center justify-center rounded-full border border-border/60 bg-card text-muted-foreground shadow-sm transition-colors hover:bg-accent hover:text-foreground"
       >
         {collapsed
@@ -530,7 +551,8 @@ export function NewTaskForm({ onSubmit, agents, harnesses, stacks = [], onOpenSe
               <PromptComposer
                 value={prompt}
                 extensionPickerVariant="launch"
-                onChange={setPrompt}
+                onChange={onPromptChange}
+                onTextInserted={noteTextInserted}
                 agent={launch.effectiveAgent}
                 references={references}
                 onReferencesChange={setReferences}

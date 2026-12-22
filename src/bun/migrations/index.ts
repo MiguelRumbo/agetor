@@ -136,11 +136,20 @@ import m096 from "./096_remote_audit.sql" with { type: "text" };
 import m097 from "./097_remote_idempotency.sql" with { type: "text" };
 import m098 from "./098_antigravity_acp.sql" with { type: "text" };
 import m099 from "./099_pipeline_helpers.sql" with { type: "text" };
-// Fork (MiguelRumbo): native token telemetry, authored as 093/094 in the fork;
-// upstream took 093-099 first, so they run as 100/101 (old ids kept as aliases
-// so a DB that already applied them is not re-migrated).
-import m100 from "./100_run_usage.sql" with { type: "text" };
-import m101 from "./101_retain_run_usage.sql" with { type: "text" };
+import m100 from "./100_agent_host.sql" with { type: "text" };
+import m101 from "./101_queued_inputs.sql" with { type: "text" };
+import m102 from "./102_trusted_repositories.sql" with { type: "text" };
+import m103 from "./103_trusted_repositories_not_imported.sql" with { type: "text" };
+import m104 from "./104_message_authorship.sql" with { type: "text" };
+import m105 from "./105_rovo_harness.sql" with { type: "text" };
+import m106 from "./106_claude_ext.sql" with { type: "text" };
+import m107 from "./107_claude_mcp_approvals_by_definition.sql" with { type: "text" };
+// Fork (MiguelRumbo): native token telemetry. The fork's own migrations use the
+// 900 range so upstream's next numbers never collide with them (they collided
+// at 087, 093 and 100). Every id they had before stays as an alias, so a
+// database that already applied them is not migrated again.
+import m900 from "./900_run_usage.sql" with { type: "text" };
+import m901 from "./901_retain_run_usage.sql" with { type: "text" };
 
 
 import type { Migration } from "../migrate.ts";
@@ -260,6 +269,15 @@ export const migrations: Migration[] = [
   // Companion first, so it landed as 098 (the old id kept as an alias).
   { id: "098_antigravity_acp", sql: m098, aliases: ["095_antigravity_acp"] },
   { id: "099_pipeline_helpers", sql: m099 },
-  { id: "100_run_usage", sql: m100, aliases: ["093_run_usage", "087_run_usage"] },
-  { id: "101_retain_run_usage", sql: m101, aliases: ["094_retain_run_usage"] },
+  { id: "100_agent_host", sql: m100 },
+  { id: "101_queued_inputs", sql: m101 },
+  { id: "102_trusted_repositories", sql: m102 },
+  { id: "103_trusted_repositories_not_imported", sql: m103 },
+  { id: "104_message_authorship", sql: m104 },
+  { id: "105_rovo_harness", sql: m105 },
+  // Authored as 105 and 106 on their own branch, before main's 105.
+  { id: "106_claude_ext", sql: m106, aliases: ["105_claude_ext"] },
+  { id: "107_claude_mcp_approvals_by_definition", sql: m107, aliases: ["106_claude_mcp_approvals_by_definition"] },
+  { id: "900_run_usage", sql: m900, aliases: ["100_run_usage", "093_run_usage", "087_run_usage"] },
+  { id: "901_retain_run_usage", sql: m901, aliases: ["101_retain_run_usage", "094_retain_run_usage"] },
 ];

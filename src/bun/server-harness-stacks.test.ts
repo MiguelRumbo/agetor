@@ -1,4 +1,4 @@
-// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
 // Windows runs its cross-platform core suites via `bun run test:win`;
 // this file skips explicitly on win32 instead of failing on missing /bin/sh.
 const AGETOR_WINDOWS_SKIP = process.platform === "win32";
@@ -8,7 +8,7 @@ const AGETOR_WINDOWS_SKIP = process.platform === "win32";
 // is set before db/server import.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Task } from "../shared/types.ts";
@@ -33,7 +33,6 @@ const PINNED_BIN_ENVS = [
   "AGETOR_ANTIGRAVITY_BIN",
   "AGETOR_OPENCODE_BIN",
   "AGETOR_COPILOT_BIN",
-  "AGETOR_TMUX_BIN",
 ] as const;
 let restoreBins = (): void => {};
 
@@ -172,6 +171,50 @@ describe.skipIf(AGETOR_WINDOWS_SKIP)("harness-stacks routes", () => {
     // about behavior, not latency.
   }, 60_000);
 
+  // The mirror's own result also holds a plain hash of each account's value it replaced, and any holder of the answer could guess
+  // a short one from it: the routes answer the two fields the window and the CLI show, and nothing else.
+  for (const bearer of ["the app", "the CLI"] as const) {
+    test.skipIf(AGETOR_WINDOWS_SKIP)(`what the copy did is answered as "copied" and "warnings" only, also when it replaced an account's own values (${bearer})`, async () => {
+      const { createHash } = await import("node:crypto");
+      const { CLI_TOKEN } = await import("./api-config.ts");
+      const ids = ["a", "b", "c"].map((x) => `api-s15-${x}-${randomUUID().slice(0, 6)}`);
+      const file = (id: string) => path.join(DATA_DIR, "homes", id, "settings.json");
+      const env = (id: string, pin: string) => writeFileSync(file(id), JSON.stringify({ env: { DB_PIN: pin } }));
+      for (const id of ids) {
+        const home = path.join(DATA_DIR, "homes", id);
+        mkdirSync(home, { recursive: true });
+        writeFileSync(path.join(home, ".credentials.json"), "{}");
+        db.harnesses.insert({ id, kind: "claude-code", label: id, home, env: {} } as never);
+      }
+      env(ids[0]!, "9999");
+      env(ids[1]!, "4821");
+      env(ids[2]!, "4821");
+      const ask = (method: string, p: string, body: unknown) => call(method, p, body, bearer === "the app" ? token : CLI_TOKEN);
+      const hashes = ['"4821"', "4821"].map((v) => createHash("sha256").update(v).digest("hex"));
+      let stackId = "";
+      try {
+        const made = await ask("POST", "/harness-stacks", { label: "s15", kind: "claude-code", members: ids.slice(0, 2), mirrorMode: "full" });
+        expect(made.status).toBe(201);
+        stackId = made.body.stack.id as string;
+        const changed = await ask("PATCH", `/harness-stacks/${stackId}`, { members: ids });
+        expect(changed.status).toBe(200);
+        for (const [i, answer] of [made, changed].entries()) {
+          // The copy did replace that account's own value, so there was something to leave out.
+          expect(JSON.parse(readFileSync(file(ids[i + 1]!), "utf8")).env.DB_PIN).toBe("9999");
+          expect(Object.keys(answer.body).sort()).toEqual(["mirror", "stack", "warnings"]);
+          expect(Object.keys(answer.body.mirror).sort()).toEqual(["copied", "warnings"]);
+          expect(answer.body.mirror.copied).toContain(`${ids[i + 1]}:settings.json`);
+          for (const hash of hashes) expect(JSON.stringify(answer.body)).not.toContain(hash);
+        }
+        const renamed = await ask("PATCH", `/harness-stacks/${stackId}`, { label: "s15 renamed" });
+        expect(renamed.body.mirror).toEqual({ copied: [], warnings: [] });
+      } finally {
+        if (stackId) await call("DELETE", `/harness-stacks/${stackId}`);
+        for (const id of ids) db.harnesses.delete(id);
+      }
+    }, 60_000);
+  }
+
   test.skipIf(AGETOR_WINDOWS_SKIP)("validation returns 400 with blockers", async () => {
     const mixed = await call("POST", "/harness-stacks", {
       label: "bad",
@@ -268,7 +311,7 @@ describe.skipIf(AGETOR_WINDOWS_SKIP)("harness-stacks routes", () => {
       // manual-switch marker are already persisted — not still in flight.
       const sessionId = randomUUID();
       db.runs.update(runId, { status: "succeeded", endedAt: Date.now(), exitCode: 0, claudeSessionId: sessionId });
-      const { encodeProjectPath } = await import("./claude-tmux.ts");
+      const { encodeProjectPath } = await import("./claude-session-path.ts");
       const projectDir = path.join(DATA_DIR, "homes", "api-a", "projects", encodeProjectPath(DATA_DIR));
       mkdirSync(projectDir, { recursive: true, mode: 0o700 });
       writeFileSync(
@@ -299,7 +342,7 @@ describe.skipIf(AGETOR_WINDOWS_SKIP)("harness-stacks routes", () => {
 
   test.skipIf(AGETOR_WINDOWS_SKIP)("a crash mid-manual-switch is completed at boot (R15-S3)", async () => {
     const { reconcileHarnessFailover } = await import("./orchestrator.ts");
-    const { encodeProjectPath } = await import("./claude-tmux.ts");
+    const { encodeProjectPath } = await import("./claude-session-path.ts");
     const created = await call("POST", "/harness-stacks", {
       label: "manual crash",
       kind: "claude-code",
@@ -563,6 +606,30 @@ describe.skipIf(AGETOR_WINDOWS_SKIP)("harness account roots and the CLI path gat
     if (lockedParent) rmSync(lockedParent, { recursive: true, force: true });
   });
 
+  test("Rovo CLI inherits HOME and rejects either spelling of an account home", async () => {
+    const id = `rovo-${randomUUID().slice(0, 8)}`;
+    const home = path.join(DATA_DIR, "homes", id);
+    const row = { id, kind: "rovo", label: id };
+    const overrides = [{ home }, { env: { HOME: home } }];
+    try {
+      for (const patch of overrides) {
+        const add = await call("POST", "/harnesses", { ...row, ...patch });
+        expect(add.status).toBe(400);
+        expect(add.body.error).toContain("custom home");
+      }
+      const created = await call("POST", "/harnesses", { ...row, env: { OTHER: "kept" } });
+      expect(created.body.kind).toBe("rovo");
+      for (const patch of overrides) {
+        const edit = await call("PATCH", `/harnesses/${id}`, patch);
+        expect(edit.status).toBe(400);
+        expect(edit.body.error).toContain("custom home");
+      }
+      expect(db.harnesses.get(id)?.env).toEqual({ OTHER: "kept" });
+    } finally {
+      db.harnesses.delete(id);
+    }
+  });
+
   test.skipIf(AGETOR_WINDOWS_SKIP)("POST/PATCH /harnesses refuse a `..` segment in home, bin and a config-root env value, and store paths exactly as given", async () => {
     const id = `api-norm-${randomUUID().slice(0, 8)}`;
     const home = path.join(DATA_DIR, "homes", id);
@@ -768,6 +835,49 @@ describe.skipIf(AGETOR_WINDOWS_SKIP)("harness account roots and the CLI path gat
 // ---------------------------------------------------------------------------
 
 describe.skipIf(AGETOR_WINDOWS_SKIP)("PATCH /harnesses/:id on a stack member", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("enabling a stack member re-arms a blocked task that was waiting for it", async () => {
+    const ids = ["en-a", "en-b"].map((x) => `api-${x}-${randomUUID().slice(0, 6)}`);
+    for (const id of ids) {
+      const home = path.join(DATA_DIR, "homes", id);
+      mkdirSync(home, { recursive: true });
+      writeFileSync(path.join(home, ".credentials.json"), "{}");
+      db.harnesses.insert({ id, kind: "claude-code", label: id, home, env: {} } as never);
+    }
+    db.harnesses.setEnabled(ids[0]!, false);
+    const created = await call("POST", "/harness-stacks", {
+      label: "enable-rearm", kind: "claude-code", members: ids, mirrorMode: "safe",
+    });
+    expect(created.status).toBe(201);
+    const stackId = created.body.stack.id as string;
+    const taskId = seedTaskRow({ agent: ids[1]!, column: "blocked" });
+    const now = Date.now();
+    db.tasks.setHarnessState(taskId, {
+      stackId, position: 1, count: 2, tried: [], pendingSwap: null, lastMove: null,
+      // The primary was disabled, so nothing could reset by itself: no timer.
+      allExhausted: {
+        at: now, attempts: 3, max: 3, nextAttemptAt: 0, earliestResetAtMs: null,
+        reason: "no-usable-member",
+      },
+    });
+    try {
+      const res = await call("PATCH", `/harnesses/${ids[0]}`, { enabled: true });
+      expect(res.status).toBe(200);
+      const failover = await import("./harness-failover.ts");
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && (db.tasks.get(taskId)?.harnessState?.allExhausted?.nextAttemptAt ?? 0) <= 0) {
+        await Bun.sleep(20);
+      }
+      const ex = db.tasks.get(taskId)!.harnessState!.allExhausted!;
+      expect(ex.nextAttemptAt).toBeGreaterThan(0);
+      expect(failover.hasArmedAutoRetry(taskId)).toBe(true);
+      failover.cancelAutoRetry(taskId);
+    } finally {
+      await call("DELETE", `/harness-stacks/${stackId}`);
+      db.tasks.delete(taskId);
+      for (const id of ids) db.harnesses.delete(id);
+    }
+  }, 60_000);
+
   test.skipIf(AGETOR_WINDOWS_SKIP)("refuses re-pointing a member at another member's config root (also via a symlink), allows its own new root", async () => {
     const ids = ["a", "b"].map((x) => `api-s5-${x}-${randomUUID().slice(0, 6)}`);
     for (const id of ids) {
@@ -977,7 +1087,7 @@ describe.skipIf(AGETOR_WINDOWS_SKIP)("review S1 / S10 route guards", () => {
 
 describe.skipIf(AGETOR_WINDOWS_SKIP)("rebuild-events anchor", () => {
   test.skipIf(AGETOR_WINDOWS_SKIP)("anchors on the user's last real message, not a hidden harness-stack continuation", async () => {
-    const { encodeProjectPath } = await import("./claude-tmux.ts");
+    const { encodeProjectPath } = await import("./claude-session-path.ts");
     const cwd = path.join(DATA_DIR, `anchor-cwd-${randomUUID().slice(0, 8)}`);
     const sessionId = randomUUID();
     const taskId = seedTaskRow({ workdir: cwd });
@@ -1192,7 +1302,7 @@ describe.skipIf(AGETOR_WINDOWS_SKIP)("claude file readers follow claudeConfigDir
     const envHome = path.join(DATA_DIR, "envhomes", id);
     mkdirSync(envHome, { recursive: true });
     db.harnesses.insert({ id, kind: "claude-code", label: id, home: null, env: { HOME: envHome } } as never);
-    const { encodeProjectPath } = await import("./claude-tmux.ts");
+    const { encodeProjectPath } = await import("./claude-session-path.ts");
     const cwd = path.join(DATA_DIR, `envhome-cwd-${randomUUID().slice(0, 8)}`);
     const sessionId = randomUUID();
     const taskId = seedTaskRow({ workdir: cwd, agent: id });

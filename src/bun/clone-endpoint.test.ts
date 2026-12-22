@@ -1,4 +1,4 @@
-// POSIX-only test suite (shell/tmux/ssh stubs and macOS paths).
+// POSIX-only test suite (shell/ssh stubs and macOS paths).
 // Windows runs its cross-platform core suites via `bun run test:win`;
 // this file skips explicitly on win32 instead of failing on missing /bin/sh.
 const AGETOR_WINDOWS_SKIP = process.platform === "win32";
@@ -21,7 +21,7 @@ process.env.AGETOR_DATA_DIR = DATA_DIR;
 // Distinct from other server-test ports so parallel test runs don't fight.
 process.env.AGETOR_API_PORT = "4437";
 // The auto-created ELI5 task is started for real — route it into the fake
-// claude driver so no tmux session or claude binary is involved.
+// claude driver so no real agent session or claude binary is involved.
 const savedClaudeDriver = process.env.AGETOR_CLAUDE_DRIVER;
 const savedClaudeBin = process.env.AGETOR_CLAUDE_BIN;
 process.env.AGETOR_CLAUDE_DRIVER = "fake";
@@ -183,12 +183,26 @@ test.skipIf(AGETOR_WINDOWS_SKIP)("clone + register + ELI5 task, end to end", asy
   expect(body.eli5Error).toBeNull();
   expect(body.eli5TaskId).not.toBeNull();
   const task = tasks.get(body.eli5TaskId!);
+  expect(tasks.attended(body.eli5TaskId!)).toBe(true);
   expect(task).not.toBeNull();
   expect(task!.title).toBe("ELI5: somerepo");
   expect(task!.workdir).toBe(dest);
   expect(task!.isolation).toBe("none");
   expect(task!.prompt).toContain("ELI5.md");
   expect(task!.runId).not.toBeNull();
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("the explainer of a clone the CLI token asked for is not an attended task", async () => {
+  const { CLI_TOKEN } = await import("./api-config.ts");
+  const res = await call("/projects/clone", {
+    method: "POST",
+    headers: { authorization: `Bearer ${CLI_TOKEN}` },
+    body: JSON.stringify({ url: "someowner/clirepo", dest: path.join(WORK_DIR, "clone-by-cli") }),
+  });
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as { eli5TaskId: string | null; eli5Error: string | null };
+  expect(body.eli5Error).toBeNull();
+  expect(tasks.attended(body.eli5TaskId!)).toBe(false);
 });
 
 test.skipIf(AGETOR_WINDOWS_SKIP)("eli5:false clones and registers without creating a task", async () => {

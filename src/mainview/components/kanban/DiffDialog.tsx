@@ -32,6 +32,9 @@ import { t } from "@/lib/i18n";
 interface Props {
   open: boolean;
   task: Task | null;
+  /** The repository tab to open on, for a multi-repository task; validated
+   *  like any selection, so a name the task no longer has falls back. */
+  initialRepo?: string | null;
   onClose: () => void;
 }
 
@@ -93,7 +96,7 @@ function lastSelectableIndex(rows: DiffRow[]): number {
  * (or nothing changed) the server returns a friendly `note` which we show in
  * place of the file list.
  */
-export function DiffDialog({ open, task, onClose }: Props) {
+export function DiffDialog({ open, task, initialRepo = null, onClose }: Props) {
   const taskId = task?.id ?? null;
   // The fetched diff is stamped with both the task and the repository it
   // belongs to, so neither a tab switch nor opening another task can paint the
@@ -107,7 +110,7 @@ export function DiffDialog({ open, task, onClose }: Props) {
     { taskId: string; repo: string | null; data: TaskDiff } | null
   >(null);
   // Selected repository tab for a multi-repository task (issue #291).
-  const [repo, setRepo] = useState<string | null>(null);
+  const [repo, setRepo] = useState<string | null>(initialRepo);
   const diff = diffState && diffState.taskId === taskId && diffState.repo === repo ? diffState.data : null;
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -696,8 +699,8 @@ export function DiffDialog({ open, task, onClose }: Props) {
     setBusy(true);
     setHint(null);
     try {
-      // Re-check right before delivering — load-bearing: a message reaching a
-      // live tmux native prompt pastes into the modal instead of the agent.
+      // Re-check right before delivering — load-bearing: a prompt
+      // waiting for a response has to be answered first (see the hint below).
       const pending = await api.listPendingInteractions(task.id);
       if (pending.length > 0) {
         setInteractions(pending);
@@ -706,19 +709,6 @@ export function DiffDialog({ open, task, onClose }: Props) {
       }
       const composed = composeDiffMessage(draft.trim(), messageBlocks);
       const res = await api.sendRunInput(resumableRunId, composed);
-      if (!res.delivered && res.withheld && res.savedToBacklog) {
-        // Claude is showing a modal — the paste was withheld and the server
-        // already re-stashed this exact message into the task's backlog tray
-        // (orchestrator's `sendInput` / `handlePasteWithheld`) rather than
-        // lose it. Nothing failed, so clear the composer + selection exactly
-        // like the delivered branch above (the text now lives in the tray —
-        // leaving it here too would duplicate it on next send/save), and
-        // toast the outcome instead of treating it as an error. Don't also
-        // call addBacklogItem: that would double-stash the server's copy.
-        clearSelection();
-        toast(res.reason);
-        return;
-      }
       if (!res.delivered) {
         setHint(res.reason);
         return;
@@ -865,7 +855,7 @@ export function DiffDialog({ open, task, onClose }: Props) {
                   {selected.size} {selected.size === 1 ? "file" : "files"}
                 </span>
                 <Button size="sm" variant="ghost" onClick={clearSelection} disabled={busy}>
-                  <X className="mr-1 size-3" /> Clear
+                  <X className="mr-1 size-3" />{" "}{t("Clear")}
                 </Button>
               </div>
               <div className="relative">

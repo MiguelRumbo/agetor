@@ -1,4 +1,4 @@
-import { test, expect } from "bun:test";
+import { describe, test, expect } from "bun:test";
 import {
   AGENT_OPTIONS,
   AUTO_ENABLE_KINDS,
@@ -111,10 +111,11 @@ test("for every AgentKind, CODE_PLAN_MODE[kind].code equals AGENT_OPTIONS[kind].
   }
 });
 
-test("for every AgentKind, CODE_PLAN_MODE[kind].plan is a mode id that kind actually offers", () => {
+test("only plan-capable kinds offer CODE_PLAN_MODE[kind].plan", () => {
   for (const kind of KINDS) {
     const validIds = AGENT_OPTIONS[kind].modes.map((m) => m.id);
-    expect(validIds).toContain(CODE_PLAN_MODE[kind].plan);
+    if (kind === "rovo") expect(validIds).toEqual(["ask"]);
+    else expect(validIds).toContain(CODE_PLAN_MODE[kind].plan);
   }
 });
 
@@ -772,9 +773,9 @@ test("the built-in antigravity row is one of the kinds turned on once its CLI is
 
 /* ── defaultModeFor (docs/plans/fx-recovery-follow-ups.md §3.6) ─────────── */
 
-test("defaultModeFor: auto for every AgentKind except fx (yolo, Full access)", () => {
+test("defaultModeFor: auto for every AgentKind except fx (yolo) and Rovo (ask)", () => {
   for (const kind of KINDS) {
-    expect(defaultModeFor(kind)).toBe(kind === "fx" ? "yolo" : "auto");
+    expect(defaultModeFor(kind)).toBe(kind === "fx" ? "yolo" : kind === "rovo" ? "ask" : "auto");
   }
   // Explicit, non-loop pins so a future kind added to the union can't
   // silently change fx's own expectation without this test noticing.
@@ -1009,4 +1010,17 @@ test("HARNESS_TEMPLATES has a copilot-additional entry isolating via COPILOT_HOM
   expect(t?.home).toBe("{dataDir}/harnesses/copilot-2");
   expect(t?.description).toContain("COPILOT_HOME");
   expect(t?.description).toContain("copilot login");
+});
+
+describe("the typed sign-in result of a Claude agent host (T42)", () => {
+  test("a status line round-trips; anything else is not one", async () => {
+    const { CLAUDE_SIGN_IN_STATUS_PREFIX, parseClaudeSignInStatus, isInternalStatusSentinel } = await import("./types.ts");
+    const line = `${CLAUDE_SIGN_IN_STATUS_PREFIX}${JSON.stringify({ state: "required", message: "Please run /login" })}`;
+    expect(parseClaudeSignInStatus(line)).toEqual({ state: "required", message: "Please run /login" });
+    expect(isInternalStatusSentinel(line)).toBe(true); // never shown as transcript text
+    expect(parseClaudeSignInStatus(`${CLAUDE_SIGN_IN_STATUS_PREFIX}{"state":"fine","message":"x"}`)).toBeNull();
+    expect(parseClaudeSignInStatus(`${CLAUDE_SIGN_IN_STATUS_PREFIX}not json`)).toBeNull();
+    expect(parseClaudeSignInStatus("signed out")).toBeNull();
+    expect(parseClaudeSignInStatus(`${CLAUDE_SIGN_IN_STATUS_PREFIX}${JSON.stringify({ state: "error", message: "x".repeat(900) })}`)?.message.length).toBe(500);
+  });
 });

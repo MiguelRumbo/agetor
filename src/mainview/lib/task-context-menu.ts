@@ -3,7 +3,7 @@ import { isTaskFxPaused } from "../../shared/fx-recovery.ts";
 import { t } from "@/lib/i18n";
 import { isMultiRepoTask } from "../../shared/multi-repo.ts";
 import { taskPrsOf } from "../../shared/task-prs.ts";
-import { taskActionFlags } from "./task-card-actions.ts";
+import { canEditTaskDetails, taskActionFlags } from "./task-card-actions.ts";
 
 /** Every action the task context menu can offer. A subset of App.tsx's
  *  existing card callbacks (`start`/`cancel`/`markDone`/`archive`/
@@ -13,6 +13,7 @@ import { taskActionFlags } from "./task-card-actions.ts";
  *  `api.cancelFxAutoResume` — see `docs/plans/fx-recovery-follow-ups.md`. */
 export type TaskMenuAction =
   | "open"
+  | "edit"
   | "open-pipeline"
   | "review-pipeline"
   | "start"
@@ -112,6 +113,12 @@ export function buildTaskContextMenu(task: Task, ctx: { isOpen: boolean }): Task
     }
   } else {
     entries.push({ action: "open", label: t("Open details"), group: "primary" });
+    // The board's direct route to the title / prompt / type editor. Offered
+    // for any task that isn't live or archived (see `canEditTaskDetails`);
+    // a pipeline parent above has no own prompt to edit.
+    if (canEditTaskDetails(task)) {
+      entries.push({ action: "edit", label: t("Edit details…"), group: "primary" });
+    }
   }
   if (!archived && !awaiting && !active && !openable && !imported) {
     entries.push({ action: "start", label: "Run", group: "primary" });

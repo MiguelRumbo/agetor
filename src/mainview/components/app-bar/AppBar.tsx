@@ -146,29 +146,29 @@ export const AppBar = memo(function AppBar(p: AppBarProps) {
     {
       key: "git",
       label: "Git",
-      tooltip: "Git pull requests and issues (GitHub, GitLab, Bitbucket)",
+      tooltip: t("Git pull requests and issues (GitHub, GitLab, Bitbucket)"),
       icon: GitPullRequest,
       onClick: p.onOpenGit,
     },
     {
       key: "import",
-      label: "Import Claude Code sessions and OpenCode sessions",
-      tooltip: "Import Claude Code sessions and OpenCode sessions",
+      label: t("Import Claude Code sessions and OpenCode sessions"),
+      tooltip: t("Import Claude Code sessions and OpenCode sessions"),
       icon: Import,
       onClick: p.onOpenImportSessions,
       testId: "import-claude-sessions-open",
     },
-    { key: "worktrees", label: "Worktrees", tooltip: "Worktrees", icon: FolderGit2, onClick: p.onOpenWorktrees },
+    { key: "worktrees", label: t("Worktrees"), tooltip: t("Worktrees"), icon: FolderGit2, onClick: p.onOpenWorktrees },
     {
       key: "pipelines",
-      label: "Pipelines",
-      tooltip: "Pipelines",
+      label: t("Pipelines"),
+      tooltip: t("Pipelines"),
       icon: Workflow,
       onClick: p.onOpenPipelines,
       testId: "pipelines-button",
       pressed: p.pipelinesActive,
     },
-    { key: "settings", label: "Settings", tooltip: "Settings", icon: Settings, onClick: p.onOpenSettings },
+    { key: "settings", label: t("Settings"), tooltip: t("Settings"), icon: Settings, onClick: p.onOpenSettings },
   ];
 
   return (

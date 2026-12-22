@@ -17,6 +17,7 @@ import type {
   GitHubPullMergeResult,
   GitHubPullReviewCommentsResult,
   GitHubPullReviewEvent,
+  GitHubPullReviewsResult,
   GitHubRateLimit,
   GitProvider,
   TaskDiff,
@@ -43,6 +44,7 @@ import {
   listGitHubItemsAcrossRepos,
   listGitHubLabels,
   listGitHubPullReviewComments,
+  listGitHubPullReviews,
   mergeGitHubPull,
   reopenGitHubPull,
   replyGitHubPullLineComment,
@@ -50,7 +52,7 @@ import {
   run,
   updateGitHubIssue,
 } from "./github.ts";
-import { providerRepoForDir } from "./git-provider.ts";
+import { providerRepoForDir, resolveForgeApiHost } from "./git-provider.ts";
 import { isSafeRelPath } from "./worktree.ts";
 import { shellQuote } from "../shared/shell-quote.ts";
 import {
@@ -74,6 +76,7 @@ import {
   listGitLabItems,
   listGitLabLabels,
   listGitLabPullReviewComments,
+  listGitLabPullReviews,
   mergeGitLabPull,
   reopenGitLabPull,
   replyGitLabLineComment,
@@ -100,6 +103,7 @@ import {
   listBitbucketComments,
   listBitbucketItems,
   listBitbucketPullReviewComments,
+  listBitbucketPullReviews,
   mergeBitbucketPull,
   reopenBitbucketPull,
   replyBitbucketLineComment,
@@ -156,6 +160,7 @@ type CommentsResponse = ({ ok: true } & GitHubCommentsResult) | FacadeError;
 type CommentResponse = ({ ok: true; comment: GitHubComment }) | FacadeError;
 type LineCommentResponse = ({ ok: true; comment: GitHubPullLineComment }) | FacadeError;
 type ReviewCommentsResponse = ({ ok: true } & GitHubPullReviewCommentsResult) | FacadeError;
+type ReviewsResponse = ({ ok: true } & GitHubPullReviewsResult) | FacadeError;
 type ChecksResponse = ({ ok: true } & GitHubChecksResult) | FacadeError;
 type MergeabilityResponse = ({ ok: true } & GitHubPullMergeability) | FacadeError;
 type MergeResponse = GitHubPullMergeResult | FacadeError;
@@ -183,12 +188,17 @@ async function currentBranchFor(dir: string): Promise<string> {
 export async function providerInfoForDir(
   dir: string,
 ): Promise<
-  | { ok: true; provider: GitProvider; owner: string; name: string; host: string; remoteHost: string }
+  | { ok: true; provider: GitProvider; owner: string; name: string; host: string; remoteHost: string; webHost: string }
   | FacadeError
 > {
   const info = await providerRepoForDir(dir);
   if (!info) return { ok: false, error: NO_REMOTE_ERROR };
-  return { ok: true, provider: info.provider, owner: info.owner, name: info.name, host: info.host, remoteHost: info.remoteHost };
+  // `webHost` is the host the provider's own pages live on. `host` folds every
+  // GitLab instance into gitlab.com, so a GitLab remote is resolved the way
+  // gitlab.ts addresses its API (an ssh alias to its HostName, a self-hosted
+  // domain to itself); the credentials fix flow opens its token page there.
+  const webHost = info.provider === "gitlab" ? await resolveForgeApiHost(info.remoteHost) : info.host;
+  return { ok: true, provider: info.provider, owner: info.owner, name: info.name, host: info.host, remoteHost: info.remoteHost, webHost };
 }
 
 export interface ListItemsInput {
@@ -665,6 +675,18 @@ export async function pullReviewComments(input: { dir: string; number: number })
   return repoInfo.provider === "gitlab"
     ? listGitLabPullReviewComments(repoInfo, input.number)
     : listBitbucketPullReviewComments(repoInfo, input.number);
+}
+
+/** Submitted reviews + the PR's overall review verdict. Separate from
+ *  `pullReviewComments` because a review with only a body/verdict (no inline
+ *  line comment) is invisible to the line-comments endpoint. */
+export async function pullReviews(input: { dir: string; number: number }): Promise<ReviewsResponse> {
+  const repoInfo = await providerRepoForDir(input.dir);
+  if (!repoInfo) return { ok: false, error: NO_REMOTE_ERROR };
+  if (repoInfo.provider === "github") return listGitHubPullReviews(input);
+  return repoInfo.provider === "gitlab"
+    ? listGitLabPullReviews(repoInfo, input.number)
+    : listBitbucketPullReviews(repoInfo, input.number);
 }
 
 export async function pullLineCommentReply(

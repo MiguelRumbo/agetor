@@ -1,4 +1,4 @@
-// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
 // Windows runs its cross-platform core suites via `bun run test:win`;
 // this file skips explicitly on win32 instead of failing on missing /bin/sh.
 const AGETOR_WINDOWS_SKIP = process.platform === "win32";
@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 // Top-level: db.ts captures AGETOR_DATA_DIR at first import — `beforeAll`
 // would race with any sibling test file that already imported db.ts.
 process.env.AGETOR_DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-test-"));
-// Drive claude through an in-process fake instead of tmux + the real CLI.
+// Drive claude through an in-process fake instead of the real CLI.
 // AGETOR_CLAUDE_BIN is also overridden so the agent-status preflight inside
 // startTask passes without claude installed. Mirrors
 // orchestrator-archive-teardown.test.ts / worktrees-list.test.ts, both of
@@ -22,7 +22,6 @@ process.env.AGETOR_DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-test-"));
 // per subagent-hold.test.ts's warning, and this file never touches codex).
 process.env.AGETOR_CLAUDE_DRIVER = "fake";
 process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
-process.env.AGETOR_TMUX_BIN = "/bin/echo"; // tmux probe in agent-status passes
 process.env.AGETOR_CLAUDE_ARGS = "";
 
 /*
@@ -41,8 +40,11 @@ process.env.AGETOR_CLAUDE_ARGS = "";
  */
 
 const createdTaskIds: string[] = [];
+const ORIGINAL_FAKE_CLAUDE_TURN_MS = process.env.AGETOR_FAKE_CLAUDE_TURN_MS;
 
 if (!AGETOR_WINDOWS_SKIP) afterEach(async () => {
+  if (ORIGINAL_FAKE_CLAUDE_TURN_MS === undefined) delete process.env.AGETOR_FAKE_CLAUDE_TURN_MS;
+  else process.env.AGETOR_FAKE_CLAUDE_TURN_MS = ORIGINAL_FAKE_CLAUDE_TURN_MS;
   const { db } = await import("./db.ts");
   const { cancelPendingForTask } = await import("./interactions.ts");
   for (const id of createdTaskIds.splice(0)) {
@@ -134,13 +136,22 @@ test.skipIf(AGETOR_WINDOWS_SKIP)("(b) archive with force+stopRun on a task with 
   const { __getFakeDriver } = await import("./agents.ts");
   const { registerTmuxPrompt, listPendingForTask } = await import("./interactions.ts");
 
+  // Hold the fake turn open past the archive call. The generic fake resolves
+  // after ~20 ms, and a loaded CI shard can lose that race between `startTask`
+  // resolving and `archiveTask` checking the in-memory active map — the run
+  // then settles as `succeeded` and never exercises `stopActiveHandle`. The
+  // seam is read at spawn time; afterEach restores it.
+  process.env.AGETOR_FAKE_CLAUDE_TURN_MS = "1000";
+
   const taskId = await createClaudeTask("stopRun-active-run");
+  // The 1000 ms fake-turn setting above keeps the run active across the
+  // archive call below.
   const started = await startTask(taskId);
   if (!("runId" in started)) throw new Error("expected the run to start");
   const runId = started.runId;
 
-  // A pending interaction for this run — mirrors what a claude tmux-pane
-  // scraper prompt looks like. `cancelPendingForTask` (called inside
+  // A pending interaction for this run — mirrors what a claude permission
+  // prompt card looks like. `cancelPendingForTask` (called inside
   // `stopActiveHandle`) must resolve it with the `__cancelled__` sentinel
   // before the session is killed, so the waiting curl/MCP client unblocks
   // immediately instead of hanging until its own timeout.

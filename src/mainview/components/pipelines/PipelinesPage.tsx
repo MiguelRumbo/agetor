@@ -101,11 +101,11 @@ export function PipelinesPage({ onOpenEditor, onBack, onImported }: PipelinesPag
       <div className="flex items-center gap-2 border-b border-border bg-card px-4 py-2.5">
         <Button type="button" variant="ghost" size="sm" data-testid="pipelines-back" onClick={onBack} className="gap-1.5">
           <ArrowLeft className="size-4" aria-hidden />
-          Back
+          {t("Back")}
         </Button>
         <h1 className="flex min-w-0 flex-1 items-center gap-2 text-sm font-semibold">
           <Workflow className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-          Pipelines
+          {t("Pipelines")}
         </h1>
         <Button type="button" size="sm" data-testid="pipelines-new" onClick={() => onOpenEditor(null)} className="gap-1.5">
           <Plus className="size-4" aria-hidden />

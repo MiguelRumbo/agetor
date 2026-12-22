@@ -22,10 +22,10 @@ function VisualIcon({ visual }: { visual: SatelliteVisualState }) {
 }
 
 const HELPER_STATUS: Record<StepHelper["status"], { label: string; icon: typeof Check; className: string }> = {
-  running: { label: "Running", icon: Loader2, className: "animate-spin text-info" },
-  succeeded: { label: "Finished", icon: Check, className: "text-success" },
+  running: { label: t("Running"), icon: Loader2, className: "animate-spin text-info" },
+  succeeded: { label: t("Finished"), icon: Check, className: "text-success" },
   failed: { label: "Failed", icon: X, className: "text-danger" },
-  cancelled: { label: "Cancelled", icon: Ban, className: "text-muted-foreground" },
+  cancelled: { label: t("Cancelled"), icon: Ban, className: "text-muted-foreground" },
 };
 
 /** The helpers behind one satellite, each openable as its own task. A
@@ -221,7 +221,7 @@ export function SubagentDetailsDialog({
               }}
             >
               <Settings2 className="size-3.5" aria-hidden />
-              Edit in Settings
+              {t("Edit in Settings")}
             </Button>
           )}
           <Button size="sm" data-testid="subagent-details-close" onClick={onClose}>

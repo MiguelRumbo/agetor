@@ -1,3 +1,4 @@
+import { writeOnboardingChoice } from "@/lib/onboarding-choice";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -28,8 +29,14 @@ import { DictationSection } from "@/components/settings/DictationSection";
 import { useFontSize } from "@/components/font-size-provider";
 import { useTheme } from "@/components/theme-provider";
 import { isMacPlatform } from "@/lib/platform";
+import {
+  DEFAULT_KEEP_AWAKE_PREFERENCE,
+  KEEP_AWAKE_OPTIONS,
+  KEEP_AWAKE_PREF,
+  parseKeepAwakePreference,
+  type KeepAwakePreference,
+} from "../../../shared/keep-awake.ts";
 import { IDENTIFIER_INPUT_PROPS } from "@/lib/identifier-input";
-import { ONBOARDING_DISMISSED_PREF } from "@/lib/onboarding";
 import {
   ARCHIVED_HISTORY_RETENTION_PREF,
   formatBytes,
@@ -99,6 +106,8 @@ const THEME_PREFERENCE_ICON: Record<ThemePreference, typeof Monitor> = {
 const NO_USAGE: Record<string, HarnessQuota> = {};
 
 interface Props {
+  /** A new value while the dialog is open raises it above a dialog opened over it (`ui/dialog.tsx` `frontKey`). */
+  frontKey?: unknown;
   open: boolean;
   onClose: () => void;
   /** Whether sent user messages pin to the top of the transcript. */
@@ -194,7 +203,7 @@ function resolveTemplate(t: HarnessTemplate, dataDir: string): HarnessTemplate {
  * kind's env var accurately — codex sets HOME+CODEX_HOME, cursor sets a
  * plain HOME with no dedicated var, gemini sets its own GEMINI_CLI_HOME.
  */
-const HARNESS_HOME_COPY: Record<AgentKind, { label: string; slug: string; help: string }> = {
+const HARNESS_HOME_COPY: Record<Exclude<AgentKind, "rovo">, { label: string; slug: string; help: string }> = {
   "claude-code": {
     label: "CLAUDE_CONFIG_DIR override (absolute path; optional)",
     slug: "claude-2",
@@ -328,12 +337,10 @@ export function entryView(
   return initialView();
 }
 
-export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUserMessagesChange, fxAutoResume, onFxAutoResumeChange, onChange, homeDir, dataDir, initialSection, initialAgentProfileId, initialStackHistoryId, onOpenPipelines, usage = NO_USAGE }: Props) {
+export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUserMessagesChange, fxAutoResume, onFxAutoResumeChange, onChange, homeDir, dataDir, initialSection, initialAgentProfileId, initialStackHistoryId, onOpenPipelines, usage = NO_USAGE, frontKey }: Props) {
   const [version, setVersion] = useState<string>("");
   const [payload, setPayload] = useState<HarnessesPayload>({ harnesses: [], statuses: [] });
   const [defaultHarness, setDefaultHarness] = useState<string>("claude-code");
-  const [tmuxSource, setTmuxSource] = useState<"system" | "bundled">("system");
-  const [bundledTmuxAvailable, setBundledTmuxAvailable] = useState(false);
   // The ONE macOS "disclaim" switch (D7) — see src/bun/disclaim.ts. It covers
   // agents AND the programs the core runs in the background (git, harness
   // checks). The core reads the stored value once at launch into memory
@@ -342,6 +349,19 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
   // Only the literal stored value "false" reads as off in this UI; unset or
   // anything else reads as on.
   const [disclaimSpawnedAgents, setDisclaimSpawnedAgents] = useState(true);
+  // Settings → General → Power. The core reads the same stored value at boot
+  // and applies a write immediately (src/bun/keep-awake.ts).
+  const [keepAwake, setKeepAwake] = useState<KeepAwakePreference>(DEFAULT_KEEP_AWAKE_PREFERENCE);
+  // The picker stays disabled until this open's preference read lands. Writes
+  // are serialized (one request at a time, in click order), and a refresh
+  // started before a click (or while a write was in flight) must not put the
+  // older saved value back on screen.
+  const [keepAwakeLoaded, setKeepAwakeLoaded] = useState(false);
+  const keepAwakeVersionRef = useRef(0);
+  const keepAwakeWriteSeqRef = useRef(0);
+  const keepAwakeWriteChainRef = useRef<Promise<void>>(Promise.resolve());
+  const keepAwakeWritesSettledRef = useRef(0);
+  const keepAwakeWritesPendingRef = useRef(0);
   const [view, setView] = useState<SettingsView>(() => entryView(initialSection, initialAgentProfileId, initialStackHistoryId));
   // The view (and a per-open counter) must be correct on the very FIRST commit
   // after the modal opens: the dialog stays mounted while closed, and an
@@ -397,13 +417,12 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
   const confirm = useConfirm();
 
   const refresh = async () => {
-    const [info, data, prefs, tmux] = await Promise.all([
+    const keepAwakeVersion = keepAwakeVersionRef.current;
+    const keepAwakeWritesSettled = keepAwakeWritesSettledRef.current;
+    const [info, data, prefs] = await Promise.all([
       api.info().catch(() => ({ version: "?" })),
       api.listHarnesses().catch(() => ({ harnesses: [], statuses: [] })),
       api.listPreferences().catch((): Record<string, string> => ({})),
-      api
-        .getTmuxSource()
-        .catch(() => ({ source: "system" as const, bundledAvailable: false, bundledPath: "", resolvedBin: "" })),
     ]);
     setVersion(info.version);
     setPayload(data);
@@ -424,24 +443,24 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
     } else {
       setDefaultHarness(stored);
     }
-    setTmuxSource(tmux.source);
-    setBundledTmuxAvailable(tmux.bundledAvailable);
     // keep in sync with DISCLAIM_PREF_KEY in src/bun/disclaim.ts
     setDisclaimSpawnedAgents(prefs["disclaimSpawnedAgents"] !== "false");
-  };
-
-  const onPickTmuxSource = async (source: "system" | "bundled") => {
-    setTmuxSource(source);
-    try {
-      await api.setTmuxSource(source);
-      onChange?.();
-    } catch {
-      /* revert? next open re-fetches truth. */
+    // Apply the loaded keepAwake value only when nothing local changed since
+    // this refresh started and no write is still queued/in flight. Otherwise
+    // the late read can carry the pre-click value and stomp the selection.
+    if (
+      keepAwakeVersionRef.current === keepAwakeVersion
+      && keepAwakeWritesSettledRef.current === keepAwakeWritesSettled
+      && keepAwakeWritesPendingRef.current === 0
+    ) {
+      setKeepAwake(parseKeepAwakePreference(prefs[KEEP_AWAKE_PREF]));
     }
+    setKeepAwakeLoaded(true);
   };
 
   useEffect(() => {
     if (!open) return;
+    setKeepAwakeLoaded(false);
     void refresh();
     // The view itself is reset during render (see `entry` above), so a
     // half-filled editor never greets the user on the next open.
@@ -472,6 +491,34 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
       // click can't be stomped by an older, now-resolving request.
       setDisclaimSpawnedAgents((current) => current === enabled ? !enabled : current);
     });
+  };
+
+  const onKeepAwakeChange = (next: KeepAwakePreference) => {
+    if (!keepAwakeLoaded) return;
+    const previous = keepAwake;
+    const requestId = ++keepAwakeWriteSeqRef.current;
+    // Invalidate any refresh that started before this click, and count this
+    // write until it settles so a refresh overlapping it is ignored.
+    keepAwakeVersionRef.current += 1;
+    keepAwakeWritesPendingRef.current += 1;
+    setKeepAwake(next);
+    const write = async () => {
+      try {
+        await api.setPreference(KEEP_AWAKE_PREF, next);
+      } catch {
+        // Roll back the picker only when this failing request is still the
+        // latest selection; an older failure must not stomp a newer click.
+        if (keepAwakeWriteSeqRef.current === requestId) {
+          setKeepAwake((current) => (current === next ? previous : current));
+        }
+      } finally {
+        keepAwakeWritesPendingRef.current -= 1;
+        keepAwakeWritesSettledRef.current += 1;
+      }
+    };
+    // One request at a time, in click order: an earlier write can never land
+    // on the server after a later one.
+    keepAwakeWriteChainRef.current = keepAwakeWriteChainRef.current.then(write);
   };
 
   const onPickDefault = async (id: string) => {
@@ -731,7 +778,7 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
           title: tr("Discard unsaved changes?"),
           description:
             current.kind === "agent-editor"
-              ? "Your edits to this agent will be lost."
+              ? tr("Your edits to this agent will be lost.")
               : current.kind === "stack-editor"
                 ? "Your edits to this stack will be lost."
                 : "Your edits to this harness will be lost.",
@@ -760,6 +807,7 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
   return (
     <Dialog
       open={open}
+      frontKey={frontKey}
       onClose={() => void leaveSubpage(popOrClose)}
       className="flex max-h-[85vh] w-full max-w-4xl flex-col p-0"
       labelledBy="settings-dialog-title"
@@ -777,7 +825,7 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
             </Button>
           )}
           <h2 id="settings-dialog-title" className="text-base font-semibold">
-            {view.kind === "section" && "Settings"}
+            {view.kind === "section" && tr("Settings")}
             {view.kind === "templates" && "Add harness"}
             {view.kind === "editor" && (view.harnessId ? "Edit harness" : "Add harness")}
             {view.kind === "agent-editor" && (view.profileId ? "Edit agent" : view.duplicateFromId ? "Duplicate agent" : "Add agent")}
@@ -834,6 +882,9 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
                       onStickyUserMessagesChange={onStickyUserMessagesChange}
                       disclaimSpawnedAgents={disclaimSpawnedAgents}
                       onDisclaimSpawnedAgentsChange={onDisclaimSpawnedAgentsChange}
+                      keepAwake={keepAwake}
+                      keepAwakeLoaded={keepAwakeLoaded}
+                      onKeepAwakeChange={onKeepAwakeChange}
                       onClose={closeModal}
                     />
                   );
@@ -872,9 +923,6 @@ export function SettingsDialog({ open, onClose, stickyUserMessages, onStickyUser
                       onClearCooldown={onClearCooldown}
                       onRestore={onRestoreMirror}
                       behaviour={{
-                        tmuxSource,
-                        bundledTmuxAvailable,
-                        onPickTmuxSource,
                         fxAutoResume,
                         onFxAutoResumeChange,
                       }}
@@ -1286,9 +1334,9 @@ function ArchivedHistorySection() {
   );
 }
 
-/** A General-page group heading. Groups: Appearance, Tasks, Privacy & security,
- *  Background, Getting started. Harness-specific rows live on the Harnesses
- *  page, under Behaviour. */
+/** A General-page group heading. Groups: Appearance, Power, Tasks, Privacy &
+ *  security, Background, Getting started. Harness-specific rows live on the
+ *  Harnesses page, under Behaviour. */
 function SettingsGroup({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section className="space-y-3" aria-label={title} data-testid={`settings-group-${title.toLowerCase().replace(/[^a-z]+/g, "-")}`}>
@@ -1306,6 +1354,9 @@ function GeneralSection({
   onStickyUserMessagesChange,
   disclaimSpawnedAgents,
   onDisclaimSpawnedAgentsChange,
+  keepAwake,
+  keepAwakeLoaded,
+  onKeepAwakeChange,
   onClose,
 }: {
   payload: HarnessesPayload;
@@ -1315,6 +1366,9 @@ function GeneralSection({
   onStickyUserMessagesChange: (sticky: boolean) => void;
   disclaimSpawnedAgents: boolean;
   onDisclaimSpawnedAgentsChange: (enabled: boolean) => void;
+  keepAwake: KeepAwakePreference;
+  keepAwakeLoaded: boolean;
+  onKeepAwakeChange: (next: KeepAwakePreference) => void;
   /** Closes the Settings dialog — used by "Show getting started guide" so the
    *  onboarding checklist underneath is visible after replaying it. */
   onClose: () => void;
@@ -1444,6 +1498,30 @@ function GeneralSection({
         </section>
       </SettingsGroup>
 
+      <SettingsGroup title={tr("Power")}>
+        <section className="space-y-1">
+          <label htmlFor="keep-awake" className="text-xs text-muted-foreground">
+            {tr("Keep this computer awake")}
+          </label>
+          <Select
+            id="keep-awake"
+            data-testid="keep-awake-select"
+            value={keepAwake}
+            disabled={!keepAwakeLoaded}
+            onChange={(e) => onKeepAwakeChange(e.target.value as KeepAwakePreference)}
+          >
+            {KEEP_AWAKE_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </Select>
+          <p className="text-2xs text-muted-foreground">
+            {tr("Prevents the computer from sleeping, so a long agent response isn't cut off. The screen can still turn off. In the background, Agetor only holds it while tasks are running.")}
+          </p>
+        </section>
+      </SettingsGroup>
+
       <SettingsGroup title="Tasks">
         <section className="space-y-1">
           <label className="text-xs text-muted-foreground">{tr("Default harness for new tasks")}</label>
@@ -1504,12 +1582,10 @@ function GeneralSection({
                 // Await the write before closing — App re-reads preferences on
                 // close, so a fire-and-forget PUT can lose the race against
                 // that GET and silently discard the replay.
-                await api.setPreference(ONBOARDING_DISMISSED_PREF, "false").catch(() => {
-                  // Best-effort, matching the theme/defaultHarness write idiom
-                  // above — the checklist will simply not reappear if this
-                  // silently fails, which is a minor papercut, not a hard
-                  // error worth surfacing.
-                });
+                // Through the shared writer, so a dismissal still being
+                // retried can't land after this and hide the guide again.
+                // Best-effort: a failed write is retried in the background.
+                await writeOnboardingChoice("false");
                 setReplayingOnboarding(false);
                 onClose();
               }}
@@ -1710,7 +1786,8 @@ function Editor({
       setLocalError("label is required");
       return;
     }
-    const homeTrim = home.trim();
+    // Changing kind can leave another CLI's suggested home in the form.
+    const homeTrim = kind === "rovo" ? "" : home.trim();
     const homeAbs = expandTilde(homeTrim || null, homeDir);
     if (homeAbs && !homeAbs.startsWith("/")) {
       setLocalError("HOME must be an absolute path (use `/...` or `~/...`)");
@@ -1756,8 +1833,8 @@ function Editor({
       </div>
       <div className="space-y-1">
         <label className="text-xs text-muted-foreground">{tr("Harness type")}</label>
-        <div className="grid grid-cols-3 gap-1 sm:grid-cols-8">
-          {(["claude-code", "codex", "cursor", "gemini", "antigravity", "fx", "opencode", "copilot"] as AgentKind[]).map((k) => {
+        <div className="grid grid-cols-3 gap-1">
+          {(["claude-code", "codex", "cursor", "gemini", "antigravity", "fx", "opencode", "copilot", "rovo"] as AgentKind[]).map((k) => {
             const experimental = isExperimentalKind(k);
             return (
               <Button
@@ -1780,26 +1857,32 @@ function Editor({
           })}
         </div>
       </div>
-      <div className="space-y-1">
-        <label className="text-xs text-muted-foreground">
-          {HARNESS_HOME_COPY[kind].label}
-        </label>
-        <Input
-          {...IDENTIFIER_INPUT_PROPS}
-          value={home}
-          onChange={(e) => setHome(e.target.value)}
-          disabled={busy}
-          placeholder={
-            dataDir
-              ? abbreviateHome(`${dataDir}/harnesses/${HARNESS_HOME_COPY[kind].slug}`, homeDir)
-              : "~/.agetor/harnesses/claude-2"
-          }
-        />
+      {kind === "rovo" ? (
         <p className="text-[11px] leading-snug text-muted-foreground">
-          {HARNESS_HOME_COPY[kind].help}
-          {" "}Leave empty to share the default account.
+          {tr("Rovo uses the default CLI account. Sign in with")}{" "}<code>rovo login</code>.
         </p>
-      </div>
+      ) : (
+        <div className="space-y-1">
+          <label className="text-xs text-muted-foreground">
+            {HARNESS_HOME_COPY[kind].label}
+          </label>
+          <Input
+            {...IDENTIFIER_INPUT_PROPS}
+            value={home}
+            onChange={(e) => setHome(e.target.value)}
+            disabled={busy}
+            placeholder={
+              dataDir
+                ? abbreviateHome(`${dataDir}/harnesses/${HARNESS_HOME_COPY[kind].slug}`, homeDir)
+                : "~/.agetor/harnesses/claude-2"
+            }
+          />
+          <p className="text-[11px] leading-snug text-muted-foreground">
+            {HARNESS_HOME_COPY[kind].help}
+            {" "}Leave empty to share the default account.
+          </p>
+        </div>
+      )}
       <div className="space-y-1">
         <label className="text-xs text-muted-foreground">{tr("Bin override (absolute path; optional)")}</label>
         <Input
@@ -1807,7 +1890,7 @@ function Editor({
           value={bin}
           onChange={(e) => setBin(e.target.value)}
           disabled={busy}
-          placeholder="/opt/homebrew/bin/claude"
+          placeholder={kind === "rovo" ? "/usr/local/bin/rovo" : "/opt/homebrew/bin/claude"}
         />
       </div>
       {kind === "antigravity" && (
@@ -1845,7 +1928,7 @@ function Editor({
           {tr("Cancel")}
         </Button>
         <Button onClick={submit} disabled={busy}>
-          {isEdit ? "Save" : "Add harness"}
+          {isEdit ? tr("Save") : "Add harness"}
         </Button>
       </div>
     </div>

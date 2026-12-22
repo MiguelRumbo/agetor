@@ -3,6 +3,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import { API_TOKEN, CLI_TOKEN } from "./api-config.ts";
+import { currentGitHelperAuthority } from "./core-spawn.ts";
 import {
   PIPELINE_MCP_ROUTE,
   ROUTE_POLICY,
@@ -208,6 +209,8 @@ const DESKTOP_ONLY = [
   "POST /dictation/transcribe",
   "POST /dictation/warm",
   "POST /tasks/:id/draft/append",
+  "DELETE /tasks/:id/draft",
+  "PUT /tasks/:id/draft",
   "PUT /dictation/settings",
   "DELETE /terminals/:id",
   "GET /files/preview",
@@ -230,12 +233,10 @@ const DESKTOP_ONLY = [
   "POST /refs/pick",
   "POST /reveal-path",
   "POST /screenshots",
-  "POST /tasks/:id/open-tmux",
   "POST /tasks/:id/terminals",
   "POST /terminals/:id/ws-ticket",
   "POST /test/block-event-loop",
   "POST /test/drop-task-streams",
-  "POST /tmux-source",
   "POST /updates/apply",
   "POST /updates/check",
   "POST /window/focus",
@@ -404,6 +405,90 @@ describe("harness-stack fix-round routes", () => {
   });
 });
 
+// docs/plans/claude-mcp-plugins-parity.md §3.13. Literal on purpose: what an agent that reads the CLI token can reach.
+const CLAUDE_EXT: Record<string, string[]> = {
+  "/claude-ext/overview": ["GET"],
+  "/claude-ext/servers": ["GET", "POST"],
+  "/claude-ext/servers/:name": ["PUT", "DELETE"],
+  "/claude-ext/servers/:name/toggle": ["POST"],
+  "/claude-ext/servers/:name/reconnect": ["POST"],
+  "/claude-ext/servers/:name/sign-in": ["POST"],
+  "/claude-ext/servers/:name/sign-in/callback": ["POST"],
+  "/claude-ext/servers/:name/sign-in/cancel": ["POST"],
+  "/claude-ext/servers/:name/sign-out": ["POST"],
+  "/claude-ext/connectors": ["POST"],
+  "/claude-ext/census": ["GET", "POST", "PUT"],
+  "/claude-ext/project-servers/:name/approve": ["POST"],
+  "/claude-ext/project-servers/:name/reject": ["POST"],
+  "/claude-ext/asks/:id/answer": ["POST"],
+  "/claude-ext/plugins": ["GET"],
+  "/claude-ext/plugins/install": ["POST"],
+  "/claude-ext/plugins/:id": ["GET"],
+  "/claude-ext/plugins/:id/update": ["POST"],
+  "/claude-ext/plugins/:id/turn-on": ["POST"],
+  "/claude-ext/plugins/:id/turn-off": ["POST"],
+  "/claude-ext/plugins/:id/uninstall": ["POST"],
+  "/claude-ext/plugins/:id/options": ["GET", "PUT"],
+  "/claude-ext/marketplaces": ["POST"],
+  "/claude-ext/marketplaces/:name": ["DELETE"],
+  "/claude-ext/marketplaces/:name/update": ["POST"],
+  "/claude-ext/skills": ["GET", "POST"],
+  "/claude-ext/skills/reload": ["POST"],
+  "/claude-ext/skills/:name/state": ["PUT"],
+  "/claude-ext/skills/import/preview": ["POST"],
+  "/claude-ext/skills/import": ["POST"],
+  "/claude-ext/rules": ["GET", "POST"],
+  "/claude-ext/rules/remove": ["POST"],
+  "/claude-ext/folders": ["POST"],
+  "/claude-ext/folders/remove": ["POST"],
+  "/claude-ext/hooks": ["GET", "POST"],
+  "/claude-ext/hooks/update": ["POST"],
+  "/claude-ext/hooks/remove": ["POST"],
+  "/claude-ext/settings/undo": ["POST"],
+  "/claude-ext/account": ["GET"],
+  "/claude-ext/account/sign-in": ["POST"],
+  "/claude-ext/account/sign-in/code": ["POST"],
+  "/claude-ext/reload": ["POST"],
+  "/claude-ext/session/apply": ["POST"],
+  "/claude-ext/session/restart": ["POST"],
+  "/claude-ext/jobs/:id": ["GET"],
+};
+
+describe("Claude extensions routes", () => {
+  const routes = Object.entries(CLAUDE_EXT).flatMap(([key, methods]) => methods.map((method) => `${method} ${key}`)).sort();
+
+  it("server.ts and the table hold exactly the pinned keys and methods, each for the app and the CLI and never for a phone", () => {
+    const served = SERVER_ROUTES.filter((r) => r.key.startsWith("/claude-ext"));
+    expect(served.flatMap((r) => r.methods.map((m) => `${m} ${r.key}`)).sort()).toEqual(routes);
+    const entries = policyEntries().filter((e) => e.key.startsWith("/claude-ext"));
+    expect(entries.map((e) => `${e.method} ${e.key}`).sort()).toEqual(routes);
+    for (const { method, key, policy } of entries) {
+      const { pathParams: _gated, pathParamsExempt: _why, ...access } = policy;
+      expect(access, `${method} ${key}`).toEqual({ callers: "app+cli", remote: "none" });
+    }
+  });
+
+  it("the shared contract names the same routes", () => {
+    const shared = readFileSync(path.join(import.meta.dir, "../shared/claude-ext.ts"), "utf8");
+    const contract = shared.slice(shared.indexOf("export interface ClaudeExtRoutes {"), shared.indexOf("export type ClaudeExtRoute ="));
+    expect([...contract.matchAll(/^ {2}"([A-Z]+ \/claude-ext\/[^"]+)":/gm)].map((m) => m[1]!).sort()).toEqual(routes);
+  });
+
+  it("each key delegates to its own route name", () => {
+    for (const r of SERVER_ROUTES.filter((s) => s.key.startsWith("/claude-ext"))) {
+      for (const [method, text] of Object.entries(r.handlers)) expect(text.match(/"[A-Z]+ \/claude-ext[^"]*"/g), `${method} ${r.key}`).toEqual([`"${method} ${r.key}"`]);
+    }
+  });
+
+  it("an exemption says why, and no path segment ends in permission(s)", () => {
+    expect(policyFor("/claude-ext/project-servers/:name/approve", "POST")?.pathParamsExempt).toBe("compared with the chain as text, never opened");
+    expect(policyFor("/claude-ext/project-servers/:name/reject", "POST")?.pathParamsExempt).toBe("compared with the chain as text, never opened");
+    expect(policyFor("/claude-ext/marketplaces", "POST")?.pathParamsExempt).toContain("read only by the `claude` child");
+    for (const key of ["/claude-ext/folders", "/claude-ext/folders/remove"]) expect(policyFor(key, "POST")?.pathParamsExempt, key).toContain("stored as text");
+    for (const key of Object.keys(CLAUDE_EXT)) expect(key.split("/").filter((s) => /permissions?$/.test(s)), key).toEqual([]);
+  });
+});
+
 describe("desktop-only set", () => {
   it("callers: app is exactly plan §3's set", () => {
     const actual = policyEntries()
@@ -442,7 +527,6 @@ describe("desktop-only set", () => {
   it("D9's stay-CLI-scoped list is app+cli", () => {
     const cliRoutes: Array<[string, string]> = [
       ["POST", "/notifications"],
-      ["GET", "/tmux-source"],
       ["PATCH", "/harnesses/:id"],
       ["POST", "/harnesses"],
       ["DELETE", "/harnesses/:id"],
@@ -526,8 +610,8 @@ describe("route vocabulary", () => {
     expect(remoteKeys.sort()).toEqual(Object.keys(REMOTE_ACCESS_ALLOWLIST).sort());
   });
 
-  it("the phone terminal's Detach and the presence report are not pairing routes: their names pass the vocabulary rule", () => {
-    for (const key of ["/tasks/:id/phone-terminal", "/app/presence"]) {
+  it("the presence report is not a pairing route: its name passes the vocabulary rule", () => {
+    for (const key of ["/app/presence"]) {
       expect(ROUTE_POLICY[key], key).toBeDefined();
       for (const segment of key.split("/").filter(Boolean)) expect(BANNED_SEGMENT.test(segment), `${key} (${segment})`).toBe(false);
     }
@@ -622,6 +706,8 @@ function matchRouteKey(route: string): string | undefined {
       const h = have[i]!;
       const w = want[i]!;
       if (h === w) score += 2;
+      // `GET /claude-ext/plugins/:p` is `/plugins/:id`, not the literal sibling `/plugins/install`.
+      else if (h.startsWith(":") && w.startsWith(":")) score += 1;
       else if (h.startsWith(":") || w.startsWith(":")) score += 0;
       else {
         ok = false;
@@ -809,6 +895,7 @@ describe("path-valued fields (D24)", () => {
       "GET /tasks/:id/files/preview: query.path(exists)",
       "PATCH /harnesses/:id: body.home(nearest-ancestor), body.bin(exists)",
       "PATCH /tasks/:id: body.workdir(exists)",
+      "POST /claude-ext/skills/import/preview: body.path(exists)",
       "POST /harnesses: body.home(nearest-ancestor), body.bin(exists)",
       "POST /projects: body.path(exists)",
       "POST /projects/clone: body.dest(nearest-ancestor)",
@@ -836,6 +923,11 @@ describe("path-valued fields (D24)", () => {
     expect(exempt).toEqual([
       "DELETE /projects",
       "GET /projects/settings",
+      "POST /claude-ext/folders",
+      "POST /claude-ext/folders/remove",
+      "POST /claude-ext/marketplaces",
+      "POST /claude-ext/project-servers/:name/approve",
+      "POST /claude-ext/project-servers/:name/reject",
       "POST /claude-sessions/import",
       "POST /opencode-sessions/import",
       "POST /refs/resolve",
@@ -1021,6 +1113,23 @@ describe("applyRoutePolicy: request handling", () => {
 
   it("callerOf is null for a request the walker never saw", () => {
     expect(callerOf(req("http://x/both", { token: CLI_TOKEN }))).toBeNull();
+  });
+
+  it("gives Git-helper authority only to app handlers, across awaits, and never outside a request", async () => {
+    const routes = {
+      "/probe": async (_r: Request) => {
+        await Promise.resolve();
+        return Response.json({ authority: currentGitHelperAuthority() });
+      },
+    };
+    const policy: Record<string, RoutePolicy> = { "/probe": { callers: "app+cli", remote: "none" } };
+    const w = applyRoutePolicy(routes, makeOpts({ policy })) as { "/probe": FakeHandler };
+    expect(currentGitHelperAuthority()).toBe(false);
+    const app = await call(w["/probe"], req("http://x/probe", { token: API_TOKEN }));
+    expect(app.status).toBe(200);
+    expect(await app.json()).toEqual({ authority: true });
+    expect(await (await call(w["/probe"], req("http://x/probe", { token: CLI_TOKEN }))).json()).toEqual({ authority: false });
+    expect(currentGitHelperAuthority()).toBe(false);
   });
 
   it("403 desktop-only for the CLI token on a desktop-only route; the master passes", async () => {
@@ -1521,5 +1630,23 @@ describe("the step caller kind in the real table", () => {
 describe("tokens", () => {
   it("the two tokens differ", () => {
     expect(CLI_TOKEN).not.toBe(API_TOKEN);
+  });
+});
+
+describe("the background-task routes of an agent host (T42)", () => {
+  it("list and stop one subagent or command: app and CLI, never a phone", () => {
+    const list = ROUTE_POLICY["/tasks/:id/background-tasks"] as Record<string, RoutePolicy>;
+    const stop = ROUTE_POLICY["/tasks/:id/background-tasks/:bgId/stop"] as Record<string, RoutePolicy>;
+    expect(Object.keys(list)).toEqual(["GET"]);
+    expect(Object.keys(stop)).toEqual(["POST"]);
+    expect(list.GET!.callers).toBe("app+cli");
+    expect(stop.POST!.callers).toBe("app+cli");
+    expect(list.GET!.remote ?? "none").toBe("none");
+    expect(stop.POST!.remote ?? "none").toBe("none");
+  });
+
+  it("server.ts serves exactly those methods on both routes", () => {
+    expect(SERVER_ROUTES.find((r) => r.key === "/tasks/:id/background-tasks")?.methods).toEqual(["GET"]);
+    expect(SERVER_ROUTES.find((r) => r.key === "/tasks/:id/background-tasks/:bgId/stop")?.methods).toEqual(["POST"]);
   });
 });

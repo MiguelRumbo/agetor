@@ -350,7 +350,7 @@ export function WorktreesDialog({ open, onClose, tasks, projects, onOpenTask, ho
             {copy.showDirtyWarning && (
               <div className="mt-2 font-medium text-danger">
                 {copy.dirtyCheckouts.length === 1 && !copy.multiRepo
-                  ? "This worktree has uncommitted changes — they will be permanently discarded."
+                  ? t("This worktree has uncommitted changes — they will be permanently discarded.")
                   : `${fmtCheckouts(copy.dirtyCheckouts)} ${copy.dirtyCheckouts.length === 1 ? "has" : "have"} uncommitted changes — they will be permanently discarded.`}
               </div>
             )}
@@ -417,7 +417,7 @@ export function WorktreesDialog({ open, onClose, tasks, projects, onOpenTask, ho
         <div className="min-w-0">
           <div id="worktrees-dialog-title" className="flex items-center gap-2 text-sm font-semibold">
             <FolderGit2 className="size-4 shrink-0 text-muted-foreground" />
-            Worktrees
+            {t("Worktrees")}
           </div>
           <div className="mt-0.5 text-xs text-muted-foreground">
             {worktrees.length === sorted.length
@@ -661,7 +661,7 @@ export function WorktreesDialog({ open, onClose, tasks, projects, onOpenTask, ho
                     title={
                       w.runActive
                         ? (w.taskId ? "Stop the running agent and delete worktree" : "Stop the run first")
-                        : "Delete worktree"
+                        : t("Delete worktree")
                     }
                     aria-label={t("Delete worktree")}
                     disabled={(w.runActive && !w.taskId) || busy}

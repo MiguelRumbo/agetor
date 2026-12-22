@@ -12,7 +12,7 @@ import { gotoApp } from "./helpers";
  * `opencode run` transport), these tests leave that variable unset: the core
  * talks HTTP + SSE to a fake `opencode serve` (src/bun/fixtures/opencode/
  * fake-serve.ts), reached through the stand-in binary stub-opencode.sh and
- * hosted as a direct child (`AGETOR_OPENCODE_SERVER_HOST=direct`, no tmux).
+ * hosted as a direct child (`AGETOR_OPENCODE_SERVER_HOST=direct`).
  *
  * Every test gets its own backend (`freshBackend` + `backendEnv`), because the
  * worker-shared `backend` is pinned to the fake `run` transport. The scenario
@@ -292,7 +292,7 @@ test.describe("OpenCode v2 server driver (fake opencode serve)", () => {
       const card = panel.getByTestId("ask-questions-card");
       await expect(card).toHaveCount(1, { timeout: CONVERGE_TIMEOUT });
       await card.getByText("Blue", { exact: true }).click();
-      await expect(card.getByTestId("ask-questions-custom-0")).toHaveAttribute("placeholder", "Add a note (optional)");
+      await expect(card.getByTestId("ask-questions-custom-0")).toHaveAttribute("placeholder", /^Add a note \(optional\)/);
       await card.getByTestId("ask-questions-custom-0").fill("the darker one");
       await card.getByRole("button", { name: "Review answers →" }).click();
       await card.getByRole("button", { name: "Submit answers" }).click();

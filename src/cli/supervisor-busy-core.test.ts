@@ -15,7 +15,7 @@ let stub: ReturnType<typeof Bun.serve> | null = null;
 let dir: string | null = null;
 
 afterEach(() => {
-  stub?.stop(true);
+  void stub?.stop(true);
   stub = null;
   if (dir) rmSync(dir, { recursive: true, force: true });
   dir = null;

@@ -754,7 +754,7 @@ function PipelineEditorInner({ pipelineId, onBack, onSaved, onDirtyChange, onOpe
       >
         <Button type="button" variant="ghost" size="sm" data-testid="pipeline-back" onClick={handleBack} className="gap-1.5">
           <ArrowLeft className="size-4" aria-hidden />
-          Back
+          {t("Back")}
         </Button>
         <Input
           data-testid="pipeline-name"
@@ -840,7 +840,7 @@ function PipelineEditorInner({ pipelineId, onBack, onSaved, onDirtyChange, onOpe
             className="gap-1.5"
           >
             <Save className="size-4" aria-hidden />
-            {saving ? "Saving…" : "Save"}
+            {saving ? t("Saving…") : t("Save")}
           </Button>
         </div>
       </div>

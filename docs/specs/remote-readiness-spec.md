@@ -14,6 +14,8 @@ commit of this file, so the amendments are a reviewable diff.
 
 Nov 24, 2026 · @Alamo Saravali
 
+> **Amended (2026-12-10, agent host and Claude Agent SDK change):** The phone terminal is removed. Agetor no longer runs tmux, so there is nothing to attach to: the Terminal section below, the `configure`-level terminal of grill D17 and every sentence about attaching to a task's tmux session describe a feature an earlier build had. This happened inside protocol version 1 (`PROTOCOL_VERSION` is still 1) because no phone client had shipped. The terminal session operations (`terminal-attach`, `terminal-input`, `terminal-resize`, `terminal-detach`) are no longer handled and a message of one gets `unknown-op`; `DELETE /tasks/:id/phone-terminal` and the Mac-side banner are gone. The `configure` level stays a valid level in the protocol and the signed registry entry (a device an earlier build paired at it still verifies), but the native pairing window no longer offers it, and nothing needs it. The audit log keeps the `terminal-attach` and `terminal-detach` rows an earlier build wrote. A tmux card choice, `tmux_prompt` and `/tmux-prompts` are kept names for the host's card (permission, plan, question, folder trust); the OAuth-code and Enter-only answers no longer exist and a phone is never offered them. The text below is left as written; see [remote-gateway.md](../architecture/remote-gateway.md) for the current behavior.
+
 After this change, the Agetor core can pair a phone and serve it over an end-to-end encrypted, mutually authenticated session, and every route stays closed to phones except the v1 monitor-and-unblock set. No phone app ships here: a headless test client proves the whole loop. It builds on the [Agetor Companion Blueprint](https://claude.ai/artifact/25cyTFUnoiRksPpD9CiiPy) and on main at v1.2.2.
 
 ## Scope
@@ -32,7 +34,7 @@ This change is Mac-side only: everything the core needs before a v1 app can pair
 | Protocol code | `packages/remote-protocol`: the core's TypeScript implementation, message schemas and test vectors | The Swift (iOS) and Kotlin (Android) implementations, in the app work |
 | Quality | Headless test client, security suite, a CI gate for both, ~~an external review~~ an internal adversarial review and a SECURITY.md (Amended, owner decision, 2026-11-25) | Full-suite CI baseline; demo core and canary channel before App Review |
 
-Not in any phase of this spec: keep-awake (deferred), ~~a terminal on the phone~~ (a configure-level terminal is now in scope, see Terminal), lock-screen approvals, commands sent while no session exists, and tailcat.
+Not in any phase of this spec: keep-awake (a separate feature, [keep-awake.md](../architecture/keep-awake.md)), ~~a terminal on the phone~~ (a configure-level terminal is now in scope, see Terminal), lock-screen approvals, commands sent while no session exists, and tailcat.
 
 
 > **Amended (grill D17, 2026-11-25):** A phone with the `configure` level can attach to a task's tmux session. See the Terminal section.
@@ -269,6 +271,8 @@ The core decides once whether a task needs you, then tells the Mac and every pho
 
 > **Amended (grill D17, 2026-11-25):** New section.
 
+> **Removed (2026-12-10):** the phone terminal no longer exists; this section is history. See the note under the title.
+
 A phone paired at `configure` can attach to a task's tmux session and type into it.
 
 - **Gate.** The `terminal-attach` session op needs level `configure` and a signature by the approve key over `{kind:"terminal-attach", sessionHash, taskId, tmuxSession, challenge}` (current biometrics). The signature is checked by the same five-check verifier as other decisions.
@@ -407,7 +411,7 @@ Two spikes gate the work; the rest are decisions for later specs.
 | Remote access turns on only natively; off over HTTP or the CLI | Repo rules, #286 |
 | No folder limit on `/files/preview`; phones get a per-task check | Owner, 24 Nov |
 | The legacy `?token=` on three streams stays for older CLIs | Master-token grill D13 |
-| Keep-awake is deferred | Always-on host grill |
+| Keep-awake is a separate feature | Always-on host grill |
 | No accounts; pairing by QR code | Blueprint |
 | Relay first; iroh direct link in v1.x | Blueprint |
 | No approvals on the lock screen | Blueprint |

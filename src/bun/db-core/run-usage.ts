@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { Run, RunUsage, TaskUsageSummary, UsageGroup, UsageQuery, UsageReport } from "../../shared/types.ts";
 
 // Fork (MiguelRumbo): native token telemetry (`run_usage`, migrations
-// 100_run_usage / 101_retain_run_usage). Written in the fork's `db.ts` before
+// 900_run_usage / 901_retain_run_usage). Written in the fork's `db.ts` before
 // upstream split the store into `db-core/` factories; moved here unchanged so
 // the same queries run on the main-thread connection (`db.ts`) and on the
 // worker's (`db-async.ts`). See docs/sync-upstream-pendientes.md.

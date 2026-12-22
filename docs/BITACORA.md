@@ -207,3 +207,24 @@ Cuando supere ~2000 líneas, archivar en `bitacora/<año>-Q<n>.md` y dejar aquí
 
 **Descartado:**
 - Guardar el `usage` de cada turno en `run_events`: cambiaría el contrato de eventos persistidos para un dato que ya llega al cerrar la ejecución.
+
+## 2026-12-22 — Segunda sincronización con el upstream (v1.3.0)
+
+**Contexto:** se pidió traer lo nuevo de `alamops/agetor` sobre la misma rama (`chore/sync-upstream-2026-12`), conservando los cambios del fork y sin PR.
+
+**Hecho:**
+- merge de 82 commits del upstream (`946b2e59` a `5fe63727`): agent hosts en lugar de tmux, gestor de extensiones de Claude, panel de tarea y diálogo de Git nuevos, app de Linux nativa.
+- migraciones del fork renumeradas a `900_run_usage` y `901_retain_run_usage`, con alias de los ids viejos.
+- bloqueo de Antigravity por cuota llevado a la cola de mensajes nueva.
+- `scripts/linux.sh` ajustado a `artifacts-linux/` y probado de principio a fin con un codex de mentira.
+- unos 640 textos nuevos traducidos y 42 claves sin uso quitadas.
+- detalle, conflictos y pendientes (puntos 13 a 16) en `docs/sync-upstream-pendientes.md`.
+
+**Decisiones:**
+- [MiguelRumbo] Trabajar sobre la rama anterior, conservando sus funciones, sin PR.
+- [Claude] Numerar las migraciones del fork desde 900, para que el upstream no vuelva a chocar con ellas.
+- [Claude] Conservar el medidor de Copilot con una excepción acotada en la prueba del upstream que prohíbe leer credenciales (punto 13).
+- [Claude] Aceptar la salida de `agetor attach` y de los arreglos ligados a tmux: su código ya no existe.
+
+**Descartado:**
+- Mantener tmux en el fork: obligaría a llevar aparte todo el arranque de agentes del upstream.

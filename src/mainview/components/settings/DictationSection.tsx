@@ -315,7 +315,7 @@ export function DictationSection() {
           />
         </div>
         <FieldDescription id="dictation-enabled-description">
-          {t("Turn this off to hide the microphone button in every text field and switch dictation off, including the Cmd+D shortcut. Nothing is deleted: your model and words stay.")}
+          {t("Turn this off to hide the microphone button in every text field and switch dictation off, including the Cmd+D and Space shortcuts. Nothing is deleted: your model and words stay.")}
         </FieldDescription>
       </section>
 

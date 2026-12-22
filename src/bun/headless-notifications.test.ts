@@ -1,4 +1,4 @@
-// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
 // Windows runs its cross-platform core suites via `bun run test:win`;
 // this file skips explicitly on win32 instead of failing on missing /bin/sh.
 const AGETOR_WINDOWS_SKIP = process.platform === "win32";
@@ -163,7 +163,6 @@ describe.skipIf(AGETOR_WINDOWS_SKIP)("column", () => {
       title: "API error — retry", body: "Fix bug · claude-code", taskId: "t1", kind: "api-error",
     });
     expect(col("session-died")).toMatchObject({ title: "Session ended", kind: "session-ended" });
-    expect(col("unknown-command")).toMatchObject({ title: "Message not delivered", kind: "unknown-command" });
   });
 
   test.skipIf(AGETOR_WINDOWS_SKIP)("approval and an unset reason are the generic blocked → Waiting on you", () => {
@@ -262,33 +261,35 @@ describe.skipIf(AGETOR_WINDOWS_SKIP)("events that never notify", () => {
 });
 
 describe.skipIf(AGETOR_WINDOWS_SKIP)("isHeadlessNotificationsEnabled", () => {
-  const darwin = process.platform === "darwin";
+  // macOS and Linux (Windows skips these suites); Linux posts only when a helper resolves.
+  const supported = process.platform === "darwin" || process.platform === "linux";
 
   test.skipIf(AGETOR_WINDOWS_SKIP)("=0 turns it off anywhere", () => {
     expect(isHeadlessNotificationsEnabled({ AGETOR_HEADLESS_NOTIFICATIONS: "0" })).toBe(false);
     expect(isHeadlessNotificationsEnabled({ AGETOR_HEADLESS_NOTIFICATIONS: "0", NODE_ENV: "production" })).toBe(false);
   });
 
-  test.skipIf(AGETOR_WINDOWS_SKIP)("=1 forces it on (macOS only), even under NODE_ENV=test", () => {
-    expect(isHeadlessNotificationsEnabled({ AGETOR_HEADLESS_NOTIFICATIONS: "1", NODE_ENV: "test" })).toBe(darwin);
+  test.skipIf(AGETOR_WINDOWS_SKIP)("=1 forces it on (macOS and Linux), even under NODE_ENV=test", () => {
+    expect(isHeadlessNotificationsEnabled({ AGETOR_HEADLESS_NOTIFICATIONS: "1", NODE_ENV: "test" })).toBe(supported);
   });
 
   test.skipIf(AGETOR_WINDOWS_SKIP)("unset under NODE_ENV=test is off", () => {
     expect(isHeadlessNotificationsEnabled({ NODE_ENV: "test" })).toBe(false);
   });
 
-  test.skipIf(AGETOR_WINDOWS_SKIP)("unset otherwise is on (macOS only)", () => {
-    expect(isHeadlessNotificationsEnabled({})).toBe(darwin);
-    expect(isHeadlessNotificationsEnabled({ NODE_ENV: "production" })).toBe(darwin);
+  test.skipIf(AGETOR_WINDOWS_SKIP)("unset otherwise is on (macOS and Linux)", () => {
+    expect(isHeadlessNotificationsEnabled({})).toBe(supported);
+    expect(isHeadlessNotificationsEnabled({ NODE_ENV: "production" })).toBe(supported);
   });
 });
 
 describe.skipIf(AGETOR_WINDOWS_SKIP)("shouldPostHeadlessNotifications", () => {
-  const darwin = process.platform === "darwin";
+  // macOS and Linux (Windows skips these suites); Linux posts only when a helper resolves.
+  const supported = process.platform === "darwin" || process.platform === "linux";
   const on = { AGETOR_HEADLESS_NOTIFICATIONS: "1" };
 
   test.skipIf(AGETOR_WINDOWS_SKIP)("needs a notifier helper that resolves, even when forced on", () => {
-    expect(shouldPostHeadlessNotifications(on, () => "/x/notifier")).toBe(darwin);
+    expect(shouldPostHeadlessNotifications(on, () => "/x/notifier")).toBe(supported);
     // No helper → no sink: the route keeps answering 501 and `logs --notify`
     // falls back to the installed app's helper instead of a silent 200.
     expect(shouldPostHeadlessNotifications(on, () => null)).toBe(false);
@@ -311,7 +312,7 @@ describe.skipIf(AGETOR_WINDOWS_SKIP)("shouldPostHeadlessNotifications", () => {
   });
 
   test.skipIf(AGETOR_WINDOWS_SKIP)("by default it resolves through the env it was given (AGETOR_NOTIFIER_BIN)", () => {
-    expect(shouldPostHeadlessNotifications({ ...on, AGETOR_NOTIFIER_BIN: "/x/notifier" })).toBe(darwin);
+    expect(shouldPostHeadlessNotifications({ ...on, AGETOR_NOTIFIER_BIN: "/x/notifier" })).toBe(supported);
   });
 });
 
@@ -519,6 +520,10 @@ describe.skipIf(AGETOR_WINDOWS_SKIP)("pipeline human gates", () => {
 });
 
 describe.skipIf(AGETOR_WINDOWS_SKIP)("harness stacks", () => {
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a succeeded turn held on the agent host's background work is silent (T33 F-D)", () => {
+    expect(f({ kind: "run-status", taskId: "t1", runId: "r1", status: "succeeded", reason: "held", ts: 1 })).toBeNull();
+  });
+
   test.skipIf(AGETOR_WINDOWS_SKIP)("an old run's harness-swap/exhausted failure is silent", () => {
     expect(f({ kind: "run-status", taskId: "t1", runId: "r1", status: "failed", reason: "harness-swap", ts: 1 })).toBeNull();
     expect(f({ kind: "run-status", taskId: "t1", runId: "r1", status: "failed", reason: "harness-exhausted", ts: 1 })).toBeNull();

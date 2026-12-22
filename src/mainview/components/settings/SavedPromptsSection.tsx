@@ -225,7 +225,7 @@ function PromptForm({
           {t("Cancel")}
         </Button>
         <Button size="sm" onClick={onSave} disabled={disabled}>
-          {saving ? "Saving…" : "Save"}
+          {saving ? t("Saving…") : t("Save")}
         </Button>
       </div>
     </div>

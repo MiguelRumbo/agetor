@@ -4,7 +4,7 @@
  *
  * The Bun main process is ONE thread: a synchronous stretch of work (a
  * `bun:sqlite` query, a big `readFileSync` + `JSON.parse`, a `VACUUM`) stalls
- * every HTTP route, SSE stream, tmux op and pipeline runner at once. Before
+ * every HTTP route, SSE stream, host call and pipeline runner at once. Before
  * this module existed such a stall was invisible — the only symptom was every
  * other task panel sitting on `Loading messages…` — so this is the breadcrumb
  * that names the operation responsible.
@@ -32,7 +32,7 @@
  *     on every chunk is one problem, not forty log lines.
  *
  * Deliberately a leaf: ZERO imports from the rest of `src/bun`, so db.ts,
- * claude-subagents.ts, claude-tmux.ts, the orchestrator and the server can all
+ * claude-subagents.ts, claude-session-tailer.ts, the orchestrator and the server can all
  * import it without a cycle.
  *
  * Enablement: on by default, EXCEPT under `bun test` (`NODE_ENV === "test"`)
@@ -59,6 +59,30 @@ export interface LagStall {
   cpuMs: number;
   label: string | null;
   ctx: LagContext | null;
+}
+
+/** Process resource counters, read with `process.resourceUsage()` at every tick
+ *  (one `getrusage` call). Process-wide: they include the worker threads. */
+export interface LagUsageSnapshot {
+  /** User + system CPU time, in milliseconds. */
+  cpuMs: number;
+  /** Page faults that needed I/O: memory paged back in from swap or a file. */
+  majorFaults: number;
+  /** Times the kernel took the CPU away from a runnable thread. */
+  involuntarySwitches: number;
+}
+
+/** What the process did during a stall, from the counters at the tick before it
+ *  and at the tick that noticed it. Tells the three causes apart: CPU time close
+ *  to the stall's length means real computation, many major faults mean the
+ *  process was paging (memory pressure), and neither means the thread waited
+ *  on I/O, a lock, or a CPU it was not given. */
+export interface LagStallEvidence {
+  cpuMs: number;
+  majorFaults: number;
+  involuntarySwitches: number;
+  /** Resident memory of the process when the stall was noticed, in MB. */
+  rssMb: number;
 }
 
 /** A label that overlapped a stall, with how long it did. */
@@ -117,6 +141,9 @@ let nowFn: () => number = defaultNow;
 let cpuFn: () => number = defaultCpu;
 let lastTickAt = 0;
 let lastTickCpu = 0;
+let usageFn: () => LagUsageSnapshot | null = defaultUsage;
+let rssFn: () => number | null = defaultRssMb;
+let lastUsage: LagUsageSnapshot | null = null;
 /** Previous tick was a stall — with `lastStallKey`, drives the collapse rule. */
 let lastTickWasStall = false;
 let lastStallKey: string | null = null;
@@ -129,6 +156,42 @@ function defaultNow(): number {
 function defaultCpu(): number {
   const { user, system } = process.cpuUsage();
   return (user + system) / 1000;
+}
+
+function defaultUsage(): LagUsageSnapshot | null {
+  try {
+    const r = process.resourceUsage();
+    return {
+      cpuMs: (r.userCPUTime + r.systemCPUTime) / 1000,
+      majorFaults: r.majorPageFault,
+      involuntarySwitches: r.involuntaryContextSwitches,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function defaultRssMb(): number | null {
+  try {
+    return Math.round(process.memoryUsage.rss() / (1024 * 1024));
+  } catch {
+    return null;
+  }
+}
+
+/** The counters' change between two snapshots, or null when either is missing. */
+export function stallEvidence(
+  before: LagUsageSnapshot | null,
+  after: LagUsageSnapshot | null,
+  rssMb: number | null,
+): LagStallEvidence | null {
+  if (!before || !after || rssMb === null) return null;
+  return {
+    cpuMs: Math.max(0, Math.round(after.cpuMs - before.cpuMs)),
+    majorFaults: Math.max(0, after.majorFaults - before.majorFaults),
+    involuntarySwitches: Math.max(0, after.involuntarySwitches - before.involuntarySwitches),
+    rssMb,
+  };
 }
 
 function lagMonitorEnabled(force: boolean | undefined): boolean {
@@ -151,6 +214,9 @@ export function startLagMonitor(
     now?: () => number;
     cpu?: () => number;
     force?: boolean;
+    /** Test seams for the stall evidence; default `process.resourceUsage()` and the RSS. */
+    usage?: () => LagUsageSnapshot | null;
+    rssMb?: () => number | null;
   } = {},
 ): void {
   if (running) return;
@@ -159,9 +225,12 @@ export function startLagMonitor(
   stallMs = opts.stallMs !== undefined && opts.stallMs > 0 ? opts.stallMs : DEFAULT_STALL_MS;
   nowFn = opts.now ?? defaultNow;
   cpuFn = opts.cpu ?? defaultCpu;
+  usageFn = opts.usage ?? defaultUsage;
+  rssFn = opts.rssMb ?? defaultRssMb;
   running = true;
   lastTickAt = nowFn();
   lastTickCpu = cpuFn();
+  lastUsage = usageFn();
   lastTickWasStall = false;
   lastStallKey = null;
   ended = [];
@@ -288,6 +357,9 @@ function tick(): void {
   const stalled = lagMs >= stallMs;
   const attributed = stalled ? attribute(now) : null;
   const culprit = attributed?.pick ?? null;
+  const usage = usageFn();
+  const evidence = stalled ? stallEvidence(lastUsage, usage, rssFn()) : null;
+  lastUsage = usage;
 
   lastTickAt = now;
   ended = [];
@@ -327,6 +399,7 @@ function tick(): void {
     label: stall.label ?? "idle",
     ...(stall.ctx ? { taskId: stall.ctx.taskId, runId: stall.ctx.runId } : {}),
     overlaps: attributed?.overlapping ?? [],
+    ...(evidence ? { process: evidence } : {}),
   };
   console.warn(
     `[agetor] core was unresponsive for ${(lagMs / 1000).toFixed(1)}s during ${stall.label ?? "idle"} (cpu ${(cpuMs / 1000).toFixed(1)}s) ${JSON.stringify(detail)}`,

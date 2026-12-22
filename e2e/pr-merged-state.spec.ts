@@ -178,6 +178,7 @@ function auxiliaryRoutes(): StubRoute[] {
     },
     { method: "GET", path: new RegExp(`^${REPO_PATH}/pulls/42/commits$`), body: [] },
     { method: "GET", path: new RegExp(`^${REPO_PATH}/pulls/42/comments$`), body: [] },
+    { method: "GET", path: new RegExp(`^${REPO_PATH}/pulls/42/reviews$`), body: [] },
     { method: "GET", path: new RegExp(`^${REPO_PATH}/issues/42/comments$`), body: [] },
     { method: "GET", path: new RegExp(`^${REPO_PATH}/commits/[^/]+/check-runs$`), body: { check_runs: [] } },
     { method: "GET", path: new RegExp(`^${REPO_PATH}/commits/[^/]+/status$`), body: { state: "success", statuses: [] } },
@@ -315,7 +316,7 @@ test.describe("PR detail: merge status refresh + merged banner", () => {
 
     // First entry: open + mergeable -> the ordinary action grid renders.
     await expect(dialog.getByRole("button", { name: "Merge", exact: true })).toBeVisible({ timeout: CONVERGE_TIMEOUT });
-    await expect(dialog.getByText("Ready to merge")).toBeVisible({ timeout: CONVERGE_TIMEOUT });
+    await expect(dialog.getByTestId("pull-merge-box").getByText("Ready to merge")).toBeVisible({ timeout: CONVERGE_TIMEOUT });
 
     const hitsBeforeReentry = stub.callsMatching(/\/pulls\/42$/, "GET");
 

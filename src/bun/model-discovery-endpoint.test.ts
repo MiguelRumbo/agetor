@@ -1,4 +1,4 @@
-// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
 // Windows runs its cross-platform core suites via `bun run test:win`;
 // this file skips explicitly on win32 instead of failing on missing /bin/sh.
 const AGETOR_WINDOWS_SKIP = process.platform === "win32";
@@ -256,12 +256,13 @@ test.skipIf(AGETOR_WINDOWS_SKIP)(
 );
 
 test.skipIf(AGETOR_WINDOWS_SKIP)("GET and POST /agent-models carry an opencode key alongside every other kind", async () => {
-  const kinds = ["claude-code", "codex", "cursor", "gemini", "antigravity", "fx", "opencode", "copilot"];
+  const kinds = ["claude-code", "codex", "cursor", "gemini", "antigravity", "fx", "opencode", "copilot", "rovo"];
   const getRes = await authedFetch("/agent-models");
   expect(getRes.status).toBe(200);
   const getBody = (await getRes.json()) as Record<string, unknown>;
   expect(Object.keys(getBody).sort()).toEqual([...kinds].sort());
   expect(Array.isArray(getBody.opencode)).toBe(true);
+  expect(getBody.rovo).toEqual([]);
 
   // The single-harness POST form answers with the same kind-keyed map.
   const postRes = await authedFetch("/agent-models?harness=fx", { method: "POST" });
@@ -269,4 +270,5 @@ test.skipIf(AGETOR_WINDOWS_SKIP)("GET and POST /agent-models carry an opencode k
   const postBody = (await postRes.json()) as Record<string, unknown>;
   expect(Object.keys(postBody).sort()).toEqual([...kinds].sort());
   expect(Array.isArray(postBody.opencode)).toBe(true);
+  expect(postBody.rovo).toEqual([]);
 });

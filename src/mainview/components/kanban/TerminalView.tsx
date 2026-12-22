@@ -454,7 +454,7 @@ export function TerminalView({
             onChange={(e) => setRepo(e.target.value || null)}
             className="h-6 max-w-[9rem] shrink-0 appearance-none rounded border border-border/60 bg-transparent px-1 text-[11px] text-muted-foreground hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
-            <option value="">Workspace</option>
+            <option value="">{tr("Workspace")}</option>
             {repositories!.map((name) => (
               <option key={name} value={name}>{name}</option>
             ))}

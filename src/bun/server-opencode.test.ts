@@ -1,4 +1,4 @@
-// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
 // Windows runs its cross-platform core suites via `bun run test:win`;
 // this file skips explicitly on win32 instead of failing on missing /bin/sh.
 const AGETOR_WINDOWS_SKIP = process.platform === "win32";
@@ -20,7 +20,6 @@ const DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-server-opencode-"));
 process.env.AGETOR_DATA_DIR ??= DATA_DIR;
 process.env.AGETOR_CLAUDE_DRIVER ??= "fake";
 process.env.AGETOR_CLAUDE_BIN ??= "/bin/echo";
-process.env.AGETOR_TMUX_BIN ??= "/bin/echo";
 
 const PORT = "4671";
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -114,11 +113,11 @@ if (!AGETOR_WINDOWS_SKIP) afterAll(() => {
   rmTestDataDir(DATA_DIR);
 });
 
-function call(method: string, p: string, body?: unknown): Promise<Response> {
+function call(method: string, p: string, body?: unknown, as = token): Promise<Response> {
   return fetch(`${BASE}${p}`, {
     method,
     headers: {
-      authorization: `Bearer ${token}`,
+      authorization: `Bearer ${as}`,
       ...(body === undefined ? {} : { "content-type": "application/json" }),
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -355,6 +354,7 @@ describe.skipIf(AGETOR_WINDOWS_SKIP)("/opencode-sessions", () => {
     expect(task.importedOpencode?.sessionId).toBe(SESSION_OK);
     expect(task.importedOpencode?.status).toBe("ready");
     expect(task.column).toBe("review");
+    expect(db.tasks.attended(taskId)).toBe(true);
 
     // A second import of the same id is refused per id.
     const twice = (await (await call("POST", "/opencode-sessions/import", { ids: [SESSION_OK] })).json()) as { results: { error?: string }[] };
@@ -374,6 +374,14 @@ describe.skipIf(AGETOR_WINDOWS_SKIP)("/opencode-sessions", () => {
 
     const missing = await call("POST", "/tasks/does-not-exist/opencode-session/retry");
     expect(missing.status).toBe(404);
+
+    // Imported again with the CLI token: nobody may be following that task.
+    expect((await call("DELETE", `/tasks/${taskId}`)).ok).toBe(true);
+    const { CLI_TOKEN } = await import("./api-config.ts");
+    const byCli = (await (await call("POST", "/opencode-sessions/import", { ids: [SESSION_OK] }, CLI_TOKEN)).json()) as { results: { taskId?: string; error?: string }[] };
+    expect(byCli.results[0]?.error).toBeUndefined();
+    await pendingOpencodeImportBackfill(byCli.results[0]!.taskId!);
+    expect(db.tasks.attended(byCli.results[0]!.taskId!)).toBe(false);
   });
 
   test.skipIf(AGETOR_WINDOWS_SKIP)("POST retry re-runs a failed import", async () => {

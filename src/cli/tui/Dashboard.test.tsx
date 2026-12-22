@@ -448,7 +448,7 @@ test("event stream: a SendUserFile tool_use renders 📎 sending…, then folds 
     }),
     ts: 1,
   });
-  await wait(80);
+  await frameShows(lastFrame, "📎 sending 2 files: a.png, b.md");
 
   let frame = lastFrame() ?? "";
   expect(frame).toContain("📎 sending 2 files: a.png, b.md");
@@ -467,7 +467,7 @@ test("event stream: a SendUserFile tool_use renders 📎 sending…, then folds 
     }),
     ts: 2,
   });
-  await wait(80);
+  await frameShows(lastFrame, "📎 sent 2 files: a.png (2.0 KB), b.md");
 
   frame = lastFrame() ?? "";
   expect(frame).toContain("📎 sent 2 files: a.png (2.0 KB), b.md");
@@ -2336,7 +2336,7 @@ test("an answer overlay closed while its POST is in flight reports the result bu
     listTasks: async () => [taskA],
     pendingInteractions: async () => [{
       kind: "tmux_prompt", id: "tp1", taskId: "taskA", runId: "runA", createdAt: 0,
-      paneText: "Login successful. Press Enter to continue…", choices: [], fingerprint: "fp", answerKind: "enter",
+      paneText: "Allow this command?", choices: [{ key: "1", label: "Yes, continue" }], fingerprint: "fp",
     }],
     answerTmuxPrompt: () => new Promise<{ ok: boolean }>((resolve) => { settle = resolve; }),
   } as unknown as AgetorClient;
@@ -2347,7 +2347,7 @@ test("an answer overlay closed while its POST is in flight reports the result bu
     await wait(120);
     stdin.write("g");
     await wait(120);
-    expect(lastFrame() ?? "").toContain("Continue (press Enter)");
+    expect(lastFrame() ?? "").toContain("Yes, continue");
     stdin.write(ENTER); // posts the answer; the POST hangs
     await wait(80);
     stdin.write("\u001b"); // Esc closes the overlay while it is in flight

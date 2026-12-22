@@ -3,7 +3,7 @@
 // docs/plans/stop-agetor-tcc-appdata-spam.md for the full design: macOS's
 // TCC attributes a spawned child's data-access prompts to whichever
 // ancestor is the "responsible process" — by default, whoever spawned it.
-// Agetor spawns tmux, which hosts claude/codex/cursor/gemini, so every one
+// Agetor spawns agent hosts, which run claude/codex/cursor/gemini, so every one
 // of those descendants inherits Agetor's responsibility, and a prompt like
 // "Agetor would like to access data from other apps" never persists a grant
 // (the responsible identity, Agetor, differs from the accessing binary).
@@ -25,6 +25,7 @@
 
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { launchedBy } from "./daemon-mode.ts";
 
 /** Preference key the switch is persisted under (by disclaim-switch.ts and the
  *  Settings UI). Exported so every writer references the same string rather
@@ -50,22 +51,35 @@ export function setDisclaimSwitch(on: boolean): void {
 }
 
 /**
- * Where the bundled disclaim helper lives at runtime. Two locations:
+ * The installed app's signed disclaim helper path. The fallback is gated by
+ * `mayUseInstalledAppDisclaim` (login-item launch or explicit opt-in), used
+ * by the compiled standalone CLI daemon but never a source/dev core.
+ */
+export function installedAppDisclaimPath(): string {
+  return "/Applications/Agetor.app/Contents/Resources/app/bin/disclaim";
+}
+
+export function mayUseInstalledAppDisclaim(env: NodeJS.ProcessEnv = process.env): boolean {
+  return launchedBy(env) === "login-item" || env.AGETOR_DISCLAIM_USE_INSTALLED_APP === "1";
+}
+
+/**
+ * Where the bundled disclaim helper lives at runtime:
  *   - packaged: <bun>/../Resources/app/bin/disclaim (inside the .app)
  *   - dev:     <repo>/vendor/disclaim/disclaim
- * The first match wins; if neither exists we still return the packaged path
- * so callers get a deterministic, debuggable error ("ENOENT <expected path>")
- * instead of a generic "command not found". Mirrors
- * src/bun/tmux-resolution.ts:bundledTmuxPath().
+ *   - installed: /Applications/Agetor.app/Contents/Resources/app/bin/disclaim
+ * The installed app fallback is allowed only for the installed app's
+ * background host (`AGETOR_LAUNCHED_BY=login-item`) or an explicit
+ * `AGETOR_DISCLAIM_USE_INSTALLED_APP=1` opt-in, mirroring the notifier so a
+ * dev/worktree core does not borrow the release bundle's TCC identity. The
+ * first match wins; if none exists we still return the packaged path so
+ * callers get a deterministic, debuggable error.
  */
-let cachedBundledDisclaimKey: string | null = null;
-let cachedBundledDisclaim: { path: string; exists: boolean } | null = null;
-
-function resolveBundledDisclaim(): { path: string; exists: boolean } {
-  const key = `${process.execPath}\0${process.cwd()}`;
-  if (cachedBundledDisclaim && cachedBundledDisclaimKey === key) {
-    return cachedBundledDisclaim;
-  }
+export function bundledDisclaimPath(
+  opts: { env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean } = {},
+): string {
+  const env = opts.env ?? process.env;
+  const exists = opts.exists ?? existsSync;
   const packaged = path.join(
     path.dirname(process.execPath),
     "..",
@@ -74,20 +88,13 @@ function resolveBundledDisclaim(): { path: string; exists: boolean } {
     "bin",
     "disclaim",
   );
-  let result: { path: string; exists: boolean };
-  if (existsSync(packaged)) {
-    result = { path: packaged, exists: true };
-  } else {
-    const dev = path.join(process.cwd(), "vendor", "disclaim", "disclaim");
-    result = existsSync(dev) ? { path: dev, exists: true } : { path: packaged, exists: false };
-  }
-  cachedBundledDisclaimKey = key;
-  cachedBundledDisclaim = result;
-  return result;
+  const candidates = [packaged, path.join(process.cwd(), "vendor", "disclaim", "disclaim")];
+  if (mayUseInstalledAppDisclaim(env)) candidates.push(installedAppDisclaimPath());
+  return candidates.find((p) => exists(p)) ?? packaged;
 }
 
-export function bundledDisclaimPath(): string {
-  return resolveBundledDisclaim().path;
+export function bundledDisclaimPathExists(env: NodeJS.ProcessEnv = process.env): boolean {
+  return existsSync(bundledDisclaimPath({ env }));
 }
 
 /**
@@ -105,11 +112,10 @@ export function disclaimAvailable(): boolean {
   if (override) return existsSync(override);
   // Don't auto-discover the built helper under `bun test`: a test run must not
   // spawn `disclaim` as a side effect (Gatekeeper cold-exec timing flakes, a
-  // stray disclaimed tmux server). Tests that exercise the wrap opt in via the
-  // AGETOR_DISCLAIM_BIN override (the branch above), mirroring tmux-resolution's
-  // NODE_ENV socket handling. Production/dev discovery is unaffected.
+  // stray disclaimed process). Tests that exercise the wrap opt in via the
+  // AGETOR_DISCLAIM_BIN override (the branch above). Production/dev discovery is unaffected.
   if (process.env.NODE_ENV === "test") return false;
-  return resolveBundledDisclaim().exists;
+  return bundledDisclaimPathExists(process.env);
 }
 
 /**

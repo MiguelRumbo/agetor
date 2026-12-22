@@ -5,20 +5,12 @@ import type { DictationErrorCode, DictationModelId } from "./dictation.ts";
 export type ColumnId = "backlog" | "ready" | "running" | "blocked" | "review" | "done";
 
 /**
- * The exact `HarnessStatus.reason` string the server emits when claude-code
- * is otherwise available but tmux can't be found. Shared so the UI can
- * detect tmux-missing without string-matching the user-facing copy — both
- * sides import this constant.
- */
-export const TMUX_MISSING_REASON = "tmux is required to drive claude-code interactively";
-
-/**
  * Sentinel prefix for the `status` chunk a driver emits when it detects that a
- * *running* task's tmux session has died unexpectedly mid-turn (crash, external
- * kill, tmux server gone). The orchestrator's chunk handler pattern-matches this
+ * *running* task's agent process or host has died unexpectedly mid-turn (crash,
+ * external kill). The orchestrator's chunk handler pattern-matches this
  * prefix to flip the card to `blocked` and settle the run, mirroring the
- * claude API-error path. Lives here (not in a driver file) because BOTH the
- * claude and codex drivers emit it and the orchestrator consumes it. */
+ * claude API-error path. Lives here (not in a driver file) because several
+ * drivers emit it and the orchestrator consumes it. */
 export const SESSION_DIED_STATUS_PREFIX = "session ended: ";
 
 /**
@@ -43,7 +35,8 @@ export const TURN_STALLED_STATUS_PREFIX = "turn stalled: ";
 export const TURN_STALL_RESUMED_STATUS_PREFIX = "turn resumed: ";
 
 /**
- * Sentinel prefix for the `status` chunk claude-tmux emits whenever the
+ * Sentinel prefix for the `status` chunk the Claude transcript mapper
+ * (`claude-transcript.ts`) emits whenever the
  * JSONL reports a permission-mode change (plan/auto/acceptEdits/…). Emitted
  * only on change (not per-line), so the run panel's mode chip can derive its
  * current value by scanning `displayedEvents` for the latest match instead
@@ -245,7 +238,8 @@ export function isInternalStatusSentinel(data: string): boolean {
     data.startsWith(FX_PROVIDER_STATUS_PREFIX) ||
     data.startsWith(FX_SESSION_TITLE_STATUS_PREFIX) ||
     data.startsWith(FX_RECOVERY_STATUS_PREFIX) ||
-    data.startsWith(HARNESS_LIMIT_STATUS_PREFIX)
+    data.startsWith(HARNESS_LIMIT_STATUS_PREFIX) ||
+    data.startsWith(CLAUDE_SIGN_IN_STATUS_PREFIX)
   );
 }
 
@@ -298,7 +292,7 @@ export function isApprovalPrompt(text: string): boolean {
   return APPROVAL_PROMPT_PATTERNS.some((re) => re.test(text));
 }
 
-export type AgentKind = "claude-code" | "codex" | "cursor" | "gemini" | "fx" | "antigravity" | "opencode" | "copilot";
+export type AgentKind = "claude-code" | "codex" | "cursor" | "gemini" | "fx" | "antigravity" | "opencode" | "copilot" | "rovo";
 
 /**
  * Retired (`docs/plans/opencode-server-driver.md` D2): stored, exported and
@@ -330,11 +324,12 @@ export const AUTO_ENABLE_KINDS: ReadonlySet<AgentKind> = new Set<AgentKind>([
   "fx",
   "antigravity",
   "opencode",
+  "rovo",
 ]);
 
 /**
  * A "harness" is the user-facing name for an agent configuration. Built-in
- * harnesses (`claude-code`, `codex`, `cursor`, `gemini`, `fx`, `antigravity`, `copilot`) wrap each CLI directly;
+ * harnesses (`claude-code`, `codex`, `cursor`, `gemini`, `fx`, `antigravity`, `copilot`, `rovo`) wrap each CLI directly;
  * user-created harnesses are *aliases* that wrap the same underlying `kind`
  * with extra env, an alternate `bin` path, or a per-account `home` override
  * so the CLI's login/config writes to a separate dir (multi-account support).
@@ -388,7 +383,7 @@ export interface Harness {
    *    `session-state/<id>/plan.md` all live under it), so like gemini there
    *    is no need to touch the real `HOME`. The driver always pins
    *    COPILOT_HOME per spawn (harness env, then this home, then the process
-   *    env, then `~/.copilot`) so the tmux server's env can't leak another
+   *    env, then `~/.copilot`) so an ambient COPILOT_HOME can't leak another
    *    account's dir.
    *  NULL means "inherit the agetor process env". */
   home: string | null;
@@ -493,7 +488,8 @@ export interface HarnessLimitSignal {
   resetAtMs: number | null;
   /** Human-readable notice text. Never contains a token or an email. */
   message: string;
-  source: "claude-pane" | "claude-api-error" | "codex-error";
+  /** `claude-sdk`: the structured rate-limit event of a Claude agent host (`rejected` status), never a text match. */
+  source: "claude-pane" | "claude-api-error" | "codex-error" | "claude-sdk";
   /** Set when the provider scoped the limit to one model (Codex "You've hit
    *  your usage limit for <model>"). Absent/null = the whole account. */
   model?: string | null;
@@ -527,6 +523,7 @@ export type HarnessSwapTrigger =
   | "manual"       // a same-stack account change from the picker/CLI, or switch-now on an idle task
   | "scheduled"    // switch-now requested during a live turn, applied when the turn ended
   | "unavailable"  // Run/message found the account removed/disabled/logged out and moved on
+  | "return-primary" // Run/message found a usable primary again and moved a task back to it
   | "boot-resume"  // a swap or manual switch the core completed after a restart
   | "blocked";     // no move: every account was out of quota or unusable
 
@@ -683,6 +680,12 @@ export interface TaskHarnessState {
      *  ends the retry without running it (cancel, manual message, cap) stashes
      *  that run's unread follow-ups to the backlog from these persisted rows. */
     cleanRetryOf?: string;
+    /** One-shot permission to start a retry even though `attempts` already
+     *  reached `HARNESS_STACK_RETRY_MAX`. Set only by the user re-enabling an
+     *  account (`rearmRetriesAfterHarnessEnable`), cleared once that retry
+     *  starts; every other retry keeps the normal cap. Optional so older state
+     *  still parses. */
+    capBypass?: boolean;
     /** Why each member could not take the task when it blocked (banners,
      *  `agetor show`). Optional so older state still parses. */
     memberReasons?: HarnessMemberReason[];
@@ -690,13 +693,22 @@ export interface TaskHarnessState {
   /** The last automatic move, for a visible note in the UI. `manual-switch`
    *  is the user switching accounts inside one stack (which preserves the
    *  conversation) — not a member leaving or being unavailable. `switch-now`
-   *  is the "Switch to next account" action (idle, or scheduled at turn end). */
+   *  is the "Switch to next account" action (idle, or scheduled at turn end).
+   *  `primary-return` is the automatic move back to the head of the stack once
+   *  it can serve the task again (see docs/architecture/harness-stacks.md). */
   lastMove: {
     from: string;
     to: string;
     at: number;
-    reason: "member-removed" | "member-disabled" | "member-unavailable" | "manual-switch" | "switch-now";
+    reason: "member-removed" | "member-disabled" | "member-unavailable" | "manual-switch" | "switch-now" | "primary-return";
   } | null;
+  /** True when an AUTOMATIC move (a provider limit, an all-exhausted retry or
+   *  an unavailable member) last placed the task on its current account.
+   *  `prepareTaskHarness` only returns a task to the primary when this is set,
+   *  so a task deliberately created on a backup (or switched there by hand) is
+   *  never overridden. Optional: older state has no provenance and is treated
+   *  as a deliberate choice. */
+  autoFailover?: boolean;
   /** "Switch to next account" requested while a run was live: applied when
    *  the turn ends (unless the user pressed Stop). Survives a restart.
    *  Optional so older state still parses. */
@@ -776,6 +788,7 @@ export function parseTaskHarnessState(raw: string | null | undefined): TaskHarne
           ...(typeof e.cleanRetryOf === "string" && e.cleanRetryOf.length > 0
             ? { cleanRetryOf: e.cleanRetryOf }
             : {}),
+          ...(e.capBypass === true ? { capBypass: true } : {}),
           ...(Array.isArray(e.memberReasons)
             ? { memberReasons: parseMemberReasons(e.memberReasons) }
             : {}),
@@ -789,7 +802,7 @@ export function parseTaskHarnessState(raw: string | null | undefined): TaskHarne
         if (typeof m.from !== "string" || typeof m.to !== "string" || typeof m.at !== "number") return null;
         const moveReason: NonNullable<TaskHarnessState["lastMove"]>["reason"] =
           m.reason === "member-removed" || m.reason === "member-disabled" || m.reason === "member-unavailable"
-            || m.reason === "manual-switch" || m.reason === "switch-now"
+            || m.reason === "manual-switch" || m.reason === "switch-now" || m.reason === "primary-return"
             ? m.reason
             : "member-unavailable";
         return { from: m.from, to: m.to, at: m.at, reason: moveReason };
@@ -811,6 +824,7 @@ export function parseTaskHarnessState(raw: string | null | undefined): TaskHarne
     pendingSwap,
     allExhausted,
     lastMove,
+    ...(o.autoFailover === true ? { autoFailover: true } : {}),
     ...(scheduledSwitch ? { scheduledSwitch } : {}),
   };
 }
@@ -838,6 +852,48 @@ function isHarnessLimitReason(v: unknown): v is HarnessLimitReason {
 export const HARNESS_LIMIT_STATUS_PREFIX = "harness-limit: ";
 
 /**
+ * The word every driver `status` line that says "the agent host is being reconnected to" carries ("reconnecting to the agent
+ * host", "the agent host is still starting — reconnecting"). The run panel reads a last status line that has it as the state
+ * "reconnecting" (`isReconnectingStatusText`); the drivers and the orchestrator build their lines with it.
+ */
+export const RECONNECTING_STATUS_MARKER = "reconnecting";
+
+/** Whether a `status` line says the host is being reconnected to (a short line carrying `RECONNECTING_STATUS_MARKER` as a word). */
+export function isReconnectingStatusText(data: string): boolean {
+  return data.length <= 200 && new RegExp(`\\b${RECONNECTING_STATUS_MARKER}\\b`, "i").test(data);
+}
+
+/**
+ * Sentinel prefix for the `status` chunk a Claude agent host's driver emits when the account is signed out or its sign-in
+ * failed (`ClaudeSignInStatus` JSON after the prefix). The run panel and the CLI turn it into the existing "Sign in"
+ * action (`POST /harnesses/:id/open-terminal` for the task's harness: a terminal with the account's environment, where
+ * `claude /login` runs). Suppressed from the transcript via `isInternalStatusSentinel`; the failed turn's own line says why.
+ */
+export const CLAUDE_SIGN_IN_STATUS_PREFIX = "claude-sign-in: ";
+
+/** What `CLAUDE_SIGN_IN_STATUS_PREFIX` carries. */
+export interface ClaudeSignInStatus {
+  /** `required`: signed out (or the token was revoked or expired); `error`: the sign-in check itself failed. */
+  state: "required" | "error";
+  /** The host's words (what Claude said), at most 500 characters. */
+  message: string;
+}
+
+/** The typed sign-in result of a status line, or null for any other line (or a malformed one). */
+export function parseClaudeSignInStatus(data: string): ClaudeSignInStatus | null {
+  if (!data.startsWith(CLAUDE_SIGN_IN_STATUS_PREFIX)) return null;
+  try {
+    const v = JSON.parse(data.slice(CLAUDE_SIGN_IN_STATUS_PREFIX.length)) as unknown;
+    if (typeof v !== "object" || v === null) return null;
+    const o = v as Record<string, unknown>;
+    if ((o.state !== "required" && o.state !== "error") || typeof o.message !== "string") return null;
+    return { state: o.state, message: o.message.slice(0, 500) };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The sentinel token the swap notice's writer and parser share. Kept separate
  * from the prefix so a parser can tolerate a missing space without repeating
  * the literal.
@@ -858,6 +914,50 @@ export const HARNESS_SWAP_STATUS_PREFIX = `${HARNESS_SWAP_STATUS_TOKEN} `;
  * only a value that is exactly the wrapper is hidden.
  */
 export const HARNESS_STACK_CONTINUATION_TAG = "harness-stack-continuation";
+
+/**
+ * Where an entry comes from, for UI badging and dedupe precedence:
+ *  - `user`    — the user's global config (`~/.claude`, harnessHome, …)
+ *  - `project` — the workdir's repo (`.claude/…`); wins over `user` on a name clash
+ *  - `plugin`  — contributed by an enabled plugin (namespaced `<plugin>:<name>`)
+ *  - `builtin` — baked into the harness binary; only ever fills a gap (a same-named
+ *    user/project/plugin entry always shadows it, matching the CLI)
+ */
+export type EntrySource = "user" | "project" | "plugin" | "builtin";
+
+/**
+ * A single slash-invokable entry surfaced to the new-task prompt autocomplete.
+ *
+ * `name` includes the leading `/` so the UI can drop it into the textarea
+ * verbatim. `source` lets the UI badge user-level vs project-level entries
+ * (project wins on duplicate names — same precedence the CLIs use at runtime).
+ */
+export interface AvailableCommand {
+  name: string;
+  description: string;
+  source: EntrySource;
+  kind: "command" | "skill";
+}
+
+/**
+ * A non-command extension the user can reference from the prompt: an MCP
+ * server, a skill, an installed plugin, or a custom agent (GitHub Copilot). Surfaced by the "Extensions" picker
+ * that sits above the prompt / message field (distinct from the `/` slash
+ * autocomplete, which only covers slash-invokable commands + skills).
+ *
+ * `insert` is the literal token dropped into the textarea at the caret:
+ *  - skills    → `/name`  (slash-invokable, same as the autocomplete)
+ *  - mcp / plugin / agent → `@name` (a mention nudging the agent to use it;
+ *    MCP servers, plugins and custom agents aren't slash-invokable, so the
+ *    mention is the lightest-weight way to point the agent at them).
+ */
+export interface AvailableExtension {
+  name: string;
+  insert: string;
+  description: string;
+  source: EntrySource;
+  kind: "mcp" | "skill" | "plugin" | "agent";
+}
 
 /** A user-global reusable prompt snippet — not tied to any task or project. */
 export interface SavedPrompt {
@@ -1577,15 +1677,21 @@ export interface HarnessStatus {
 }
 
 /**
- * Where a `HarnessQuota` snapshot's data came from:
- *  - "api"    — fetched live from the provider's (undocumented) usage endpoint.
- *  - "cache"  — read from an on-disk file the CLI itself maintains (e.g.
- *               `.claude.json`'s `cachedUsageUtilization`, a codex sessions
- *               JSONL's `rate_limits`), used when the live fetch is unavailable.
- *  - "scrape" — reconstructed from a browser/IDE session (e.g. Cursor's web
- *               cookie), the most fragile source.
+ * Where a `HarnessQuota` snapshot's data came from. Every source is the agent's
+ * own CLI or SDK, or a file that agent wrote itself; Agetor reads no login token
+ * and no browser or IDE cookie (`src/bun/usage-sources.test.ts`):
+ *  - "sdk"          — Claude Code's usage call, run by `agent-host usage` on the
+ *                     user's installed `claude`; or a `rate_limit_event` from a turn.
+ *  - "app-server"   — Codex's `account/rateLimits/read` on `codex app-server`.
+ *  - "api"          — the agent's own CLI answered on demand (Antigravity's
+ *                     `agy usage --json`).
+ *  - "cache"        — the usage cache Claude Code keeps in its own `.claude.json`
+ *                     (`cachedUsageUtilization`), with the time it wrote it.
+ *  - "session-file" — the last rate limits Codex saved in its own session files,
+ *                     with the event's own timestamp (`fetchedAtMs`), so an old
+ *                     one reads stale.
  */
-export type QuotaSource = "api" | "cache" | "scrape";
+export type QuotaSource = "sdk" | "app-server" | "api" | "cache" | "session-file";
 
 /**
  * Outcome of the most recent attempt to fetch a harness's quota:
@@ -1627,7 +1733,7 @@ export interface QuotaMeter {
  *
  * `meters` is intentionally dynamic: each provider returns a different set
  * (Claude may report session/weekly/Opus/Sonnet/routines/extra-credit;
- * Codex session/weekly/credits; Cursor plan/on-demand) and the UI renders
+ * Codex session/weekly/credits) and the UI renders
  * whatever's present rather than assuming a fixed list.
  */
 export interface HarnessQuota {
@@ -2262,6 +2368,38 @@ export interface TaskDelta {
   decorations: Record<string, TaskDecorations>;
 }
 
+/** The state of a message in a task's queue. `queued`: waits for the task's next turn. `sending`: handed to the agent, not read yet. `uncertain`: may not have been delivered ("May not have been delivered", with Send again and Dismiss). A delivered message leaves the queue. */
+export type QueuedInputViewState = "queued" | "sending" | "uncertain";
+
+/** Where a queued message came from: `turn` typed while a turn ran, `steer` sent into a running turn, `swap-hold` typed while an account switch ran, `launch` the task's first prompt, `behind-queue` waiting behind a queue that was already waiting. */
+export type QueuedInputViewSource = "launch" | "turn" | "swap-hold" | "behind-queue" | "steer";
+
+/** One message of a task's queue, as the UI shows it (`Task.queuedInputs`, `GET /tasks/:id/queue`). */
+export interface QueuedInputView {
+  id: string;
+  state: QueuedInputViewState;
+  source: QueuedInputViewSource;
+  /** What the user typed. */
+  text: string;
+  /** The message is agetor's own continuation, never typed by the user. */
+  hidden: boolean;
+  /** Position in the queue (lower is sent first). */
+  pos: number;
+  /** The run whose transcript already shows the message (a steer or a message typed during a turn), or null. */
+  echoedRunId: string | null;
+  createdAt: number;
+}
+
+/** `PUT /tasks/:id/queue` body: the waiting messages' ids in the order they should be sent. */
+export interface ReorderQueueRequest {
+  order: string[];
+}
+
+/** The answer of the queue routes: the task's queue after the change. */
+export interface QueueResponse {
+  queuedInputs: QueuedInputView[];
+}
+
 export interface Task {
   id: string;
   title: string;
@@ -2540,8 +2678,8 @@ export interface Task {
   /**
    * Number of pending interactions waiting on the user for this task —
    * `AskUserQuestion` / `ExitPlanMode` Claude built-ins, tool-call approval
-   * requests, and unstructured in-REPL tmux prompts
-   * (the "CLAUDE IS PAUSED ON A PROMPT" card). Computed in `tasks.list()` /
+   * requests, and the permission, plan, MCP link and sign-in
+   * cards of a Claude agent host. Computed in `tasks.list()` /
    * `tasks.get()` via `countPendingForTask` (interactions live in memory;
    * not persisted). Drives the kanban card's "Answer →" call-to-action.
    *
@@ -2743,6 +2881,10 @@ export interface Task {
    *  request by the server (never persisted, never patchable). Absent on payloads
    *  that don't join the subagents table. */
   runningSubagents?: number;
+  /** The task's message queue (`queued_inputs`): what the user typed that no turn has read yet, and what may not have been delivered, in
+   *  the order it will be sent. Derived per request from the database by the single-task routes and `GET /tasks/:id/queue`; absent on
+   *  a list row and on payloads that do not read the queue. */
+  queuedInputs?: QueuedInputView[];
   /**
    * Transient (in-memory on the server, decorated onto API responses — never
    * persisted): `Date.now()` when the turn-stall watchdog flagged this
@@ -2767,34 +2909,6 @@ export type WorktreeStaleReason = "orphaned" | "archived" | "inactive";
  *  `"inactive"` — 7 days. */
 export const WORKTREE_STALE_AFTER_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
-/** Grace delay after a Claude turn settles (or its last background agent
- *  finishes) before Agetor automatically hibernates the idle Claude tmux
- *  session (reclaiming the ~300–600 MB REPL + MCP node process tree). Only
- *  fires when a resumable `claudeSessionId` is persisted in SQLite and no
- *  subagents, tool shells, pending interactions, or attached terminals exist;
- *  the next follow-up transparently relaunches `claude --resume <sessionId>`. */
-export const POST_TURN_HIBERNATE_DELAY_MS = 30 * 1000; // 30 seconds
-
-/** How long a claude session must sit idle (no in-flight turn, no pending
- *  interaction, no session activity) before the fallback idle-session reaper
- *  kills its tmux session to reclaim the REPL's memory (covers sessions that
- *  survived a restart or were skipped while attached / running tool shells). */
-export const IDLE_SESSION_REAP_MS = 10 * 60 * 1000; // 10 minutes
-
-/** Maximum number of idle Claude REPL sessions kept warm in memory at once.
- *  Older idle sessions beyond this cap (once past `WARM_IDLE_MIN_AGE_MS`) are
- *  hibernated oldest-first so multi-task workflows don't accumulate gigabytes
- *  of idle Claude + MCP process trees. */
-export const MAX_WARM_IDLE_CLAUDE_SESSIONS = 3;
-
-/** Minimum idle time before an excess warm Claude REPL can be evicted by the
- *  `MAX_WARM_IDLE_CLAUDE_SESSIONS` LRU cap, so a freshly finished turn stays
- *  hot for an immediate follow-up. */
-export const WARM_IDLE_MIN_AGE_MS = 60 * 1000; // 1 minute
-
-/** Cadence of the orchestrator's idle-session reap sweep. */
-export const SESSION_REAP_SWEEP_MS = 2 * 60 * 1000; // 2 minutes
-
 /** Cadence of the background per-harness usage/quota poll sweep. */
 export const USAGE_POLL_SWEEP_MS = 10 * 60 * 1000; // 10 minutes
 
@@ -2812,10 +2926,16 @@ export const USAGE_CRIT_PERCENT = 90;
  *  `USAGE_PROVIDERS` registry in `src/bun/usage/poller.ts` is typed against
  *  this list, so the two can't drift). The webview uses it to decide whether
  *  a chip without a snapshot should say "enable the harness / refresh" vs
-  *  "usage tracking isn't supported for this kind yet" (gemini/grok).
+ *  "usage tracking isn't supported for this kind yet" (cursor, gemini, fx,
+ *  opencode: Cursor's meter was removed because it read a browser
+ *  cookie, and its tasks are unaffected).
+ *  Antigravity's provider reads only through the `agy` binary
+ *  (`agy usage --json`), never a Google endpoint
+ *  (`docs/architecture/harness-antigravity.md`, pinned by
+ *  `antigravity-no-usage-checks.test.ts`).
  *  Fork (MiguelRumbo): copilot is read with the fork's own provider
- *  (`copilot-usage.ts`); antigravity with upstream's `agy usage --json` reader. */
-export const USAGE_SUPPORTED_KINDS = ["claude-code", "codex", "cursor", "copilot", "antigravity"] as const satisfies readonly AgentKind[];
+ *  (`copilot-usage.ts`). */
+export const USAGE_SUPPORTED_KINDS = ["claude-code", "codex", "copilot", "antigravity"] as const satisfies readonly AgentKind[];
 
 /** Usage-supported kinds the background sweep (`pollAllUsage`) skips: their
  *  usage is read only on demand (a Refresh, the Harnesses panel opening, a
@@ -3136,6 +3256,9 @@ export type TaskDraft = {
   text: string;
   /** File/folder references currently attached in the composer. */
   references: TaskReference[];
+  /** Part of the text was put there with a button (a quote, a past message, a saved prompt), or the draft (references
+   *  included) was saved before this flag existed (migration 104), so the message is not sent as one the person typed (docs/architecture/agent-host.md, "Who typed a message"). Absent: all of it was typed. */
+  inserted?: true;
 };
 
 /**
@@ -3755,6 +3878,7 @@ export const DEFAULT_MODEL: Record<AgentKind, string> = {
   // per token/credit; the flagships stay one click away in the picker. The
   // driver reports which model `auto` actually used as a status line (D23).
   "copilot": "auto",
+  "rovo": "auto",
 };
 
 /**
@@ -3810,6 +3934,7 @@ export const DEFAULT_EFFORT: Record<AgentKind, string> = {
   // docs/plans/github-copilot-harness-grill.md). Explicit levels stay one
   // click away in the picker.
   "copilot": "auto",
+  "rovo": "auto",
 };
 
 /**
@@ -4528,8 +4653,8 @@ export function antigravityModelArg(
  * For claude-code, `Code` resolves to `auto` — claude's real
  * `--permission-mode auto` where the server-side AI classifier decides
  * per call. Agetor is non-invasive: it installs no PreToolUse hook and no
- * MCP server, so AskUserQuestion / ExitPlanMode / tool-permission prompts
- * all run natively in the tmux pane and are surfaced through the scraper.
+ * MCP server, so AskUserQuestion / ExitPlanMode / tool-permission requests
+ * reach the user as cards raised by the Claude agent host.
  * `bypass` is the explicit pure `--dangerously-skip-permissions` mode.
  */
 export const CODE_PLAN_MODE: Record<AgentKind, { code: string; plan: string }> = {
@@ -4573,6 +4698,8 @@ export const CODE_PLAN_MODE: Record<AgentKind, { code: string; plan: string }> =
   // Plan is Copilot's own `--mode plan`; approving the plan switches an
   // unbound task to Auto (D4, D5).
   "copilot": { code: "auto", plan: "plan" },
+  // No Plan option: Ask is the sole code mode.
+  "rovo": { code: "ask", plan: "plan" },
 };
 
 /**
@@ -4926,6 +5053,7 @@ export const MODEL_EFFORT_SUPPORT: Record<AgentKind, Record<string, string[]>> =
   opencode: {
     [OPENCODE_DEFAULT_MODEL]: [],
   },
+  rovo: { auto: [] },
   // GitHub Copilot's `--reasoning-effort` accepts none|minimal|low|medium|high|
   // xhigh|max (no `ultra`), and an unsupported level is reported and ignored
   // rather than failing the run (changelog 1.0.88). Per-model support is
@@ -5266,6 +5394,7 @@ const MODEL_MODE_DENY: Record<AgentKind, Record<string, string[]>> = {
   opencode: {},
   // All three Copilot modes (auto / plan / ask) are universally available.
   copilot: {},
+  rovo: {},
 };
 
 export function supportedModes(agent: AgentKind, model: string | null): AgentOption[] {
@@ -5671,6 +5800,11 @@ export const AGENT_OPTIONS: Record<AgentKind, AgentOptions> = {
     // "Model default" (`auto`) row omits --reasoning-effort.
     efforts: EFFORT_OPTIONS,
   },
+  rovo: {
+    models: [{ id: "auto", label: "CLI default", hint: "Use the model configured in Rovo CLI." }],
+    modes: [{ id: "ask", label: "Ask", hint: "Answer permission requests from Rovo CLI. Tools already allowed by your Rovo settings can run without a prompt." }],
+    efforts: [],
+  },
 };
 
 export type RunStatus =
@@ -5691,27 +5825,26 @@ export interface Run {
   endedAt: number | null;
   exitCode: number | null;
   /**
-   * Name of the tmux session that hosted this run's REPL (claude-code) or
-   * one-shot `codex exec` turn (codex). For claude it's the same value across
-   * every run for a task (one persistent session); for codex each turn spawns
-   * a fresh session that shares the per-task name. NULL for pre-migration
-   * legacy rows.
+   * Name of the tmux session an earlier build used to host this run's REPL
+   * (claude-code) or one-shot `codex exec` turn (codex). Only runs that earlier
+   * build started carry it (the boot hand-over to the legacy follower keys on
+   * it); NULL for every run started since, and for pre-migration legacy rows.
    */
   tmuxSession: string | null;
   /**
    * Claude Code's own per-session uuid (the basename of the JSONL file under
-   * `~/.claude/projects/<encoded-cwd>/<id>.jsonl`). Captured when the tmux
-   * driver discovers the JSONL after spawn. Used to drive `claude --resume`
-   * when the user keeps talking to a task whose original tmux session has
+   * `~/.claude/projects/<encoded-cwd>/<id>.jsonl`). Captured when the
+   * driver learns the session id after spawn. Used to drive `claude --resume`
+   * when the user keeps talking to a task whose original session has
    * been torn down. NULL for codex and legacy rows.
    */
   claudeSessionId: string | null;
   /**
    * Codex's own conversation/thread id (the `thread_id` from its `--json`
-   * stream's `thread.started` event). Captured when the codex tmux driver
-   * tails the run's JSONL log. Drives `codex exec resume <thread_id>` for
-   * follow-up turns and is the reattach key for a mid-turn codex run. NULL
-   * for claude-code and legacy rows.
+   * stream's `thread.started` event). Captured when the codex driver
+   * reads it from the run's output (and, after a restart, from the host's
+   * replayed log). Drives `codex exec resume <thread_id>` for follow-up
+   * turns. NULL for claude-code and legacy rows.
    */
   codexSessionId: string | null;
   /**
@@ -5747,7 +5880,7 @@ export interface Run {
   /**
    * OpenCode's own session id (`ses_…`) — DISCOVERED from the first
    * non-empty `sessionID` in the `run --format json` stream. Captured by the
-   * opencode-tmux driver and replayed as `-s <id>` on follow-up turns.
+   * OpenCode `run` driver (`opencode-run.ts`) and replayed as `-s <id>` on follow-up turns.
    * Optional like `antigravitySessionId`; NULL for every other agent kind.
    */
   opencodeSessionId?: string | null;
@@ -5755,11 +5888,13 @@ export interface Run {
    * GitHub Copilot CLI's session id — SELF-ISSUED by agetor (a uuid minted
    * for the first turn and passed as `--session-id`, which creates or resumes
    * the session), like gemini's, not discovered from an event. Captured by
-   * the copilot-tmux driver and persisted as `runs.copilot_session_id`; a
+   * the Copilot driver (`copilot-exec.ts`) and persisted as `runs.copilot_session_id`; a
    * follow-up turn resumes it only on the same harness id (a different
    * `COPILOT_HOME` can't see it). NULL for every other agent kind.
    */
   copilotSessionId?: string | null;
+  /** Rovo CLI session/new id, used for session/load on the next turn. */
+  rovoSessionId?: string | null;
   /**
    * How this run came to exist. `null`/undefined = user-initiated (Run
    * button, a follow-up message typed into the panel — every run before
@@ -5789,6 +5924,15 @@ export interface Run {
    * Optional/server-derived.
    */
   usage?: TaskUsageSummary | null;
+  /** The agent host process serving the run (docs/plans/agent-host-claude-sdk.md); null or absent: no host owns it. */
+  hostId?: string | null;
+  /** True while the run waits for the user's answer to a folder-trust card. */
+  awaitingTrust?: boolean;
+  /**
+   * Set only on a run an earlier build started that this core still follows from its process (it runs in a terminal
+   * session no host serves): the note the panel shows beside it. Gone once the run settles. Never stored.
+   */
+  legacyNote?: string;
 }
 
 /** One changed file in a task's git diff (worktree vs its pinned base). */
@@ -5988,14 +6132,42 @@ export interface GitHubComment {
 
 export interface GitHubPullLineComment extends GitHubComment {
   path: string;
-  line: number;
+  /** The (end) line the comment anchors to. Null for a file-level review
+   *  comment, which GitHub reports with `subject_type: "file"` and no line. */
+  line: number | null;
   side: "LEFT" | "RIGHT";
+  /** First line of a multi-line comment range, when the provider exposes one
+   *  (GitHub `start_line`, GitLab `position.line_range.start`, Bitbucket
+   *  `inline.start_to`/`start_from`). Null/undefined for a single-line
+   *  comment; the range is always `startLine`–`line` inclusive. */
+  startLine?: number | null;
+  /** The line the comment was originally left on. Differs from `line` once
+   *  the hunk has moved — the UI marks that comment outdated. */
+  originalLine?: number | null;
+  originalStartLine?: number | null;
+  /** True when GitHub no longer anchors the comment to the current diff (the
+   *  API nulls `line` while keeping `original_line`). */
+  outdated?: boolean;
+  /** `"line"` for an inline comment, `"file"` for a review comment attached
+   *  to the file itself. Absent on older payloads means `"line"`. */
+  subjectType?: "line" | "file";
+  /** The review comment this one replies to, when the provider exposes the
+   *  parent id (GitHub `in_reply_to_id`, Bitbucket `parent.id`). Replies are
+   *  rendered under their root comment. */
+  inReplyToId?: number | null;
 }
 
 export interface GitHubCommentsResult {
   repo: string;
   itemNumber: number;
   comments: GitHubComment[];
+  /** True when the provider's comment pagination stopped at its page cap, so
+   *  older comments are missing. */
+  truncated: boolean;
+  /** A later comments page could not be fetched; `comments` holds the pages
+   *  that did load. Null/absent when pagination completed (or a provider does
+   *  not paginate). Distinguishes a partial list from a truncated one. */
+  commentsError?: string | null;
 }
 
 /**
@@ -6004,9 +6176,10 @@ export interface GitHubCommentsResult {
  * task from an issue" entry point (dialog, New Task form paste-URL, CLI
  * `agetor add --issue`) to build both the launch prompt
  * (`buildIssueTaskPrompt`, `src/shared/issue-task.ts`) and the durable
- * snapshot file (`renderIssueThreadMarkdown`). `truncated` is set once the
- * fetch hit its page cap (5×100 comments) — the prompt and snapshot both
- * surface that instead of silently under-representing the thread.
+ * snapshot file (`renderIssueThreadMarkdown`). `truncated` is true once the
+ * fetch hit its page cap (5×100 comments) **or** a later page failed, so the
+ * prompt and snapshot surface an incomplete thread instead of silently
+ * under-representing it.
  * `refetchCommand` is a one-line `gh`/`glab` invocation the agent can run to
  * pull the live thread later (null when neither CLI is on PATH, or on
  * Bitbucket, which has no such CLI).
@@ -6017,10 +6190,11 @@ export interface GitHubIssueThreadResult {
   comments: GitHubComment[];
   truncated: boolean;
   refetchCommand: string | null;
-  /** Set when the item itself loaded but its comment thread couldn't be
-   *  fetched (e.g. GitLab answers 401 to anonymous `/notes` even on public
-   *  projects); `comments` is `[]` and `truncated` is `false` in that case.
-   *  Absent/null when comments were fetched (or skipped via
+  /** Set when the comment thread could not be fully fetched. With no comments
+   *  loaded (e.g. GitLab answers 401 to anonymous `/notes`) `comments` is `[]`
+   *  and the thread reads "not fetched"; with comments loaded (a later page
+   *  failed) they are still rendered and this marks the thread partial.
+   *  Absent/null when comments were fetched completely (or skipped via
    *  `includeComments: false`). */
   commentsError?: string | null;
 }
@@ -6031,6 +6205,11 @@ export interface GitHubPullReviewCommentsResult {
   repo: string;
   pullNumber: number;
   comments: GitHubPullLineComment[];
+  /** True when the provider's review-comment pagination stopped at its page
+   *  cap, so older inline comments are missing. */
+  truncated: boolean;
+  /** A later review-comment page failed and `comments` is partial. */
+  commentsError?: string | null;
 }
 
 /** A resolvable review-comment thread (from GraphQL). `rootCommentId` is the
@@ -6050,6 +6229,68 @@ export interface GitHubPullReviewThreadsResult {
   /** True when GitHub reported more than the first page of review threads, so
    *  the resolve controls only cover the first 100. */
   truncated: boolean;
+  /** GitHub's branch-protection-aware verdict (`APPROVED`,
+   *  `CHANGES_REQUESTED`, `REVIEW_REQUIRED`), or null when the PR has no
+   *  review decision / the caller is anonymous. */
+  reviewDecision?: string | null;
+}
+
+/** A submitted code review on a pull/merge request. GitHub fills this from
+ *  `GET /pulls/:n/reviews`; GitLab from the MR's approval state (each approver
+ *  becomes an APPROVED review); Bitbucket from the PR's participants (an
+ *  approved or changes-requested participant becomes a review, and requested
+ *  reviewers still awaiting a verdict stay out of the list but count toward
+ *  the summary). */
+export interface GitHubPullReview {
+  id: number;
+  author: GitHubUser | null;
+  /** Stable provider account id when the payload exposes one (GitHub user id,
+   *  GitLab user id, Bitbucket `account_id`/`uuid`). Used to keep two
+   *  accounts that share a nickname/display name apart when reviews are
+   *  collapsed per reviewer. */
+  authorId?: string | null;
+  /** Canonical value — one of `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`,
+   *  `PENDING`, `DISMISSED`. Unknown provider values pass through verbatim so
+   *  a future state still renders (as a neutral badge) instead of vanishing. */
+  state: string;
+  body: string;
+  submittedAt: string;
+  htmlUrl: string | null;
+}
+
+/** Overall verdict for a PR, normalized across providers. */
+export type GitHubPullReviewDecision =
+  | "approved"
+  | "changes_requested"
+  | "review_required"
+  | "commented"
+  | "none";
+
+export interface GitHubPullReviewSummary {
+  decision: GitHubPullReviewDecision;
+  /** Number of reviewers whose latest submitted verdict is APPROVED. */
+  approvals: number;
+  /** Number of reviewers whose latest submitted verdict is CHANGES_REQUESTED. */
+  changesRequested: number;
+  /** Number of reviewers whose latest submitted verdict is COMMENTED. */
+  commented: number;
+  /** Provider-required approval count when it exposes one (GitLab), else null. */
+  required: number | null;
+}
+
+export interface GitHubPullReviewsResult {
+  repo: string;
+  pullNumber: number;
+  reviews: GitHubPullReview[];
+  summary: GitHubPullReviewSummary;
+  /** True when GitHub still reported a next page after the fetch cap, so the
+   *  review list and summary describe only the first `GITHUB_COMMENTS_MAX_PAGES`
+   *  pages. */
+  truncated: boolean;
+  /** Set when the provider cannot expose review state (e.g. GitLab answers
+   *  404 for an approvals endpoint the instance does not support). This is
+   *  distinct from a verified empty review list. */
+  unavailable?: string | null;
 }
 
 export interface GitHubCheckRun {
@@ -6477,7 +6718,7 @@ export type RunEventStream =
  * What made a claude-code session start a turn agetor didn't send — the
  * trigger of an `origin: "continuation"` run (`startContinuationRun` in
  * `src/bun/orchestrator.ts`, adopted by `maybeAdoptContinuation` in
- * `src/bun/claude-tmux.ts`):
+ * `src/bun/claude-session-tailer.ts`):
  *   notification — a `<task-notification>` (background task finished);
  *   user         — a `user` line agetor didn't paste (typed in the attached
  *                  terminal);
@@ -6765,8 +7006,11 @@ export type GlobalEvent =
       /** Set when this settle is one half of a harness-stack failover: the old
        *  run is recorded `failed` so history is honest, but the task keeps
        *  running on the backup, so the generic failure toast must stay quiet.
+       *  `held`: the turn succeeded but an agent host still runs background work
+       *  for the task, so the card stays in Running and nothing may say it is
+       *  done; the end of the work posts the `succeeded` that counts.
        *  Optional/additive. */
-      reason?: "harness-swap" | "harness-exhausted";
+      reason?: "harness-swap" | "harness-exhausted" | "held";
       /** Set when `taskId` is a hidden pipeline STEP task — the id of its
        *  pipeline parent (board card). Consumers that scope toasts /
        *  notifications / TUI rows per parent read this instead of having to
@@ -6791,7 +7035,7 @@ export type GlobalEvent =
        *  than the generic "waiting on you" used for permission prompts.
        *  Unset for transitions whose reason is fully implied by the
        *  (prev, column) pair (e.g. plain success → review). */
-      reason?: "api-error" | "approval" | "session-died" | "unknown-command" | "pipeline" | "harness-exhausted" | "harness-swap-failed";
+      reason?: "api-error" | "approval" | "session-died" | "pipeline" | "harness-exhausted" | "harness-swap-failed";
       /** Pipeline parent id when `taskId` is a hidden step task — see the
        *  `run-status` member. Optional/additive. */
       pipelineParentId?: string;
@@ -6963,10 +7207,10 @@ export type GlobalEvent =
       /**
        * A message `sendInput` had already answered `pending: true` for (it
        * outlived `SPAWN_RESPONSE_BUDGET_MS`) turned out not to be delivered —
-       * the late worktree restore / teardown wait / spawn failed, or a claude
-       * modal-guard withheld the paste. `savedToBacklog` says the text is
-       * safe in the task's message tray (it always is when the orchestrator
-       * emits this: the late path re-stashes before announcing). Live-only,
+       * the late worktree restore / teardown wait / host start failed.
+       * `savedToBacklog` says the text is safe in the task's message tray
+       * (`false` when the task was deleted or archived underneath the send,
+       * so nothing was stashed). Live-only,
        * like `files-sent`: the HTTP response that carried `pending` is long
        * gone, so this is the only way the sender learns the outcome, and the
        * UI turns it into a warning toast. Not gated on the task being the open
@@ -7121,7 +7365,6 @@ export interface RemoteAccessStatus extends RemoteAccessSwitch {
   bindWarning: string | null;
   /** The Mac's name as phones show it. */
   macName: string;
-  attachedTerminals: Array<{ taskId: string; deviceId: string; deviceName: string; since: number }>;
   auditHead: { seq: number; hash: string } | null;
 }
 
@@ -7134,6 +7377,15 @@ export const REMOTE_ACCESS_PREF_KEY = "remoteAccess";
  *  `webview:<action>`; both sides validate against this list. */
 export const APP_MENU_ACTIONS = ["settings", "pipelines", "worktrees", "git", "import-sessions"] as const;
 export type AppMenuAction = (typeof APP_MENU_ACTIONS)[number];
+
+/**
+ * What a quit does about the agents that are running (docs/plans/agent-host-claude-sdk.md T62, §7.2): "keep" closes
+ * this core's connections to the agent hosts and leaves the agents working (an earlier build's terminal sessions are
+ * kept too); "stop" is "Stop all and quit": every host of this data folder is told to stop, the runs are cancelled and
+ * the old sessions are ended. `POST /app/force-quit` carries it as `tasks`; `agetor daemon stop --stop-tasks` is "stop".
+ */
+export type QuitTasksChoice = "keep" | "stop";
+export const QUIT_TASKS_CHOICES: readonly QuitTasksChoice[] = ["keep", "stop"];
 
 /**
  * App-level events the webview subscribes to over `GET /app/events`. Used
@@ -7172,23 +7424,16 @@ export type AppMenuAction = (typeof APP_MENU_ACTIONS)[number];
  *                  already sanitized/length-capped and never carries a
  *                  credential (docs/plans/clone-repository-all-providers.md
  *                  Addendum A).
+ *   claude_ext_changed — something the Claude extensions manager shows
+ *                  changed for an account, or for one task's session when
+ *                  `taskId` is set, or a job it started ended. Webview reads
+ *                  `GET /claude-ext/overview` and the open tab again.
  *   background_changed — the "Keep Agetor running in the background" state
  *                  or the remote-access preview switch changed (a Settings
  *                  toggle, the native Remote Access… box, a CLI call). The
  *                  Settings section re-renders from `status`.
  */
 export type AppEvent =
-  | {
-      /** A phone attached to (or detached from) a task's tmux session (docs/specs/remote-readiness-spec.md "Terminal"). The run panel shows "Phone attached to <task>" with a Detach button while one is attached. */
-      type: "phone_terminal";
-      taskId: string;
-      deviceId: string;
-      /** The cleaned device name, at most 40 characters. */
-      deviceName: string;
-      attached: boolean;
-      since: number;
-      ts: number;
-    }
   | {
       /** A remote action a phone took, for the Mac's toast ("Plan approved from Ana's iPhone") and the Settings activity refresh. */
       type: "remote_action";
@@ -7276,6 +7521,11 @@ export type AppEvent =
       receivedBytes: number;
       totalBytes: number;
       error?: DictationErrorCode;
+    }
+  | {
+      type: "claude_ext_changed";
+      harnessId: string;
+      taskId?: string;
     };
 
 /**
@@ -7865,13 +8115,9 @@ export interface UsageReport {
   items?: RunUsage[];
 }
 /**
- * Body of `POST /tmux-prompts/:id/answer`: EXACTLY one member, which the type
- * enforces (the others are `never`) and the route re-checks for untyped
- * callers. `enter` only on an `answerKind: "enter"` card, `code` only on an
- * `answerKind: "code"` card (one line, at most 512 characters).
+ * Body of `POST /tmux-prompts/:id/answer` (the route keeps its name): EXACTLY one member, which the type enforces (the
+ * other is `never`) and the route re-checks for untyped callers.
  */
 export type TmuxPromptAnswerBody =
-  | { key: string; reject?: never; enter?: never; code?: never }
-  | { reject: true; key?: never; enter?: never; code?: never }
-  | { enter: true; key?: never; reject?: never; code?: never }
-  | { code: string; key?: never; reject?: never; enter?: never };
+  | { key: string; reject?: never }
+  | { reject: true; key?: never };

@@ -2121,7 +2121,7 @@ test("086 on the real schema: cursor Fable 5.2/5.1 variants fold to a base id th
        ('lastModel:fx', 'claude-fable-5-2-high', 7)`,
   );
 
-  expect(migrate(db, migrations)).toEqual(["086_normalize_cursor_fable_5_2", "087_harness_stacks_fix_round", "088_harness_orphaned_copies", "089_harness_mirror_sources", "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_run_usage", "101_retain_run_usage"]);
+  expect(migrate(db, migrations)).toEqual(["086_normalize_cursor_fable_5_2", "087_harness_stacks_fix_round", "088_harness_orphaned_copies", "089_harness_mirror_sources", "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_agent_host", "101_queued_inputs", "102_trusted_repositories", "103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
 
   type TaskRow = {
     id: string;
@@ -2284,7 +2284,7 @@ test("082 adds opencode_stopped_children (no foreign key) and the partial OpenCo
     INSERT INTO subagents (id, task_id, parent_kind, source_path, status, started_at, ended_at)
       VALUES ('opencode-ses_1', 't1', 'opencode_subagent', 'opencode-session:ses_1', 'orphaned', 1, 2);
   `);
-  expect(migrate(db, migrations)).toEqual(["082_opencode_child_bookkeeping", "083_opencode_watch_tombstones", "084_harness_stacks", "085_harness_stack_members_no_harness_fk", "086_normalize_cursor_fable_5_2", "087_harness_stacks_fix_round", "088_harness_orphaned_copies", "089_harness_mirror_sources", "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_run_usage", "101_retain_run_usage"]);
+  expect(migrate(db, migrations)).toEqual(["082_opencode_child_bookkeeping", "083_opencode_watch_tombstones", "084_harness_stacks", "085_harness_stack_members_no_harness_fk", "086_normalize_cursor_fable_5_2", "087_harness_stacks_fix_round", "088_harness_orphaned_copies", "089_harness_mirror_sources", "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_agent_host", "101_queued_inputs", "102_trusted_repositories", "103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
   expect(columnNames(db, "opencode_stopped_children")).toEqual(["child_session_id", "task_id", "stopped_at"]);
   expect(db.query<unknown, []>(`PRAGMA foreign_key_list(opencode_stopped_children)`).all()).toEqual([]);
   // A note for a task id that doesn't exist (or no longer does) is accepted.
@@ -2328,7 +2328,7 @@ test("091 (task repositories) follows 090 (harness mirror backup folder) and pre
 test("095-097 (Companion) follow 094 (antigravity efforts), keep their branch ids 094-096 as aliases, and a DB that ran the old ids only gets 094 and 098", () => {
   const ids = migrations.map((m) => m.id);
   const at = ids.indexOf("094_normalize_antigravity_efforts");
-  expect(ids.slice(at - 1)).toEqual(["093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_run_usage", "101_retain_run_usage"]);
+  expect(ids.slice(at - 1)).toEqual(["093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_agent_host", "101_queued_inputs", "102_trusted_repositories", "103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
   const companion = migrations.slice(at + 1, at + 4);
   expect(companion.map((m) => m.aliases)).toEqual([["094_remote_devices"], ["095_remote_audit"], ["096_remote_idempotency"]]);
   // 098 (Antigravity ACP) was authored as 095 on its own branch.
@@ -2343,7 +2343,7 @@ test("095-097 (Companion) follow 094 (antigravity efforts), keep their branch id
   const renamed = companion.map((m) => ({ id: m.aliases![0]!, sql: m.sql }));
   expect(migrate(db, renamed)).toEqual(["094_remote_devices", "095_remote_audit", "096_remote_idempotency"]);
   // The merged list runs main's 094 (and the later 098) and never re-creates the Companion tables.
-  expect(migrate(db, migrations)).toEqual(["094_normalize_antigravity_efforts", "098_antigravity_acp", "099_pipeline_helpers", "100_run_usage", "101_retain_run_usage"]);
+  expect(migrate(db, migrations)).toEqual(["094_normalize_antigravity_efforts", "098_antigravity_acp", "099_pipeline_helpers", "100_agent_host", "101_queued_inputs", "102_trusted_repositories", "103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
   expect(migrate(db, migrations)).toEqual([]);
   db.close();
 });
@@ -2367,7 +2367,7 @@ test("083 adds opencode_watch_tombstones (no foreign key, session id primary key
   const db = new Database(":memory:");
   migrateThrough(db, "082_opencode_child_bookkeeping");
   db.exec(`INSERT INTO tasks (id, title, prompt, "column", agent, workdir, created_at, updated_at) VALUES ('t1', 't', 'p', 'backlog', 'opencode', '/w', 1, 1)`);
-  expect(migrate(db, migrations)).toEqual(["083_opencode_watch_tombstones", "084_harness_stacks", "085_harness_stack_members_no_harness_fk", "086_normalize_cursor_fable_5_2", "087_harness_stacks_fix_round", "088_harness_orphaned_copies", "089_harness_mirror_sources", "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_run_usage", "101_retain_run_usage"]);
+  expect(migrate(db, migrations)).toEqual(["083_opencode_watch_tombstones", "084_harness_stacks", "085_harness_stack_members_no_harness_fk", "086_normalize_cursor_fable_5_2", "087_harness_stacks_fix_round", "088_harness_orphaned_copies", "089_harness_mirror_sources", "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_agent_host", "101_queued_inputs", "102_trusted_repositories", "103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
   expect(columnNames(db, "opencode_watch_tombstones")).toEqual(["session_id", "harness_id", "task_id", "expires_at"]);
   expect(db.query<unknown, []>(`PRAGMA foreign_key_list(opencode_watch_tombstones)`).all()).toEqual([]);
   // A tombstone outlives its task: a task id that doesn't exist is accepted.
@@ -2439,12 +2439,20 @@ test("078-080 on a 077-era DB keep every harnesses row and column, seed a disabl
     "097_remote_idempotency",
     "098_antigravity_acp",
     "099_pipeline_helpers",
-    "100_run_usage",
-    "101_retain_run_usage",
+    "100_agent_host",
+    "101_queued_inputs",
+    "102_trusted_repositories",
+    "103_trusted_repositories_not_imported",
+    "104_message_authorship",
+    "105_rovo_harness",
+    "106_claude_ext",
+    "107_claude_mcp_approvals_by_definition",
+    "900_run_usage",
+    "901_retain_run_usage",
   ]);
   expect(db.query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'cursor_asks'`).get()).toBeTruthy();
 
-  const after = db.query<Record<string, unknown>, []>(`SELECT * FROM harnesses WHERE id != 'opencode' ORDER BY id`).all();
+  const after = db.query<Record<string, unknown>, []>(`SELECT * FROM harnesses WHERE id NOT IN ('opencode', 'rovo') ORDER BY id`).all();
   // 098 (a later migration) switches the built-in Antigravity row off on an
   // install with no Antigravity task or run; every other column is unchanged.
   expect(after).toEqual(
@@ -2479,7 +2487,7 @@ test("078 self-heal re-seeds a deleted built-in with its own enabled default", (
     db.query<{ id: string; enabled: number }, []>(`SELECT id, enabled FROM harnesses WHERE is_builtin = 1`).all().map((r) => [r.id, r.enabled]),
   );
   expect(enabled).toEqual({
-    "claude-code": 1, codex: 0, cursor: 0, gemini: 0, fx: 0, antigravity: 0, opencode: 0, copilot: 1,
+    "claude-code": 1, codex: 0, cursor: 0, gemini: 0, fx: 0, antigravity: 0, opencode: 0, copilot: 1, rovo: 0,
   });
   db.close();
 });
@@ -2541,7 +2549,7 @@ test("085 rebuilds harness_stack_members without the harnesses FK, keeping rows,
     INSERT INTO harness_stacks (id, label, kind, created_at, updated_at) VALUES ('s1', 'Claude', 'claude-code', 1, 1);
     INSERT INTO harness_stack_members (stack_id, harness_id, position) VALUES ('s1', 'claude-code', 0), ('s1', 'cc-b', 1);
   `);
-  expect(migrate(db, migrations)).toEqual(["085_harness_stack_members_no_harness_fk", "086_normalize_cursor_fable_5_2", "087_harness_stacks_fix_round", "088_harness_orphaned_copies", "089_harness_mirror_sources", "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_run_usage", "101_retain_run_usage"]);
+  expect(migrate(db, migrations)).toEqual(["085_harness_stack_members_no_harness_fk", "086_normalize_cursor_fable_5_2", "087_harness_stacks_fix_round", "088_harness_orphaned_copies", "089_harness_mirror_sources", "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_agent_host", "101_queued_inputs", "102_trusted_repositories", "103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
   expect(columnNames(db, "harness_stack_members")).toEqual(["stack_id", "harness_id", "position"]);
   const fks = db.query<{ table: string; on_delete: string }, []>(`PRAGMA foreign_key_list(harness_stack_members)`).all();
   expect(fks.map((f) => [f.table, f.on_delete])).toEqual([["harness_stacks", "CASCADE"]]);
@@ -2601,7 +2609,7 @@ test("087 keeps cooldown rows as whole-account (model ''), keys by (harness, mod
   migrateThrough(db, "086_normalize_cursor_fable_5_2");
   db.exec(`INSERT INTO harness_limit_state (harness_id, reason, source, message, exhausted_until_ms, updated_at)
            VALUES ('cc-a', 'quota', 'claude-pane', 'usage limit', 9000, 100)`);
-  expect(migrate(db, migrations)).toEqual(["087_harness_stacks_fix_round", "088_harness_orphaned_copies", "089_harness_mirror_sources", "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_run_usage", "101_retain_run_usage"]);
+  expect(migrate(db, migrations)).toEqual(["087_harness_stacks_fix_round", "088_harness_orphaned_copies", "089_harness_mirror_sources", "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_agent_host", "101_queued_inputs", "102_trusted_repositories", "103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
   expect(columnNames(db, "harness_limit_state")).toEqual(
     ["harness_id", "model", "reason", "source", "message", "exhausted_until_ms", "updated_at"],
   );
@@ -2641,7 +2649,7 @@ test("087 N-1: several real cooldown rows survive byte-for-byte as whole-account
       [id, reason, source, message, until, at],
     );
   }
-  expect(migrate(db, migrations)).toEqual(["087_harness_stacks_fix_round", "088_harness_orphaned_copies", "089_harness_mirror_sources", "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_run_usage", "101_retain_run_usage"]);
+  expect(migrate(db, migrations)).toEqual(["087_harness_stacks_fix_round", "088_harness_orphaned_copies", "089_harness_mirror_sources", "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_agent_host", "101_queued_inputs", "102_trusted_repositories", "103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
   const rows = db.query(`SELECT * FROM harness_limit_state ORDER BY harness_id`).all();
   expect(rows).toEqual(
     seeded.map(([harness_id, reason, source, message, exhausted_until_ms, updated_at]) => ({
@@ -2687,7 +2695,7 @@ test("088 adds harness_orphaned_copies (no foreign key, (harness, column, path) 
      VALUES ('t1', 'cc-b', 'claude_session_id', 's-new', '["/r/projects/e/s-old.jsonl","/r/projects/e/s-new.jsonl"]', 5)`,
   );
   const before = db.query(`SELECT * FROM harness_session_handoffs`).all();
-  expect(migrate(db, migrations)).toEqual(["088_harness_orphaned_copies", "089_harness_mirror_sources", "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_run_usage", "101_retain_run_usage"]);
+  expect(migrate(db, migrations)).toEqual(["088_harness_orphaned_copies", "089_harness_mirror_sources", "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_agent_host", "101_queued_inputs", "102_trusted_repositories", "103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
   expect(db.query(`SELECT * FROM harness_session_handoffs`).all()).toEqual(before);
   expect(columnNames(db, "harness_orphaned_copies")).toEqual(["harness_id", "column_name", "session_id", "path", "created_at"]);
   expect(db.query<{ name: string }, []>(`PRAGMA foreign_key_list(harness_orphaned_copies)`).all()).toEqual([]);
@@ -2705,7 +2713,7 @@ test("088 adds harness_orphaned_copies (no foreign key, (harness, column, path) 
 test("089 adds harness_mirror_sources (one row per backup account, no foreign key) on an 088 DB", () => {
   const db = new Database(":memory:");
   migrateThrough(db, "088_harness_orphaned_copies");
-  expect(migrate(db, migrations)).toEqual(["089_harness_mirror_sources", "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_run_usage", "101_retain_run_usage"]);
+  expect(migrate(db, migrations)).toEqual(["089_harness_mirror_sources", "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_agent_host", "101_queued_inputs", "102_trusted_repositories", "103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
   expect(columnNames(db, "harness_mirror_sources")).toEqual([
     "harness_id", "primary_id", "primary_root", "primary_config", "updated_at", "backup_root", "backup_config",
   ]);
@@ -2720,7 +2728,7 @@ test("090 adds the backup's own folder and fingerprint to harness_mirror_sources
   const db = new Database(":memory:");
   migrateThrough(db, "089_harness_mirror_sources");
   db.run(`INSERT INTO harness_mirror_sources VALUES ('backup', 'primary', '/a', '{"home":null,"env":{}}', 7)`);
-  expect(migrate(db, migrations)).toEqual(["090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_run_usage", "101_retain_run_usage"]);
+  expect(migrate(db, migrations)).toEqual(["090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs", "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency", "098_antigravity_acp", "099_pipeline_helpers", "100_agent_host", "101_queued_inputs", "102_trusted_repositories", "103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
   expect(columnNames(db, "harness_mirror_sources")).toEqual([
     "harness_id", "primary_id", "primary_root", "primary_config", "updated_at", "backup_root", "backup_config",
   ]);
@@ -3112,7 +3120,7 @@ test("098_antigravity_acp clears non-Gemini models and `auto` on antigravity-kin
       ('lastMode:cursor', 'auto', 42);
   `);
 
-  expect(migrate(db, migrations)).toEqual(["098_antigravity_acp", "099_pipeline_helpers", "100_run_usage", "101_retain_run_usage"]);
+  expect(migrate(db, migrations)).toEqual(["098_antigravity_acp", "099_pipeline_helpers", "100_agent_host", "101_queued_inputs", "102_trusted_repositories", "103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
 
   const tasks = db
     .query<{ id: string; mode: string | null; model: string | null; effort: string | null; updated_at: number }, []>(
@@ -3216,4 +3224,319 @@ test("098_antigravity_acp: a new install (no Antigravity task, run or extra acco
   migrate(ran, migrations);
   expect(ran.query<{ enabled: number }, []>(`SELECT enabled FROM harnesses WHERE id = 'antigravity'`).get()!.enabled).toBe(1);
   ran.close();
+});
+
+// ---- 100-102: the agent host (docs/plans/agent-host-claude-sdk.md, 3.7) ----
+
+/** A populated 099 database: Claude tasks (single and multi-repository, one on
+ *  an extra Claude account, one with a repositories value that is not JSON),
+ *  a Codex-only task, a Claude task that never ran, a task that ran Codex and
+ *  then Claude, and Cursor usage rows next to the other harnesses' rows. */
+function seedPre100(db: Database): void {
+  const multi = (...paths: string[]) => JSON.stringify(paths.map((p) => ({ path: p, name: path.basename(p) })));
+  db.exec(`
+    INSERT INTO harnesses (id, kind, label, is_builtin, created_at, updated_at) VALUES
+      ('claude-2', 'claude-code', 'Claude two', 0, 1, 1),
+      ('cursor-2', 'cursor', 'Cursor two', 0, 1, 1);
+    INSERT INTO harness_usage (harness_id, snapshot_json, updated_at) VALUES
+      ('cursor', '{"harnessId":"cursor"}', 5),
+      ('cursor-2', '{"harnessId":"cursor-2"}', 5),
+      ('codex', '{"harnessId":"codex"}', 5),
+      ('claude-code', '{"harnessId":"claude-code"}', 5),
+      ('claude-2', '{"harnessId":"claude-2"}', 5);
+  `);
+  const task = db.prepare(
+    `INSERT INTO tasks (id, title, prompt, "column", agent, workdir, repositories, created_at, updated_at)
+     VALUES (?, 't', 'p', 'review', ?, ?, ?, 1, 1)`,
+  );
+  const run = db.prepare(`INSERT INTO runs (id, task_id, agent, status, started_at) VALUES (?, ?, ?, 'succeeded', ?)`);
+  task.run("single", "claude-code", "/repos/single", "[]");
+  run.run("r-single", "single", "claude-code", 10);
+  task.run("multi", "claude-code", "/data/worktrees/multi", multi("/repos/m1", "/repos/m2"));
+  run.run("r-multi", "multi", "claude-code", 10);
+  task.run("acct", "claude-2", "/repos/acct", "[]");
+  run.run("r-acct", "acct", "claude-2", 10);
+  task.run("codex", "codex", "/repos/codex", multi("/repos/codex-b"));
+  run.run("r-codex", "codex", "codex", 10);
+  task.run("cursor", "cursor", "/repos/cursor", "[]");
+  run.run("r-cursor", "cursor", "cursor", 10);
+  task.run("never", "claude-code", "/repos/never", multi("/repos/never-b"));
+  task.run("switched", "claude-code", "/repos/switched", "[]");
+  run.run("r-sw-1", "switched", "codex", 10);
+  run.run("r-sw-2", "switched", "claude-code", 20);
+  task.run("junk", "claude-code", "/repos/junk", "not json");
+  run.run("r-junk", "junk", "claude-code", 10);
+  task.run("shared", "claude-code", "/repos/single", "[]");
+  run.run("r-shared", "shared", "claude-code", 10);
+}
+
+test("100-102 upgrade a populated 099 database: host columns, Cursor usage cleared, trusted list filled from Claude tasks only", () => {
+  const db = new Database(":memory:");
+  migrateThrough(db, "099_pipeline_helpers");
+  seedPre100(db);
+
+  expect(migrate(db, migrations)).toEqual(["100_agent_host", "101_queued_inputs", "102_trusted_repositories", "103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
+
+  // 100: both columns exist, every older run is host-less and not waiting for trust.
+  const run = db.query<{ host_id: string | null; awaiting_trust: number }, []>(`SELECT host_id, awaiting_trust FROM runs WHERE id = 'r-single'`).get()!;
+  expect(run).toEqual({ host_id: null, awaiting_trust: 0 });
+  expect(db.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM runs WHERE host_id IS NOT NULL OR awaiting_trust != 0`).get()!.n).toBe(0);
+  // Cursor harness rows (built-in and extra account) lose their usage snapshot; the others keep theirs.
+  expect(db.query<{ harness_id: string }, []>(`SELECT harness_id FROM harness_usage ORDER BY harness_id`).all().map((r) => r.harness_id))
+    .toEqual(["claude-2", "claude-code", "codex"]);
+
+  // 102: workdir and every repositories[].path of each task with a Claude run, as stored.
+  const trusted = db
+    .query<{ path: string; source: string; created_at: number }, []>(`SELECT path, source, created_at FROM trusted_repositories ORDER BY path`)
+    .all();
+  expect(trusted.map((r) => r.path)).toEqual([
+    "/data/worktrees/multi", // a multi-repository task's workspace root is stored as given
+    "/repos/acct",
+    "/repos/junk", // a repositories value that is not JSON adds nothing but must not fail the run
+    "/repos/m1",
+    "/repos/m2",
+    "/repos/single", // two tasks, one row
+    "/repos/switched",
+  ]);
+  expect(new Set(trusted.map((r) => r.source))).toEqual(new Set(["migration"]));
+  expect(trusted.every((r) => r.created_at > 1_000_000_000_000)).toBe(true);
+  // Codex-only, Cursor-only and never-ran Claude tasks contribute nothing.
+  for (const p of ["/repos/codex", "/repos/codex-b", "/repos/cursor", "/repos/never", "/repos/never-b"]) {
+    expect(trusted.some((r) => r.path === p)).toBe(false);
+  }
+
+  // Re-running is a no-op: nothing pending, and the backfill's INSERT OR IGNORE adds no row.
+  expect(migrate(db, migrations)).toEqual([]);
+  const m102 = migrations.find((m) => m.id === "102_trusted_repositories")!;
+  const insert = splitSqlStatements(m102.sql).filter((s) => /^\s*INSERT/i.test(s));
+  expect(insert.length).toBe(1);
+  db.run(insert[0]!);
+  expect(db.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM trusted_repositories`).get()!.n).toBe(7);
+  db.close();
+});
+
+test("103: a session imported from outside Agetor is not trusted by migration 102; one Agetor launched (or that also has its own run) stays", () => {
+  const db = new Database(":memory:");
+  migrateThrough(db, "099_pipeline_helpers");
+  const task = db.prepare(`INSERT INTO tasks (id, title, prompt, "column", agent, workdir, repositories, created_at, updated_at) VALUES (?, 't', 'p', 'review', 'claude-code', ?, ?, 1, 1)`);
+  const run = db.prepare(`INSERT INTO runs (id, task_id, agent, status, started_at, origin) VALUES (?, ?, 'claude-code', 'succeeded', 10, ?)`);
+  const repos = (...paths: string[]) => JSON.stringify(paths.map((p) => ({ path: p, name: p })));
+  task.run("launched", "/repos/launched", "[]");
+  run.run("r-launched", "launched", null);
+  task.run("imported", "/repos/imported", repos("/repos/imported-b"));
+  run.run("r-imported", "imported", "imported"); // the import's seed run only
+  task.run("resumed", "/repos/resumed", "[]");
+  run.run("r-resumed-seed", "resumed", "imported");
+  run.run("r-resumed-own", "resumed", null); // Agetor launched Claude there afterwards
+  task.run("overlap", "/repos/launched", "[]"); // an imported task in a folder Agetor also launched Claude in
+  run.run("r-overlap", "overlap", "imported");
+  // Applying 100-102 only (as an upgrading database would have), then everything after.
+  expect(migrate(db, migrations.filter((m) => m.id <= "102_trusted_repositories"))).toEqual(["100_agent_host", "101_queued_inputs", "102_trusted_repositories"]);
+  db.run(`INSERT INTO trusted_repositories (path, source, created_at) VALUES ('/repos/by-card', 'card', 1), ('/repos/ran-here', 'ran-here', 1)`);
+  const before = db.query<{ path: string }, []>(`SELECT path FROM trusted_repositories ORDER BY path`).all().map((r) => r.path);
+  expect(before).toContain("/repos/imported"); // the old 102 trusted it
+  expect(migrate(db, migrations)).toEqual(["103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
+  expect(db.query<{ path: string }, []>(`SELECT path FROM trusted_repositories ORDER BY path`).all().map((r) => r.path)).toEqual([
+    "/repos/by-card",
+    "/repos/launched",
+    "/repos/ran-here",
+    "/repos/resumed",
+  ]);
+  db.close();
+});
+
+test("102 on an empty database and on a fresh install fills nothing and does not fail", () => {
+  const fresh = new Database(":memory:");
+  migrate(fresh, migrations);
+  expect(fresh.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM trusted_repositories`).get()!.n).toBe(0);
+  expect(fresh.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM queued_inputs`).get()!.n).toBe(0);
+  fresh.close();
+  // An old (086) database upgrades in one pass through 102.
+  const old = new Database(":memory:");
+  migrateThrough(old, "086_normalize_cursor_fable_5_2");
+  expect(migrate(old, migrations).slice(-10)).toEqual(["100_agent_host", "101_queued_inputs", "102_trusted_repositories", "103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
+  old.close();
+});
+
+test("101 queued_inputs: the state and source checks, the indexes, and the cascade with the task", () => {
+  const db = new Database(":memory:");
+  migrate(db, migrations);
+  db.exec(`PRAGMA foreign_keys = ON`);
+  db.exec(`INSERT INTO tasks (id, title, prompt, "column", agent, workdir, created_at, updated_at) VALUES ('t1', 't', 'p', 'ready', 'claude-code', '/w', 1, 1)`);
+  const ins = (id: string, state: string, source: string, taskId = "t1") =>
+    db.run(
+      `INSERT INTO queued_inputs (id, task_id, pos, state, source, raw, expanded, created_at) VALUES (?, ?, 0, ?, ?, 'r', 'e', 1)`,
+      [id, taskId, state, source],
+    );
+  for (const state of ["queued", "sending", "delivered", "uncertain"]) ins(`s-${state}`, state, "turn");
+  for (const source of ["launch", "turn", "swap-hold", "behind-queue", "steer"]) ins(`o-${source}`, "queued", source);
+  expect(() => ins("bad-state", "done", "turn")).toThrow();
+  expect(() => ins("bad-source", "queued", "api")).toThrow();
+  expect(() => ins("orphan", "queued", "turn", "no-such-task")).toThrow();
+  const defaults = db.query<{ hidden: number; attempts: number; echoed_run_id: string | null; delivered_run_id: string | null }, []>(
+    `SELECT hidden, attempts, echoed_run_id, delivered_run_id FROM queued_inputs WHERE id = 's-queued'`,
+  ).get()!;
+  expect(defaults).toEqual({ hidden: 0, attempts: 0, echoed_run_id: null, delivered_run_id: null });
+  const indexes = db.query<{ name: string }, []>(`SELECT name FROM pragma_index_list('queued_inputs')`).all().map((r) => r.name);
+  expect(indexes).toContain("idx_queued_inputs_task_pos");
+  expect(indexes).toContain("idx_queued_inputs_state");
+  // A task-scoped, position-ordered read is served by the (task_id, pos) index.
+  const plan = db.query<{ detail: string }, []>(`EXPLAIN QUERY PLAN SELECT * FROM queued_inputs WHERE task_id = 't1' ORDER BY pos`).all().map((r) => r.detail).join(" | ");
+  expect(plan).toContain("idx_queued_inputs_task_pos");
+  db.run(`DELETE FROM tasks WHERE id = 't1'`);
+  expect(db.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM queued_inputs`).get()!.n).toBe(0);
+  db.close();
+});
+
+test("104: every message and prompt already stored counts as not typed by the person", () => {
+  const db = new Database(":memory:");
+  const before = migrations.filter((m) => m.id < "104");
+  migrate(db, before);
+  db.run(`INSERT INTO tasks (id, title, prompt, "column", agent, workdir, created_at, updated_at) VALUES ('t1', 'T', 'P', 'backlog', 'claude-code', '/w', 1, 1)`);
+  db.run(`INSERT INTO queued_inputs (id, task_id, harness_id, pos, state, source, raw, expanded, hidden, attempts, created_at) VALUES ('q1', 't1', 'claude-code', 1, 'queued', 'turn', 'hi', 'hi', 0, 0, 1)`);
+  expect(migrate(db, migrations.filter((m) => m.id <= "104_message_authorship"))).toEqual(["104_message_authorship"]);
+  expect(db.query(`SELECT prompt_typed FROM tasks WHERE id = 't1'`).get()).toEqual({ prompt_typed: 0 });
+  expect(db.query(`SELECT typed FROM queued_inputs WHERE id = 'q1'`).get()).toEqual({ typed: 0 });
+  db.close();
+});
+
+test("104 marks every draft with text or references saved before the inserted flag as inserted, and keeps them", () => {
+  const db = new Database(":memory:");
+  migrateThrough(db, "103_trusted_repositories_not_imported");
+  const insert = db.prepare(`INSERT INTO tasks (id, title, prompt, "column", agent, workdir, draft, created_at, updated_at) VALUES (?, 't', 'p', 'ready', 'claude-code', '/w', ?, 1, 1)`);
+  const refs = [{ path: "/w/a.ts", kind: "file" }];
+  insert.run("legacy", JSON.stringify({ text: "from a script", references: refs }));
+  insert.run("refs-only", JSON.stringify({ text: "", references: refs }));
+  insert.run("empty", JSON.stringify({ text: "", references: [] }));
+  insert.run("none", null);
+  insert.run("broken", "not json");
+  migrate(db, migrations);
+  const draft = (id: string) => db.query<{ d: string | null }, [string]>(`SELECT draft AS d FROM tasks WHERE id = ?`).get(id)?.d ?? null;
+  expect(JSON.parse(draft("legacy") ?? "null")).toEqual({ text: "from a script", references: refs, inserted: true });
+  expect(JSON.parse(draft("refs-only") ?? "null")).toEqual({ text: "", references: refs, inserted: true });
+  expect(JSON.parse(draft("empty") ?? "null")).toEqual({ text: "", references: [] });
+  expect(draft("none")).toBeNull();
+  expect(draft("broken")).toBe("not json");
+  db.close();
+});
+
+test("105 adds Rovo CLI without altering existing harness settings or losing prior sessions", () => {
+  const db = new Database(":memory:");
+  db.exec("PRAGMA foreign_keys = ON");
+  migrateThrough(db, "104_message_authorship");
+  db.exec(`
+    INSERT INTO harnesses (id, kind, label, home, bin, env_json, created_at, updated_at, enabled, profile_mcp_servers)
+    VALUES ('alias', 'fx', 'Custom', '/home/a', '/opt/fx', '{"OTHER":"kept"}', 11, 22, 0, 0);
+    INSERT INTO tasks (id, title, prompt, "column", agent, workdir, created_at, updated_at)
+    VALUES ('task', 'Existing', 'original', 'review', 'alias', '/work', 12, 23);
+    INSERT INTO runs (id, task_id, agent, status, started_at, fx_session_id)
+    VALUES ('run', 'task', 'alias', 'succeeded', 13, 'original-session');
+    UPDATE harnesses SET enabled = 1 WHERE id = 'codex';
+    DELETE FROM harnesses WHERE id = 'cursor';
+  `);
+  const previous = () => db.query("SELECT * FROM harnesses WHERE id NOT IN ('rovo','cursor') ORDER BY id").all();
+  const saved = previous();
+  expect(migrate(db, migrations)).toEqual(["105_rovo_harness", "106_claude_ext", "107_claude_mcp_approvals_by_definition", "900_run_usage", "901_retain_run_usage"]);
+  expect(previous()).toEqual(saved);
+  expect(db.query("SELECT kind, label, enabled, is_builtin FROM harnesses WHERE id = 'rovo'").get())
+    .toEqual({ kind: "rovo", label: "Rovo CLI", enabled: 0, is_builtin: 1 });
+  expect(db.query("SELECT enabled FROM harnesses WHERE id = 'cursor'").get()).toEqual({ enabled: 0 });
+  expect(columnNames(db, "runs")).toContain("rovo_session_id");
+  expect(db.query("SELECT fx_session_id, rovo_session_id FROM runs WHERE id = 'run'").get())
+    .toEqual({ fx_session_id: "original-session", rovo_session_id: null });
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  db.close();
+});
+
+test("106 on a populated 105 database adds two empty tables, changes nothing that was there, and a second run is a no-op", () => {
+  const db = new Database(":memory:");
+  migrateThrough(db, "105_rovo_harness");
+  db.run(`INSERT INTO tasks (id, title, prompt, "column", agent, workdir, created_at, updated_at) VALUES ('t1', 'T', 'P', 'ready', 'claude-code', '/repos/a', 1, 1)`);
+  db.run(`INSERT INTO trusted_repositories (path, source, created_at) VALUES ('/repos/a', 'card', 1)`);
+  db.run(`INSERT INTO preferences (key, value, updated_at) VALUES ('theme', 'dark', 1)`);
+  // The upgrade runs on a copy of the file, as a user's database would be opened by the new build.
+  const copy = Database.deserialize(db.serialize());
+  db.close();
+  const schema = () => copy.query<{ name: string; sql: string | null }, []>(`SELECT name, sql FROM sqlite_master ORDER BY name`).all();
+  const rows = () => ["tasks", "trusted_repositories", "preferences", "harnesses"].map((t) => copy.query(`SELECT * FROM ${t} ORDER BY 1`).all());
+  const [schemaBefore, rowsBefore] = [schema(), rows()];
+
+  expect(migrate(copy, migrations.filter((m) => m.id <= "106_claude_ext"))).toEqual(["106_claude_ext"]);
+  const added = new Set(["claude_mcp_approvals", "claude_ext_seen_servers"]);
+  const isNew = (name: string) => added.has(name) || [...added].some((t) => name.startsWith(`sqlite_autoindex_${t}_`));
+  expect(schema().filter((s) => !isNew(s.name))).toEqual(schemaBefore);
+  expect(schema().filter((s) => added.has(s.name))).toHaveLength(2);
+  expect(rows()).toEqual(rowsBefore);
+  for (const t of added) expect(copy.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM ${t}`).get()!.n).toBe(0);
+
+  expect(migrate(copy, migrations.filter((m) => m.id <= "106_claude_ext"))).toEqual([]);
+  copy.close();
+});
+
+test("106: one answer per file and name, one seen row per account, scope and name, and only known decisions and sources", () => {
+  const db = new Database(":memory:");
+  // 106's own shape; 107 widens the answer's key to the definition, tested below.
+  migrateThrough(db, "106_claude_ext");
+  const answer = (file: string, name: string, decision = "approved", source = "agetor") =>
+    db.run(`INSERT INTO claude_mcp_approvals (file_key, server_name, fingerprint, decision, source, decided_at) VALUES (?, ?, 'fp', ?, ?, 1)`, [file, name, decision, source]);
+  answer("/repos/a", "docs");
+  answer("/repos/a", "db", "rejected", "terminal");
+  answer("/repos/b", "docs");
+  expect(() => answer("/repos/a", "docs", "rejected")).toThrow(/UNIQUE/);
+  expect(() => answer("/repos/c", "docs", "pending")).toThrow(/CHECK/);
+  expect(() => answer("/repos/c", "docs", "approved", "api")).toThrow(/CHECK/);
+  const seen = (harness: string, scope: string) =>
+    db.run(`INSERT INTO claude_ext_seen_servers (harness_id, scope_key, server_name, last_connected_at) VALUES (?, ?, 'docs', 1)`, [harness, scope]);
+  seen("claude-code", "");
+  seen("claude-code", "/repos/a");
+  seen("claude-2", "");
+  expect(() => seen("claude-code", "")).toThrow(/UNIQUE/);
+  db.close();
+});
+
+test("107 on a populated 106 database copies every answer as it was, and a second run is a no-op", () => {
+  const db = new Database(":memory:");
+  migrateThrough(db, "106_claude_ext");
+  const insert = db.prepare(`INSERT INTO claude_mcp_approvals (file_key, server_name, fingerprint, decision, source, decided_at) VALUES (?, ?, ?, ?, ?, ?)`);
+  insert.run("/repos/a", "docs", "fp1", "approved", "agetor", 10);
+  insert.run("/repos/a", "db", "fp2", "rejected", "terminal", 20);
+  insert.run("/repos/b", "docs", "fp3", "approved", "terminal", 30);
+  db.run(`INSERT INTO claude_ext_seen_servers (harness_id, scope_key, server_name, last_connected_at) VALUES ('claude-code', '', 'docs', 5)`);
+  const all = (t: string) => db.query(`SELECT * FROM ${t} ORDER BY 1, 2, 3`).all();
+  const [answers, seen] = [all("claude_mcp_approvals"), all("claude_ext_seen_servers")];
+
+  expect(migrate(db, migrations.filter((m) => m.id <= "107_claude_mcp_approvals_by_definition"))).toEqual(["107_claude_mcp_approvals_by_definition"]);
+  expect(all("claude_mcp_approvals")).toEqual(answers);
+  expect(all("claude_ext_seen_servers")).toEqual(seen);
+  expect(db.query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE name LIKE 'claude_mcp_approvals%' ORDER BY name`).all().map((r) => r.name))
+    .toEqual(["claude_mcp_approvals"]);
+  expect(migrate(db, migrations.filter((m) => m.id <= "107_claude_mcp_approvals_by_definition"))).toEqual([]);
+  db.close();
+});
+
+test("107: one answer per file, name and definition, so answers about two definitions of one server stand side by side", () => {
+  const db = new Database(":memory:");
+  migrate(db, migrations);
+  const answer = (name: string, fingerprint: string, decision = "approved") =>
+    db.run(`INSERT INTO claude_mcp_approvals (file_key, server_name, fingerprint, decision, source, decided_at) VALUES ('/repos/a', ?, ?, ?, 'agetor', 1)`, [name, fingerprint, decision]);
+  answer("docs", "v1");
+  answer("docs", "v2", "rejected");
+  expect(() => answer("docs", "v1", "rejected")).toThrow(/UNIQUE/);
+  expect(() => answer("docs", "v3", "pending")).toThrow(/CHECK/);
+  expect(db.query(`SELECT fingerprint, decision FROM claude_mcp_approvals ORDER BY fingerprint`).all())
+    .toEqual([{ fingerprint: "v1", decision: "approved" }, { fingerprint: "v2", decision: "rejected" }]);
+  db.close();
+});
+
+test("a DB that ran 106 and 107 under their branch ids 105 and 106 only gets Rovo's 105, and keeps its answers", () => {
+  const db = new Database(":memory:");
+  migrateThrough(db, "104_message_authorship");
+  const own = migrations.filter((m) => m.id === "106_claude_ext" || m.id === "107_claude_mcp_approvals_by_definition");
+  expect(own.map((m) => m.aliases)).toEqual([["105_claude_ext"], ["106_claude_mcp_approvals_by_definition"]]);
+  expect(migrate(db, own.map((m) => ({ id: m.aliases![0]!, sql: m.sql })))).toEqual(["105_claude_ext", "106_claude_mcp_approvals_by_definition"]);
+  db.run(`INSERT INTO claude_mcp_approvals (file_key, server_name, fingerprint, decision, source, decided_at) VALUES ('/repos/a', 'alpha', 'f1', 'approved', 'agetor', 1)`);
+  expect(migrate(db, migrations)).toEqual(["105_rovo_harness", "900_run_usage", "901_retain_run_usage"]);
+  expect(db.query(`SELECT server_name, decision FROM claude_mcp_approvals`).all()).toEqual([{ server_name: "alpha", decision: "approved" }]);
+  expect(migrate(db, migrations)).toEqual([]);
+  db.close();
 });

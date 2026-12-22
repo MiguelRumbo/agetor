@@ -213,7 +213,7 @@ test.describe("Antigravity question forms", () => {
     const blue = card.getByRole("radio", { name: "Blue" });
     const text = card.getByTestId("ask-questions-custom-0");
     await blue.check();
-    await expect(text).toHaveAttribute("placeholder", "Add a note (optional)");
+    await expect(text).toHaveAttribute("placeholder", /^Add a note \(optional\)/);
     await text.fill("the darker one");
     // Clicking the picked option again unselects it and keeps the note.
     await blue.click();
@@ -281,7 +281,7 @@ test("a message sent mid-turn is steered into the running turn: shown once, one 
   expect(callsOf(freshBackend, "session/resume")).toHaveLength(0);
 
   // The panel settles with the run: no heartbeat is left behind.
-  await expect(panel.getByText("succeeded", { exact: true })).toBeVisible({ timeout: CONVERGE });
+  await expect(panel.getByTestId("task-panel-status")).toHaveAttribute("data-status", "review", { timeout: CONVERGE });
   await expect(panel.getByText("Agent is working…")).toHaveCount(0);
   // One bubble for the message, live and again from the persisted history.
   await expect(log.getByText(steer, { exact: true })).toHaveCount(1);

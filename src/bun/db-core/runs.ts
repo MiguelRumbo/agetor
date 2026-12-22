@@ -3,6 +3,7 @@ import { type Run, type RunEventStream, HARNESS_STACK_CONTINUATION_TAG } from ".
 import { isHarnessStackContinuation } from "../../shared/harness-stack.ts";
 import { normalizeDeliveredUserText, type CleanRetryRow } from "../../shared/user-message.ts";
 import { decideForwardResume, type ForwardResumeSnapshotReason } from "../event-resume.ts";
+import { sqlByteLength } from "./connection.ts";
 
 export type RunRow = {
   id: string; task_id: string; agent: string; status: string;
@@ -18,8 +19,23 @@ export type RunRow = {
   // first NDJSON line that carries a `sessionID` and replayed via `-s`.
   opencode_session_id: string | null;
   copilot_session_id: string | null;
+  rovo_session_id: string | null;
   origin: string | null;
+  // Migration 100: the host process that serves the run, and whether the run
+  // waits for a folder-trust answer. Absent on a row read from a database that
+  // predates it only in tests that build the table by hand.
+  host_id?: string | null;
+  awaiting_trust?: number;
 };
+
+/** The agent-host columns of a run (migration 100). Optional on the shared `Run`
+ *  type until `src/shared/types.ts` carries them; `toRun` always sets both. */
+export interface RunHostFields {
+  /** The host process serving the run; null: no host owns it. */
+  hostId?: string | null;
+  /** True while the run waits for the user's answer to a folder-trust card. */
+  awaitingTrust?: boolean;
+}
 
 /** Every per-kind session-id column on `runs` — the closed whitelist
  *  `runs.sessionIdsForTask` interpolates into its SQL. */
@@ -32,6 +48,7 @@ export const SESSION_ID_COLUMNS = [
   "fx_session_id",
   "opencode_session_id",
   "copilot_session_id",
+  "rovo_session_id",
 ] as const;
 
 export type SessionIdColumn = (typeof SESSION_ID_COLUMNS)[number];
@@ -71,7 +88,7 @@ export type ForwardResumeResult =
  * always keeps at least ONE row regardless of `minEvents`, so a caller can
  * never get back an empty window from a non-empty input. `len` is the
  * UTF-8 byte length of each event's `data` — `eventsForTask` selects
- * `LENGTH(CAST(data AS BLOB))` (bytes; plain `LENGTH()` on TEXT would count
+ * `sqlByteLength` (bytes from the record header; plain `LENGTH()` on TEXT would count
  * characters) and the rebuild route uses `Buffer.byteLength`, so the
  * budgets count what actually goes over the wire. Returns `null` only when
  * `rowsDesc` is empty. Pure and
@@ -157,7 +174,7 @@ export function resolveAnchoredMinId(args: {
   return anchorId;
 }
 
-export const toRun = (r: RunRow): Run => ({
+export const toRun = (r: RunRow): Run & RunHostFields => ({
   id: r.id,
   taskId: r.task_id,
   agent: r.agent as Run["agent"],
@@ -174,7 +191,10 @@ export const toRun = (r: RunRow): Run => ({
   antigravitySessionId: r.antigravity_session_id,
   opencodeSessionId: r.opencode_session_id,
   copilotSessionId: r.copilot_session_id,
+  rovoSessionId: r.rovo_session_id,
   origin: (r.origin as Run["origin"]) ?? null,
+  hostId: r.host_id ?? null,
+  awaitingTrust: (r.awaiting_trust ?? 0) === 1,
 });
 
 /**
@@ -192,6 +212,8 @@ import { makeRunUsage } from "./run-usage.ts";
 export function makeRuns(conn: Database) {
   // Fork (MiguelRumbo): each run carries its token usage summary.
   const runUsage = makeRunUsage(conn);
+  /** Byte length of an event body from its record header (`sqlByteLength`). */
+  const byteLen = sqlByteLength(conn, "run_events.data");
   const runs = {
     listForTask(taskId: string): Run[] {
       return conn.query<RunRow, [string]>(
@@ -229,21 +251,42 @@ export function makeRuns(conn: Database) {
      *  only the continuation-run factory does) so `?? null` keeps a
      *  user-initiated run's row explicitly NULL rather than the JS `undefined`
      *  bun:sqlite would otherwise bind. */
-    insert(r: Run): Run {
+    insert(r: Run & RunHostFields): Run & RunHostFields {
+      const hostId = r.hostId ?? null;
+      const awaitingTrust = r.awaitingTrust === true;
       conn.run(
         // Fork (MiguelRumbo): the usage_* columns snapshot the run's reporting
         // dimensions (harness kind, model, effort, agent profile) at insert.
-        `INSERT INTO runs (id, task_id, agent, status, started_at, ended_at, exit_code, tmux_session, claude_session_id, codex_session_id, cursor_session_id, gemini_session_id, fx_session_id, antigravity_session_id, opencode_session_id, copilot_session_id, origin,
+        `INSERT INTO runs (id, task_id, agent, status, started_at, ended_at, exit_code, tmux_session, claude_session_id, codex_session_id, cursor_session_id, gemini_session_id, fx_session_id, antigravity_session_id, opencode_session_id, copilot_session_id, rovo_session_id, origin, host_id, awaiting_trust,
           usage_kind, usage_model, usage_effort, usage_profile_id, usage_profile_name)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
           (SELECT kind FROM harnesses WHERE id = ?),
           (SELECT model FROM tasks WHERE id = ?),
           (SELECT effort FROM tasks WHERE id = ?),
           (SELECT agent_profile_id FROM tasks WHERE id = ?),
           (SELECT json_extract(agent_profile, '$.name') FROM tasks WHERE id = ?))`,
-        [r.id, r.taskId, r.agent, r.status, r.startedAt, r.endedAt, r.exitCode, r.tmuxSession, r.claudeSessionId, r.codexSessionId, r.cursorSessionId, r.geminiSessionId, r.fxSessionId ?? null, r.antigravitySessionId ?? null, r.opencodeSessionId ?? null, r.copilotSessionId ?? null, r.origin ?? null, r.agent, r.taskId, r.taskId, r.taskId, r.taskId],
+        [r.id, r.taskId, r.agent, r.status, r.startedAt, r.endedAt, r.exitCode, r.tmuxSession, r.claudeSessionId, r.codexSessionId, r.cursorSessionId, r.geminiSessionId, r.fxSessionId ?? null, r.antigravitySessionId ?? null, r.opencodeSessionId ?? null, r.copilotSessionId ?? null, r.rovoSessionId ?? null, r.origin ?? null, hostId, awaitingTrust ? 1 : 0, r.agent, r.taskId, r.taskId, r.taskId, r.taskId],
       );
-      return { ...r, origin: r.origin ?? null };
+      return { ...r, origin: r.origin ?? null, hostId, awaitingTrust };
+    },
+    /** Record (or clear, with null) the host process that serves a run. The
+     *  only writer of `runs.host_id` after the insert. A missing run changes
+     *  nothing; the return says whether a row was updated. */
+    setHostId(runId: string, hostId: string | null): boolean {
+      return conn.run(`UPDATE runs SET host_id = ? WHERE id = ?`, [hostId, runId]).changes > 0;
+    },
+    /** Mark a run as waiting (or no longer waiting) for the user's answer to a
+     *  folder-trust card. The only writer of `runs.awaiting_trust` after the
+     *  insert. Returns whether a row was updated. */
+    setAwaitingTrust(runId: string, awaiting: boolean): boolean {
+      return conn.run(`UPDATE runs SET awaiting_trust = ? WHERE id = ?`, [awaiting ? 1 : 0, runId]).changes > 0;
+    },
+    /** Every `running` run that a host serves (`host_id` set), oldest first:
+     *  what boot walks to reconnect to each host (section 3.3). */
+    listRunningWithHost(): Array<Run & RunHostFields> {
+      return conn.query<RunRow, []>(
+        `SELECT * FROM runs WHERE status = 'running' AND host_id IS NOT NULL ORDER BY started_at, rowid`,
+      ).all().map(toRun);
     },
     /**
      * The last run (any status) of every non-archived task that ever recorded
@@ -284,20 +327,14 @@ export function makeRuns(conn: Database) {
         .all(since)
         .map((r) => ({ runId: r.runId, taskId: r.taskId, agent: r.agent, sessionId: r.sessionId, archived: r.archived === 1 }));
     },
-    /** Set (or clear) the tmux session name a run is recorded under. `update`
-     *  leaves the column alone; only an OpenCode follow-up whose transport
-     *  turned out different from the one guessed at insert corrects it. */
-    setTmuxSession(id: string, name: string | null): void {
-      conn.run(`UPDATE runs SET tmux_session = ? WHERE id = ?`, [name, id]);
-    },
     update(id: string, patch: Partial<Run>): Run | null {
       const row = conn.query<RunRow, [string]>(`SELECT * FROM runs WHERE id = ?`).get(id);
       if (!row) return null;
       const current = toRun(row);
       const next: Run = { ...current, ...patch, id };
       conn.run(
-        `UPDATE runs SET status=?, ended_at=?, exit_code=?, claude_session_id=?, codex_session_id=?, cursor_session_id=?, gemini_session_id=?, fx_session_id=?, antigravity_session_id=?, opencode_session_id=?, copilot_session_id=? WHERE id=?`,
-        [next.status, next.endedAt, next.exitCode, next.claudeSessionId, next.codexSessionId, next.cursorSessionId, next.geminiSessionId, next.fxSessionId, next.antigravitySessionId ?? null, next.opencodeSessionId ?? null, next.copilotSessionId ?? null, id],
+        `UPDATE runs SET status=?, ended_at=?, exit_code=?, claude_session_id=?, codex_session_id=?, cursor_session_id=?, gemini_session_id=?, fx_session_id=?, antigravity_session_id=?, opencode_session_id=?, copilot_session_id=?, rovo_session_id=? WHERE id=?`,
+        [next.status, next.endedAt, next.exitCode, next.claudeSessionId, next.codexSessionId, next.cursorSessionId, next.geminiSessionId, next.fxSessionId, next.antigravitySessionId ?? null, next.opencodeSessionId ?? null, next.copilotSessionId ?? null, next.rovoSessionId ?? null, id],
       );
       return next;
     },
@@ -344,7 +381,7 @@ export function makeRuns(conn: Database) {
      *  (`subagent_id IS NULL`, like `seenLineUuidsForTask`), or `null` if the
      *  run has none yet.
      *
-     *  Backs `reapIdleSessions`'s idempotence guard: a re-reap regression
+     *  Backed the idle reaper's idempotence guard (the reaper is gone): a re-reap regression
      *  would try to append the identical hibernate breadcrumb to the same run
      *  again, and comparing against the last persisted event's exact text is
      *  enough to catch that without a full row fetch. The breadcrumb itself is
@@ -471,9 +508,9 @@ export function makeRuns(conn: Database) {
       );
     },
     /**
-     * Find a run's persisted `tool_use` event by its `id` (claude-tmux's
+     * Find a run's persisted `tool_use` event by its `id` (the
      * `{ id, name, input, serverSide }` shape — see the `case "tool_use"`
-     * branch in `claude-tmux.ts`). Backs the sent-files map-miss fallback in
+     * branch in `claude-transcript.ts`). Backs the sent-files map-miss fallback in
      * the orchestrator (plan §3, decision 4): the in-memory
      * `toolUseId → SentFilesRequest` map is per-run and non-persistent, so an
      * agetor restart mid-flight or a reattach replay can miss it, and this is
@@ -652,7 +689,7 @@ export function makeRuns(conn: Database) {
             lenParams.push(opts.beforeId);
           }
           idRows = conn.query<{ id: number; len: number }, Array<string | number>>(
-            `SELECT run_events.id as id, LENGTH(CAST(run_events.data AS BLOB)) as len
+            `SELECT run_events.id as id, ${byteLen} as len
            FROM run_events
            JOIN runs ON runs.id = run_events.run_id
            WHERE ${lenConditions.join(" AND ")}
@@ -683,7 +720,7 @@ export function makeRuns(conn: Database) {
             let spanRowsDesc = windowRowsDesc;
             if (room > 0) {
               const belowRowsDesc = conn.query<{ id: number; len: number }, Array<string | number>>(
-                `SELECT run_events.id as id, LENGTH(CAST(run_events.data AS BLOB)) as len
+                `SELECT run_events.id as id, ${byteLen} as len
                FROM run_events
                JOIN runs ON runs.id = run_events.run_id
                WHERE runs.task_id = ? AND run_events.id >= ? AND run_events.id < ?
@@ -749,7 +786,7 @@ export function makeRuns(conn: Database) {
      *     300 runs).
      *  2. Only when the count fits, size the bounded range (`id > afterId AND
      *     id <= lastProbedId`, at most `maxEvents` rows) with
-     *     `LENGTH(CAST(data AS BLOB))`. `decideForwardResume` (pure, shared
+     *     `sqlByteLength` (the record header). `decideForwardResume` (pure, shared
      *     with the future remote router) makes the call.
      *  3. On resume, fetch the full rows for that same range. Bounding by the
      *     last probed id keeps the steps consistent if an event lands in
@@ -786,7 +823,7 @@ export function makeRuns(conn: Database) {
           ? gapIdsAsc.map((r) => ({ id: r.id, len: 0 }))
           : conn
               .query<{ id: number; len: number }, [string, number, number]>(
-                `SELECT run_events.id as id, LENGTH(CAST(run_events.data AS BLOB)) as len
+                `SELECT run_events.id as id, ${byteLen} as len
                FROM run_events INDEXED BY idx_run_events_run
                JOIN runs ON runs.id = run_events.run_id
                WHERE runs.task_id = ? AND run_events.id > ? AND run_events.id <= ?
@@ -863,17 +900,21 @@ export function makeRuns(conn: Database) {
      *     tool_result row for the task (most of which `deriveTodoProgress`
      *     would just discard by unmatched `toolUseId`), and correct because it
      *     targets the exact literal all TaskCreate results share.
+     *  `afterId` returns only the rows after that id: the orchestrator keeps
+     *  each task's rows in memory and asks for the new ones, because the LIKE
+     *  filters read every tool row of the task (506 ms cold on a 56 MB task).
      *  Backs the orchestrator chunk handler's board-summary update: rare
      *  chunks, so a full re-derive per call is cheap, and because the chunk
      *  handler always calls `runs.appendEvent` before running this query (see
      *  `makeChunkHandler`), the just-arrived chunk is already included — no
      *  separate "append the current chunk" step needed. */
-    todoRelevantEventsForTask(taskId: string): Array<{ stream: string; data: string }> {
-      return conn.query<{ stream: string; data: string }, [string]>(
-        `SELECT stream, data
+    todoRelevantEventsForTask(taskId: string, afterId = 0): Array<{ id: number; stream: string; data: string }> {
+      return conn.query<{ id: number; stream: string; data: string }, [string, number]>(
+        `SELECT run_events.id AS id, stream, data
        FROM run_events
        JOIN runs ON runs.id = run_events.run_id
        WHERE runs.task_id = ?
+         AND run_events.id > ?
          AND run_events.subagent_id IS NULL
          AND (
            (run_events.stream = 'tool_use' AND (
@@ -884,7 +925,7 @@ export function makeRuns(conn: Database) {
            OR (run_events.stream = 'tool_result' AND data LIKE '%created successfully%')
          )
        ORDER BY run_events.id ASC`,
-      ).all(taskId);
+      ).all(taskId, afterId);
     },
     /** One persisted event of a task by its id, or null when the id does not exist or belongs to another task. Backs
      *  `GET /tasks/:id/events/:eventId` (the phone fetches a cut tool result whole). Primary-key lookup on `run_events`,
@@ -1135,6 +1176,13 @@ export function makeRuns(conn: Database) {
         .all(sessionId)
         .map((r) => r.task_id);
     },
+    /** Tasks with a Claude run of an earlier, tmux-based build (`legacy-tmux/`): what waits while old sessions cannot be looked for. */
+    taskIdsWithLegacyClaudeSession(): string[] {
+      return conn
+        .query<{ task_id: string }, []>(`SELECT DISTINCT task_id FROM runs WHERE tmux_session IS NOT NULL AND claude_session_id IS NOT NULL`)
+        .all()
+        .map((r) => r.task_id);
+    },
     /** True when any run already records this Claude session id. Not a
      *  uniqueness check — several runs on one task share an id. */
     hasClaudeSessionId(sessionId: string): boolean {
@@ -1145,11 +1193,11 @@ export function makeRuns(conn: Database) {
       return row != null;
     },
     /** Return every JSONL line uuid already persisted across *every* run of
-     *  this task. Used by `reattachSession` to seed the in-memory dedup set so
+     *  this task. Used by `followLegacyRunOf` to seed the in-memory dedup set so
      *  re-tailing the per-session JSONL from offset 0 (after an agetor
      *  restart) skips events we already streamed in the previous process.
      *
-     *  Scoped to the task (not just the reattached run) on purpose: one tmux
+     *  Scoped to the task (not just the reattached run) on purpose: one Claude
      *  session = one JSONL file = all of a task's turns. The replay from
      *  offset 0 will encounter end_turn lines from prior, already-`succeeded`
      *  run rows; without those uuids in the dedup set the dispatcher would
@@ -1343,6 +1391,17 @@ export function makeRuns(conn: Database) {
      *  events after it was swept (a JSONL rebuild of an archived task) is swept
      *  again. `MAX(id)` over the `(run_id, id)` prefix is a single index seek;
      *  pinned with `INDEXED BY` like the other run-scoped probes. */
+    /** The highest `run_events.id` ever assigned (`sqlite_sequence`), 0 for an
+     *  empty table. A row stored later gets a higher id, so the JSONL rebuild
+     *  route reads it before it opens the transcript: the rows at or below it
+     *  were read from the transcript before then (`throughEventId`,
+     *  src/mainview/lib/rebuilt-mask.ts). One-row read; no `run_events` page. */
+    eventIdHighWater(): number {
+      const row = conn
+        .query<{ seq: number }, []>(`SELECT seq FROM sqlite_sequence WHERE name = 'run_events'`)
+        .get();
+      return row?.seq ?? 0;
+    },
     maxEventIdForRun(runId: string): number {
       const row = conn.query<{ m: number | null }, [string]>(
         `SELECT MAX(id) AS m FROM run_events INDEXED BY idx_run_events_run WHERE run_id = ?`,

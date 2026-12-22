@@ -26,7 +26,7 @@ La tabla completa, con qué archivo toca cada uno, es la [Topic map de CLAUDE.md
 | Harness Codex (tmux) | activo, verificado con stub | [harness-codex.md](architecture/harness-codex.md) |
 | Harness Claude Code (tmux) | activo, sin probar con el CLI real | [harness-claude-code.md](architecture/harness-claude-code.md) |
 | UI en navegador | activo, verificado | [linux-port.md](linux-port.md) |
-| Ventana de escritorio (Electrobun) | planeado | [linux-port.md](linux-port.md#siguientes-pasos) |
+| Ventana de escritorio (Electrobun) | la trae el upstream, sin probar en el fork | [architecture/linux.md](architecture/linux.md) |
 | Host en segundo plano (login item) | apagado (solo macOS) | [always-on-host.md](architecture/always-on-host.md) |
 | Notificaciones nativas | apagado (solo macOS) | [notifications.md](architecture/notifications.md) |
 

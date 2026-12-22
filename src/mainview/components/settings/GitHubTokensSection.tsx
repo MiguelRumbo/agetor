@@ -237,7 +237,7 @@ export function GitHubTokensSection() {
 
       <div className="flex justify-end">
         <Button size="sm" onClick={() => void save()} disabled={saving}>
-          {saving ? "Saving…" : "Save token"}
+          {saving ? t("Saving…") : "Save token"}
         </Button>
       </div>
 

@@ -19,6 +19,18 @@
 //                                   a copy at Resources/app/bun/ (see
 //                                   electrobun.config.ts), and src/bun/
 //                                   worker-entry.ts resolves it.
+//   vendor/daemon/agent-host.js     entry src/bun/host/main.ts — the agent host
+//                                   (docs/plans/agent-host-claude-sdk.md T13):
+//                                   one self-contained file, run by the bundle's
+//                                   own bun from any folder, with no
+//                                   node_modules beside it. It holds no database
+//                                   or API module and loads nothing after start
+//                                   (an update can delete the app bundle under a
+//                                   running host, F26). It carries SDK
+//                                   JavaScript only, never a claude binary
+//                                   (package.json overrides keep those out).
+//                                   Built by its own Bun.build call because its
+//                                   file name is not its entry's.
 //
 // WHY BUNDLES. The packaged .app has no src/ tree: Electrobun compiles only
 // src/bun/index.ts into Contents/Resources/app/bun/index.js. A launchd job
@@ -39,14 +51,16 @@
 // Always rebuilds: Bun.build of the entries takes well under a second, and a
 // stale-check would need the whole src/ import graph as inputs.
 //
-// ALSO ENSURES vendor/dictation EXISTS. electrobun.config.ts copies that folder
-// into the app (the dictation helper, docs/plans/agetor-whisper.md), and
-// `electrobun dev` aborts when a build.copy source is missing. vendor/ is
-// gitignored and `bun run dev` never runs `vendor:dictation`, so a checkout that
-// has never built the helper would not start. This script runs first in every
-// dev and release build (the preBuild hook), so it creates an EMPTY folder when
-// there is none and leaves an existing one (a built helper) alone. An empty
-// folder ships no helper: the app then reports that dictation isn't in this build.
+// ALSO ENSURES vendor/dictation AND vendor/git-helper EXIST. electrobun.config.ts
+// copies both folders into the app (the dictation helper, docs/plans/agetor-whisper.md,
+// and the macOS AgetorGit.app helper), and `electrobun dev` aborts when a build.copy
+// source is missing. vendor/ is gitignored and `bun run dev` never runs
+// `vendor:dictation`/`vendor:git-helper`, so a checkout that has never built a
+// helper would not start. This script runs first in every dev and release build
+// (the preBuild hook), so it creates EMPTY folders when there are none and leaves
+// existing ones (built helpers) alone. Empty folders ship no helper: the app then
+// reports that dictation isn't in this build, and the Git helper falls back to the
+// direct disclaim wrap.
 //
 // SMOKE TESTS (no Electrobun build needed):
 //
@@ -75,15 +89,19 @@ const ENTRIES = [
   path.join(REPO_ROOT, "src", "bun", "login-daemon.ts"),
   path.join(REPO_ROOT, "src", "bun", "headless.ts"),
   path.join(REPO_ROOT, "src", "bun", "core-worker.ts"),
-  // Windows one-shot agent hosting: psmux runs this helper, which redirects
-  // stdio with an argv array instead of a `sh -c` script (capture-command.ts).
-  // Built on every platform so the bundle set stays identical to ship.
-  path.join(REPO_ROOT, "src", "bun", "run-capture.ts"),
 ];
+
+/** The agent host's entry and the one file it is built into (src/bun/host/entry.ts looks for this name). */
+const HOST_ENTRY = path.join(REPO_ROOT, "src", "bun", "host", "main.ts");
+const HOST_BUNDLE = "agent-host.js";
+/** Text a host bundle must never hold: it reaches neither Agetor's database nor its API (plan §3.1 rule 8). */
+const HOST_FORBIDDEN = ["bun:sqlite", "agetor.sqlite", "ROUTE_POLICY", "route-policy"] as const;
 
 const BUILD_ID_DIR = path.join(REPO_ROOT, "vendor", "build-id");
 /** electrobun.config.ts copies this folder into the app; it must exist even when the helper was never built. */
 const DICTATION_DIR = path.join(REPO_ROOT, "vendor", "dictation");
+/** Same for the macOS AgetorGit.app copy source (vendor/git-helper). */
+const GIT_HELPER_DIR = path.join(REPO_ROOT, "vendor", "git-helper");
 
 /** Every file whose content decides what the bundles contain. */
 async function hashSourceTree(): Promise<string> {
@@ -126,8 +144,13 @@ function fail(msg: string): never {
 }
 
 async function main() {
-  // Never touches a built helper: recursive mkdir is a no-op on an existing folder. Skipped for `--out` (tests build into a temp dir).
-  if (!CUSTOM_OUT) await mkdir(DICTATION_DIR, { recursive: true });
+  // Never touches a built helper: recursive mkdir is a no-op on an existing folder.
+  // Both vendor folders are electrobun copy sources, and git-helper/dictation may
+  // not have been built in a fresh checkout. Skipped for `--out` (tests build into a temp dir).
+  if (!CUSTOM_OUT) {
+    await mkdir(DICTATION_DIR, { recursive: true });
+    await mkdir(GIT_HELPER_DIR, { recursive: true });
+  }
 
   // Start from an empty dir so a renamed or removed entry never leaves a stale
   // bundle behind for electrobun to copy into the app.
@@ -151,8 +174,24 @@ async function main() {
     fail("Bun.build failed");
   }
 
-  for (const entry of ENTRIES) {
-    const name = `${path.basename(entry, ".ts")}.js`;
+  // The agent host: one more file, built from src/bun/host/main.ts, under its own name.
+  const hostResult = await Bun.build({
+    entrypoints: [HOST_ENTRY],
+    outdir: OUT_DIR,
+    target: "bun",
+    naming: HOST_BUNDLE,
+    define: buildFlagDefines(process.env),
+  });
+  if (!hostResult.success) {
+    for (const log of hostResult.logs) console.error(String(log));
+    fail(`Bun.build of ${HOST_BUNDLE} failed`);
+  }
+  const hostText = await Bun.file(path.join(OUT_DIR, HOST_BUNDLE)).text();
+  const leaked = HOST_FORBIDDEN.filter((needle) => hostText.includes(needle));
+  if (leaked.length) fail(`${HOST_BUNDLE} reaches Agetor's database or API (it contains ${leaked.join(", ")})`);
+
+  const names = [...ENTRIES.map((entry) => `${path.basename(entry, ".ts")}.js`), HOST_BUNDLE];
+  for (const name of names) {
     const out = Bun.file(path.join(OUT_DIR, name));
     if (!(await out.exists())) fail(`expected ${name} in ${OUT_DIR} but it is missing`);
     console.log(`[build-daemon] ${path.relative(REPO_ROOT, out.name!)} (${(out.size / 1024).toFixed(0)} KB)`);

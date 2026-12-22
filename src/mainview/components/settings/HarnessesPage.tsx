@@ -41,7 +41,7 @@ interface Props {
   pendingProfileMcp: Record<string, boolean>;
   onClearCooldown: (h: Harness, model: string | null) => void;
   onRestore: (h: Harness) => void;
-  /** The per-kind Behaviour block (tmux source, auto-trust, session scan, fx auto-resume). */
+  /** The per-kind Behaviour block (session scan, fx auto-resume). */
   behaviour: HarnessBehaviourProps;
 }
 
@@ -140,7 +140,7 @@ export function HarnessesPage(props: Props) {
       </section>
 
       <section className="space-y-2">
-        {stackGroups.length > 0 && <p className="text-xs text-muted-foreground">Other accounts</p>}
+        {stackGroups.length > 0 && <p className="text-xs text-muted-foreground">{t("Other accounts")}</p>}
         <div className="space-y-1.5">{others.map((h) => renderRow(h, false))}</div>
       </section>
 

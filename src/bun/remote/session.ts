@@ -18,7 +18,7 @@
  * phone never grows memory (the queue the backpressure cap reads is `PhoneChannel.queuedBytes()`).
  */
 import { equalBytes, fromHex, randomBytes, toHex } from "@agetor/remote-protocol/bytes";
-import { MAX_NOISE_MESSAGE_BYTES, MIN_PROTOCOL_VERSION, PROLOGUE_PREFIX, PROTOCOL_VERSION, REKEY_INTERVAL_MS, REKEY_MESSAGES, SESSION_IDLE_MS, SESSION_MAX_MS, SESSION_TAG_BYTES } from "@agetor/remote-protocol/constants";
+import { CHUNK_RAW_BYTES, MAX_NOISE_MESSAGE_BYTES, MIN_PROTOCOL_VERSION, PROLOGUE_PREFIX, PROTOCOL_VERSION, REKEY_INTERVAL_MS, REKEY_MESSAGES, SESSION_IDLE_MS, SESSION_MAX_MS, SESSION_TAG_BYTES } from "@agetor/remote-protocol/constants";
 import { coreId } from "@agetor/remote-protocol/derive";
 import { Reassembler, sealStream, EnvelopeError } from "@agetor/remote-protocol/envelope";
 import { verifyEs256 } from "@agetor/remote-protocol/es256";
@@ -32,7 +32,7 @@ import type { KeyHelper } from "./key-helper-api.ts";
 import type { RateLimiter } from "./rate-limit.ts";
 import type { Registry } from "./registry.ts";
 import type { Delivered } from "./relay-link.ts";
-import { bindSessionEnder, getSessionOp, ORDERED_SESSION_OPS } from "./session-dispatch.ts";
+import { bindSessionEnder, getSessionOp } from "./session-dispatch.ts";
 import type { DevicePrincipal, PhoneChannel } from "./types.ts";
 
 export const BINDING_TIMEOUT_MS = 10_000;
@@ -64,7 +64,7 @@ export interface SessionManagerDeps {
   routes: (level: RemoteLevel) => Array<{ method: string; route: string; policy: RemotePolicy }>;
   /** Record that a device was seen (the 60-day expiry reads it). */
   touch?: (deviceId: string, ts: number) => Promise<void> | void;
-  /** A session became active: the gateway attaches per-session state (subscriptions, terminal) here. */
+  /** A session became active: the gateway attaches per-session state (subscriptions) here. */
   onOpen?: (channel: PhoneChannel) => void;
   now?: () => number;
   setInterval?: (fn: () => void, ms: number) => unknown;
@@ -101,8 +101,6 @@ class Session {
   queuedBytesInQueue = 0;
   pumping = false;
   inflightOps = 0;
-  /** The tail of the ordered ops (see `ORDERED_SESSION_OPS`): each of those waits for the one before it. */
-  orderedTail: Promise<void> = Promise.resolve();
   readonly seenFrames = new Set<string>();
   timers: unknown[] = [];
   closeFns = new Set<(reason: string) => void>();
@@ -247,11 +245,11 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
     try {
       while (!isEnded(s) && s.queue.length > 0) {
         const item = s.queue.shift()!;
-        s.queuedBytesInQueue -= item.bytes.length;
         if (item.kind === "rekey") {
           s.send.rekey();
           continue;
         }
+        let remaining = item.bytes.length;
         for (const plaintext of sealStream(item.type, item.id, item.bytes)) {
           while (!isEnded(s) && deps.link.queuedBytes(s.deviceId) > PUMP_HIGH_WATER_BYTES) await new Promise((r) => setTimeout(r, 5));
           if (isEnded(s)) return;
@@ -260,6 +258,12 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
           // frame overtake the queue. One frame out of order ends the session on the other side.
           deps.link.send(s.deviceId, s.mailbox, s.tag, ct);
           s.sentMessages++;
+          // Keep the message counted until each chunk is actually sent: the
+          // old up-front subtraction made queuedBytes read 0 while a large
+          // message still had chunks waiting (and under-fed the 4 MB cap).
+          const chunkBodyBytes = Math.min(remaining, CHUNK_RAW_BYTES);
+          remaining -= chunkBodyBytes;
+          s.queuedBytesInQueue -= chunkBodyBytes;
           // Yield between chunks so a big message never holds the main thread.
           await new Promise<void>((r) => setImmediate(r));
         }
@@ -361,7 +365,7 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
     }
     if (s.state === "binding") return await bind(s, msg);
     // Decrypting is one ordered chain per device (a nonce gap ends the session), but the op it carries must not hold that chain: a slow op
-    // would otherwise delay the frames behind it (a Stop, terminal input) and the relay acks that wait for this call to return.
+    // would otherwise delay the frames behind it (a Stop) and the relay acks that wait for this call to return.
     s.inflightOps++;
     void dispatch(s, msg)
       .catch(() => undefined)
@@ -444,17 +448,11 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
       channel.send("error", { id: (body as { id?: string }).id ?? null, code: "unsupported", message: "this operation is not available" });
       return;
     }
-    // The session can have ended (a revoke, Revoke all, Remote access off) while the op was parsed or waited its turn: an op that was already
+    // The session can have ended (a revoke, Revoke all, Remote access off) while the op was parsed: an op that was already
     // decrypted must not act for a phone that is no longer trusted.
     if (s.state !== "active") return;
     try {
-      if (ORDERED_SESSION_OPS.has(msg.t)) {
-        const run = s.orderedTail.then(() => (s.state === "active" ? handler(channel, body, msg.id) : undefined));
-        s.orderedTail = run.catch(() => undefined);
-        await run;
-      } else {
-        await handler(channel, body, msg.id);
-      }
+      await handler(channel, body, msg.id);
     } catch {
       // Handlers audit their own refusals; a throw is an internal failure and says nothing about why.
       if (s.state === "active") channel.send("error", { id: (body as { id?: string }).id ?? null, code: "internal", message: "the operation failed" });

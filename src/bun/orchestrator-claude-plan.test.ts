@@ -1,4 +1,4 @@
-// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
 // Windows runs its cross-platform core suites via `bun run test:win`;
 // this file skips explicitly on win32 instead of failing on missing /bin/sh.
 const AGETOR_WINDOWS_SKIP = process.platform === "win32";
@@ -13,10 +13,9 @@ import type { Task } from "../shared/types.ts";
 // db.ts captures AGETOR_DATA_DIR at first import — set before any import of
 // ./db.ts or ./orchestrator.ts (same convention as orchestrator-cursor-plan.test.ts).
 process.env.AGETOR_DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-claude-plan-"));
-// Drive claude through the in-process fake (no tmux, no real CLI).
+// Drive claude through the in-process fake (no real CLI).
 process.env.AGETOR_CLAUDE_DRIVER = "fake";
 process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
-process.env.AGETOR_TMUX_BIN = "/bin/echo"; // tmux probe in agent-status passes
 process.env.AGETOR_CLAUDE_ARGS = "";
 // Unique port, distinct from every other *.test.ts file's AGETOR_API_PORT.
 process.env.AGETOR_API_PORT = "4518";
@@ -428,6 +427,71 @@ test.skipIf(AGETOR_WINDOWS_SKIP)("a follow-up run that ADDS a task continues the
   await __dispatchChunkForTest(runId2, id, "claude-code", "tool_result", toolResult("toolu_c3", "Task #3 created successfully: Turn2 C"));
 
   expect(tasks.get(id)!.todoProgress).toEqual({ completed: 1, total: 3 });
+
+  await settle();
+  db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
+});
+
+// The summary reads only the todo rows saved since its last read
+// (todo-rows-cache.ts). These are the cases where that must not show.
+test.skipIf(AGETOR_WINDOWS_SKIP)("a todo row that only becomes one when it is rewritten in place is in the next summary", async () => {
+  const { opencodeTurnHooksFor } = await import("./orchestrator-opencode-server.ts");
+  const { id } = await newClaudeTask();
+  const runId = await startAndGetRunId(id);
+  // Saved under a generic name, then a todo list is kept for something else: the entry's last id is past the first row.
+  runs.appendEvent(runId, "tool_use", toolUse("call_1", "tool", {}), "line-late-name");
+  await __dispatchChunkForTest(runId, id, "opencode", "tool_use", toolUse("call_2", "TaskCreate", { subject: "a", activeForm: "a" }));
+  expect(tasks.get(id)!.todoProgress).toEqual({ completed: 0, total: 1 });
+
+  opencodeTurnHooksFor("opencode", runId, id, "spawn").onReplace("line-late-name", toolUse("call_1", "TaskCreate", { subject: "b", activeForm: "b" }));
+  await settle();
+  await __dispatchChunkForTest(runId, id, "opencode", "tool_use", toolUse("call_3", "TaskCreate", { subject: "c", activeForm: "c" }));
+  expect(tasks.get(id)!.todoProgress).toEqual({ completed: 0, total: 3 });
+
+  await settle();
+  db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("a todo row rewritten while the summary's own read is in flight is in that summary", async () => {
+  const { forgetTodoRows } = await import("./todo-rows-cache.ts");
+  const { id } = await newClaudeTask();
+  const runId = await startAndGetRunId(id);
+  runs.appendEvent(runId, "tool_use", toolUse("call_1", "tool", {}), "line-late-name");
+  await __dispatchChunkForTest(runId, id, "opencode", "tool_use", toolUse("call_2", "TaskCreate", { subject: "a", activeForm: "a" }));
+  const real = runs.todoRelevantEventsForTask;
+  let raced = 0;
+  runs.todoRelevantEventsForTask = (taskId, afterId) => {
+    if (taskId === id && afterId && raced++ === 0) {
+      // Made before this read; its reply (which drops the cached rows) comes first.
+      runs.replaceMainEventDataByLineUuid(runId, "line-late-name", toolUse("call_1", "TaskCreate", { subject: "b", activeForm: "b" }));
+      forgetTodoRows(id);
+    }
+    return real(taskId, afterId);
+  };
+  try {
+    await __dispatchChunkForTest(runId, id, "opencode", "tool_use", toolUse("call_3", "TaskCreate", { subject: "c", activeForm: "c" }));
+  } finally {
+    runs.todoRelevantEventsForTask = real;
+  }
+  expect(raced).toBe(1);
+  expect(tasks.get(id)!.todoProgress).toEqual({ completed: 0, total: 3 });
+
+  await settle();
+  db.run(`DELETE FROM tasks WHERE id = ?`, [id]);
+});
+
+test.skipIf(AGETOR_WINDOWS_SKIP)("a task whose rows were dropped to make room is summarized from all of them again", async () => {
+  const { forgetTodoRows, hasTodoRows, todoRowsEntry, TODO_ROWS_CACHE_MAX } = await import("./todo-rows-cache.ts");
+  const { id } = await newClaudeTask();
+  const runId = await startAndGetRunId(id);
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_1", "TaskCreate", { subject: "a", activeForm: "a" }));
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_2", "TaskCreate", { subject: "b", activeForm: "b" }));
+  const others = Array.from({ length: TODO_ROWS_CACHE_MAX }, (_, i) => `todo-evict-${i}`);
+  for (const other of others) todoRowsEntry(other);
+  expect(hasTodoRows(id)).toBe(false);
+  await __dispatchChunkForTest(runId, id, "claude-code", "tool_use", toolUse("toolu_3", "TaskUpdate", { taskId: "1", status: "completed" }));
+  expect(tasks.get(id)!.todoProgress).toEqual({ completed: 1, total: 2 });
+  for (const other of others) forgetTodoRows(other);
 
   await settle();
   db.run(`DELETE FROM tasks WHERE id = ?`, [id]);

@@ -53,7 +53,7 @@ export function AgentProfilePicker({
   const selectedProfile = value ? (profiles.find((p) => p.id === value) ?? null) : null;
   const items = useMemo<PickerItem[]>(
     () => [
-      { value: NONE, label: "No agent — pick harness manually", testId: "agent-profile-picker-none", searchText: "none no agent manual" },
+      { value: NONE, label: t("No agent — pick harness manually"), testId: "agent-profile-picker-none", searchText: "none no agent manual" },
       ...profiles.map((p) => ({
         value: p.id,
         label: p.name,
@@ -73,13 +73,13 @@ export function AgentProfilePicker({
         partsTestId="agent-profile-picker"
         id={id}
         aria-describedby={describedBy}
-        aria-label="Agent"
+        aria-label={t("Agent")}
         labelId={labelId}
         value={value ?? NONE}
         onChange={(v) => onChange(v === NONE ? null : v)}
         items={items}
         searchable
-        emptyLabel="No matches."
+        emptyLabel={t("No matches.")}
         trailing={profiles.length === 0 ? "No agents yet." : undefined}
         disabled={disabled}
         triggerClassName="h-auto min-h-9 py-1.5"

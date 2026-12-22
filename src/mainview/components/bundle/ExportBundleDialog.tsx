@@ -177,7 +177,7 @@ export function ExportBundleDialog({
             <div className="min-w-0">
               <h2 id={TITLE_ID} className="flex items-center gap-2 text-sm font-semibold">
                 <PackageOpen className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-                Export
+                {t("Export")}
               </h2>
               <p className="mt-1 text-xs text-muted-foreground">
                 {t("A portable JSON file. Each Agent keeps its harness and the built-in harness it wraps, so it still imports on a machine without that account.")}
@@ -221,7 +221,7 @@ export function ExportBundleDialog({
                       }}
                     >
                       <RotateCw className="mr-1 size-3.5" aria-hidden />
-                      Retry
+                      {t("Retry")}
                     </Button>
                   )}
                 </div>
@@ -281,7 +281,7 @@ export function ExportBundleDialog({
               }}
             >
               <Download className="mr-1 size-3.5" aria-hidden />
-              {busy === "downloads" ? "Saving…" : "Save to Downloads"}
+              {busy === "downloads" ? t("Saving…") : "Save to Downloads"}
             </Button>
           </div>
         </div>

@@ -10,7 +10,7 @@ import { effortField, modelField, openMore, pickHarness, type PickerHandle } fro
  * Mirrors three prompt-embedded fake-driver markers exported from
  * `src/bun/agents.ts` (kept as literals, not imports — same rationale as
  * `todo-progress.spec.ts`'s identical comment: `src/bun/*.ts` pulls in
- * `bun:sqlite`/tmux-driver modules that Node's ESM loader, which is what
+ * `bun:sqlite`-dependent modules that Node's ESM loader, which is what
  * runs Playwright's own test process as opposed to the `bun` runtime the
  * headless backend under test runs on, can't resolve — a `bun:`-scheme
  * specifier 404s the whole test file).
@@ -680,7 +680,7 @@ test.describe("fx interactions", () => {
     const noEffortPanel = await openTask(page, noEffortTitle);
     // "Task details" is a closed-by-default native <details> — see
     // e2e/fx-models.spec.ts's identical comment on its own details test.
-    await noEffortPanel.getByText("Task details", { exact: true }).click();
+    await noEffortPanel.getByRole("tab", { name: "Details" }).click();
     const detailsEffort = detailsEffortSelect(noEffortPanel);
     await expect(detailsEffort).toBeDisabled();
     await expect(detailsEffort).toHaveValue("");
@@ -726,7 +726,7 @@ test.describe("fx interactions", () => {
     // value and stays enabled — the breadcrumb is advisory only, it never
     // rewrites `task.effort`, and a settled (non-running, non-blocked) task
     // is `editable` (RunPanel.tsx).
-    await panel.getByText("Task details", { exact: true }).click();
+    await panel.getByRole("tab", { name: "Details" }).click();
     const effortSelect = detailsEffortSelect(panel);
     await expect(effortSelect).toBeEnabled();
     await expect(effortSelect).toHaveValue("high");

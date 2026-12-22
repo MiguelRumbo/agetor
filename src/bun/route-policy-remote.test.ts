@@ -1,4 +1,4 @@
-// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
 // Windows runs its cross-platform core suites via `bun run test:win`;
 // this file skips explicitly on win32 instead of failing on missing /bin/sh.
 const AGETOR_WINDOWS_SKIP = process.platform === "win32";
@@ -330,6 +330,37 @@ describe.skipIf(AGETOR_WINDOWS_SKIP)("the device branch against the real wrapped
   test.skipIf(AGETOR_WINDOWS_SKIP)("an observe route answers an observe device", async () => {
     const res = await call("GET", "/tasks", "observe", {}, "http://127.0.0.1/tasks?delta=1");
     expect(res.status).toBe(200);
+  });
+
+  test.skipIf(AGETOR_WINDOWS_SKIP)("a message a phone says was typed is the person's, without the claim it is not", async () => {
+    const orch = await import("./orchestrator.ts");
+    const queued = await import("./queued-inputs.ts");
+    const { runs, tasks } = await import("./db.ts");
+    const created = await orch.createTask({ title: "phone", prompt: "p", agent: "claude-code", workdir: DATA_DIR, isolation: "none" });
+    if ("error" in created) throw new Error(created.error);
+    const taskId = created.task.id;
+    const runId = crypto.randomUUID();
+    runs.insert({
+      id: runId, taskId, agent: "claude-code", status: "succeeded", startedAt: 1, endedAt: 2, exitCode: 0, tmuxSession: null,
+      claudeSessionId: null, codexSessionId: null, cursorSessionId: null, geminiSessionId: null, fxSessionId: null, antigravitySessionId: null,
+    });
+    tasks.update(taskId, { runId, column: "review" });
+    const entry = routes["/runs/:id/input"] as Record<string, (r: Request) => Promise<Response>>;
+    const prev = process.env.AGETOR_CLAUDE_DRIVER;
+    process.env.AGETOR_CLAUDE_DRIVER = "fake";
+    try {
+      for (const [line, typed] of [["typed on the phone", true], ["a suggestion they tapped", undefined]] as const) {
+        const req = new Request("http://127.0.0.1/runs/x/input", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ line, typed }) });
+        (req as unknown as { params: Record<string, string> }).params = { id: runId };
+        markDeviceRequest(req, principal("respond"));
+        expect((await entry.POST!(req)).status).toBe(200);
+        expect((await queued.listAllForTask(taskId)).find((m) => m.raw === line)?.typed).toBe(typed === true);
+      }
+    } finally {
+      await orch.deleteTask(taskId);
+      if (prev === undefined) delete process.env.AGETOR_CLAUDE_DRIVER;
+      else process.env.AGETOR_CLAUDE_DRIVER = prev;
+    }
   });
 
   test.skipIf(AGETOR_WINDOWS_SKIP)("the CLI token's desktop-only 403 is not what a device sees", async () => {

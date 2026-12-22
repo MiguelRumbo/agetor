@@ -466,7 +466,7 @@ export function CloneProjectDialog({ open, onClose, onCloned }: Props) {
             }
           >
             <p aria-live="polite" className="text-xs text-muted-foreground">
-              {busy ? (progress ? cloneProgressLabel(progress) : "Starting…") : ""}
+              {busy ? (progress ? cloneProgressLabel(progress) : t("Starting…")) : ""}
             </p>
             <progress
               data-testid="clone-progress-bar"

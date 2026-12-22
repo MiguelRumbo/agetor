@@ -18,8 +18,8 @@ import { cmdLogs } from "./commands/logs.ts";
 import { cmdFiles } from "./commands/files.ts";
 import { cmdEdit, cmdMove, cmdArchive, cmdUnarchive } from "./commands/manage.ts";
 import { cmdDiff } from "./commands/diff.ts";
-import { cmdAttach } from "./commands/attach.ts";
 import { cmdHarness } from "./commands/harness.ts";
+import { cmdClaudeExt } from "./commands/claude-ext.ts";
 import { cmdSwitchAccount } from "./commands/switch-account.ts";
 import { cmdAgentProfile } from "./commands/agent-profile.ts";
 import { cmdPipeline } from "./commands/pipeline.ts";
@@ -34,6 +34,7 @@ import { cmdShell } from "./commands/shell.ts";
 import { cmdCommands } from "./commands/discovery.ts";
 import { helpFor } from "./usage.ts";
 import { ct, ctHelp, initCliLocale } from "./i18n.ts";
+import { AGENT_HOST_SUBCOMMAND } from "../bun/host/entry.ts";
 
 const HELP = `agetor — drive Agetor from the terminal
 
@@ -57,7 +58,6 @@ Commands:
   logs <id>           stream a task's live conversation (--no-follow, --notify, --rebuild)
   files <id>          list files the agent sent you (SendUserFile)
   diff <id>           show the task's git diff
-  attach <id>         attach your terminal to the live tmux session (claude-code)
   shell <id>          open a shell in the task's worktree (--print for the path)
   cancel <id>         stop the active run
   archive <id>        archive a done task and remove its worktree (--discard-changes
@@ -71,6 +71,9 @@ Commands:
   harness <sub>       list | add | edit | enable | disable | rm | stack | cooldown | restore | shell agent harnesses
                       (stack: an ordered same-kind account train with failover;
                       cooldown clear <id>; restore <id> puts a mirrored account back)
+  claude <sub>        mcp | plugin | marketplace | skills | permissions | hooks | status | login |
+                      reload | apply | restart | undo | asks | answer: Claude's extensions and
+                      settings, for a task (--task <id>) or an account (--harness <id>)
   profile <sub>       list | show | add | edit | duplicate | rm | export | import reusable agent profiles
   pipeline <sub>      list | show | rm | export | import pipelines; retry [--from] |
                       advance | restart | status control a pipeline task's run
@@ -111,6 +114,11 @@ function parseArgs(argv: string[]): Parsed {
   let version = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
+    // `agetor claude` takes names from repositories, after a `--` when one looks like a flag: `--json` is a name there.
+    if (a === "--" && positionals[0] === "claude") {
+      positionals.push(...argv.slice(i));
+      break;
+    }
     switch (a) {
       case "--json": flags.json = true; break;
       case "--plain": flags.plain = true; break;
@@ -134,6 +142,16 @@ async function main(): Promise<void> {
     const { runDaemon } = await import("../bun/headless.ts");
     await runDaemon();
     return;
+  }
+
+  // Hidden internal subcommand: this binary serves as an agent host (a small detached process per
+  // agent, docs/plans/agent-host-claude-sdk.md). The compiled `agetor` re-runs itself with this
+  // argument, `--data-dir <dir> --id <host id>`, so a machine with no app has a host to start.
+  // It parses its own arguments (parseArgs below would take `--data-dir` as the CLI's), is not in
+  // the help text, and imports the host's files only here so every other command stays free of them.
+  if (argv[0] === AGENT_HOST_SUBCOMMAND) {
+    const { hostMain } = await import("../bun/host/main.ts");
+    process.exit(await hostMain(argv.slice(1)));
   }
 
   const { flags, cmd, args, help, version } = parseArgs(argv);
@@ -215,8 +233,6 @@ async function main(): Promise<void> {
       return cmdUnarchive(args, flags);
     case "diff":
       return cmdDiff(args, flags);
-    case "attach":
-      return cmdAttach(args, flags);
     case "shell":
       return cmdShell(args, flags);
     case "switch-account":
@@ -224,6 +240,8 @@ async function main(): Promise<void> {
     case "harness":
     case "harnesses":
       return cmdHarness(args, flags);
+    case "claude":
+      return cmdClaudeExt(args, flags);
     case "profile":
     case "profiles":
       return cmdAgentProfile(args, flags);

@@ -132,7 +132,7 @@ export function StepPanel({
 
       <div>
         <label className="text-xs font-medium text-muted-foreground" htmlFor="pipeline-step-instructions-input">
-          {human ? "What to check" : "Instructions"}
+          {human ? t("What to check") : t("Instructions")}
         </label>
         <Textarea
           id="pipeline-step-instructions-input"
@@ -318,7 +318,7 @@ export function StepPanel({
           title={human ? "A human step can't be the start step" : undefined}
           onClick={onSetStart}
         >
-          {isStart ? "Start step" : "Set as start"}
+          {isStart ? t("Start step") : "Set as start"}
         </Button>
         <Button
           type="button"

@@ -41,7 +41,6 @@ describe("core i18n", () => {
     await refreshCoreLocale();
     expect(ct("something unknown")).toBe("something unknown");
     expect(ct("session ended: killed")).toBe("session ended: killed");
-    expect(ct("tmux binary not found — install tmux (brew install tmux) or enable the bundled tmux in Settings")).toContain("tmux binary not found");
   });
   test("las traducciones conservan los marcadores", () => {
     for (const [en, tr] of Object.entries(esCore)) {

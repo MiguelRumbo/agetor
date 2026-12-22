@@ -6,14 +6,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { migrate } from "./migrate.ts";
 import { migrations } from "./migrations/index.ts";
-import rollbackRetention from "./migrations/down/101_retain_run_usage.sql" with { type: "text" };
-import rollback from "./migrations/down/100_run_usage.sql" with { type: "text" };
+import rollbackRetention from "./migrations/down/901_retain_run_usage.sql" with { type: "text" };
+import rollback from "./migrations/down/900_run_usage.sql" with { type: "text" };
 import type { Run, Task } from "../shared/types.ts";
 import pkg from "../../package.json" with { type: "json" };
 
-test("migration 100 (fork 093) preserves fork telemetry from 087 and supports rollback and reapplication", () => {
+test("migration 900 (fork 100, 093) preserves fork telemetry from 087 and supports rollback and reapplication", () => {
   using db = new Database(":memory:");
-  const telemetry = migrations.find((migration) => migration.id === "100_run_usage")!;
+  const telemetry = migrations.find((migration) => migration.id === "900_run_usage")!;
   migrate(db, migrations.slice(0, migrations.findIndex((migration) => migration.id.startsWith("087_"))));
   migrate(db, [{ id: "087_run_usage", sql: telemetry.sql }]);
   db.run(`INSERT INTO tasks (id, title, prompt, agent, workdir, "column", created_at, updated_at)
@@ -25,7 +25,9 @@ test("migration 100 (fork 093) preserves fork telemetry from 087 and supports ro
     "087_harness_stacks_fix_round", "088_harness_orphaned_copies", "089_harness_mirror_sources",
     "090_harness_mirror_backup_folder", "091_task_repositories", "092_task_base_branch_and_prs", "093_task_revs",
     "094_normalize_antigravity_efforts", "095_remote_devices", "096_remote_audit", "097_remote_idempotency",
-    "098_antigravity_acp", "099_pipeline_helpers", "101_retain_run_usage",
+    "098_antigravity_acp", "099_pipeline_helpers", "100_agent_host", "101_queued_inputs", "102_trusted_repositories",
+    "103_trusted_repositories_not_imported", "104_message_authorship", "105_rovo_harness", "106_claude_ext",
+    "107_claude_mcp_approvals_by_definition", "901_retain_run_usage",
   ]);
   expect(db.query("SELECT input FROM run_usage").get()).toEqual({ input: 42 });
   db.exec(rollbackRetention);
@@ -33,7 +35,7 @@ test("migration 100 (fork 093) preserves fork telemetry from 087 and supports ro
   db.exec(rollback);
   expect(db.query("SELECT id FROM runs").get()).toEqual({ id: "run" });
   expect(db.query("SELECT name FROM sqlite_master WHERE name = 'run_usage'").get()).toBeNull();
-  expect(migrate(db, migrations)).toEqual(["100_run_usage", "101_retain_run_usage"]);
+  expect(migrate(db, migrations)).toEqual(["900_run_usage", "901_retain_run_usage"]);
 });
 
 test("settlement records provider telemetry and exposes it through the CLI and SSE", async () => {
@@ -197,7 +199,7 @@ test("settlement records provider telemetry and exposes it through the CLI and S
     expect(runUsage.summaryForRun(codex.id)?.total).toBe(90);
   } finally {
     controller.abort();
-    server.stop(true);
+    void server.stop(true);
     for (const id of taskIds.reverse()) {
       tasks.delete(id);
       db.run("DELETE FROM run_usage WHERE task_id = ?", [id]);

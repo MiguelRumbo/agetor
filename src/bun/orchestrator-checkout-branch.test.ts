@@ -1,4 +1,4 @@
-// POSIX-only test suite (shell/tmux/ssh stubs, POSIX paths or permissions).
+// POSIX-only test suite (shell/ssh stubs, POSIX paths or permissions).
 // Windows runs its cross-platform core suites via `bun run test:win`;
 // this file skips explicitly on win32 instead of failing on missing /bin/sh.
 const AGETOR_WINDOWS_SKIP = process.platform === "win32";
@@ -10,10 +10,9 @@ import path from "node:path";
 
 // Top-level: db.ts captures AGETOR_DATA_DIR at first import.
 process.env.AGETOR_DATA_DIR = mkdtempSync(path.join(tmpdir(), "agetor-checkout-branch-test-"));
-// Drive claude through the in-process fake instead of tmux + the real CLI.
+// Drive claude through the in-process fake instead of the real CLI.
 process.env.AGETOR_CLAUDE_DRIVER = "fake";
 process.env.AGETOR_CLAUDE_BIN = "/bin/echo";
-process.env.AGETOR_TMUX_BIN = "/bin/echo"; // tmux probe in agent-status passes
 process.env.AGETOR_CLAUDE_ARGS = "";
 
 // Worktree branch drift is tolerated, never corrected, and recorded as
@@ -53,7 +52,7 @@ async function branchExists(repo: string, name: string): Promise<boolean> {
 /** Create a worktree task, run it once under the fake driver (materializing
  *  the worktree), wait for the settle, and return its ids/paths. */
 async function startedWorktreeTask(opts: { title: string; prompt?: string }) {
-  const { createTask, startTask } = await import("./orchestrator.ts");
+  const { createTask, startTask, settledCheckoutIdle } = await import("./orchestrator.ts");
   const { tasks, harnesses } = await import("./db.ts");
   harnesses.setEnabled("claude-code", true);
   const repo = await makeRepo();
@@ -63,6 +62,9 @@ async function startedWorktreeTask(opts: { title: string; prompt?: string }) {
   const started = await startTask(taskId);
   if ("error" in started) throw new Error(started.error);
   await waitFor(() => tasks.get(taskId)?.column === "review");
+  // The settle's checkout refresh is fire-and-forget: let it land before a
+  // test drifts the worktree, or it records the drifted branch.
+  await settledCheckoutIdle(taskId);
   const t = tasks.get(taskId)!;
   return { repo, taskId, wt: t.worktreePath!, taskBranch: t.branch! };
 }

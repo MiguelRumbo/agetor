@@ -29,6 +29,9 @@ import type { TaskDecorationDeps } from "./db-core/tasks.ts";
 import { decorateTask, decorateTaskList, decorateTaskWithSteps } from "./db-core/task-decoration.ts";
 import type { OpArgs, OpName, OpResult } from "./db-core/ops/index.ts";
 import { getDbRpc, type DbRpc } from "./db-rpc.ts";
+import { makeQueuedInputsApi } from "./db-core/ops/queued-inputs.ts";
+import { makeTrustApi } from "./db-core/ops/trust.ts";
+import { makeClaudeExtApi } from "./db-core/ops/claude-ext.ts";
 
 export {
   call,
@@ -184,9 +187,19 @@ export function createDbAsync(getRpc: () => DbRpc, holder: TaskDecorationHolder 
     const decor = holder.current;
     return (decor ? await overlayOpResult(rpc, decor, result) : result) as OpResult<K>;
   };
+  // The agent-host ops (docs/plans/agent-host-claude-sdk.md, 3.7): the same
+  // methods `db.ts` exposes, each one named op run whole inside the worker.
+  const callOp = ((name: OpName, args: never) => op(name, args)) as never;
+  const queuedInputs = makeQueuedInputsApi<"async">(callOp);
+  const trust = makeTrustApi<"async">(callOp);
+  // The Claude extensions ops (docs/plans/claude-mcp-plugins-parity.md, 3.16), the same way.
+  const claudeExt = makeClaudeExtApi<"async">(callOp);
   return {
     holder,
     op,
+    queuedInputs,
+    trust,
+    claudeExt,
     harnesses: m("harnesses"),
     harnessSessionHandoffs: m("harnessSessionHandoffs"),
     harnessOrphanedCopies: m("harnessOrphanedCopies"),
@@ -234,6 +247,9 @@ export function setTaskDecorations(deps: TaskDecorationDeps | null): void {
 
 export const {
   op,
+  queuedInputs,
+  trust,
+  claudeExt,
   harnesses,
   harnessSessionHandoffs,
   harnessOrphanedCopies,

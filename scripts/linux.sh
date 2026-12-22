@@ -7,7 +7,7 @@
 # the same one the desktop app shows, talking to the core over HTTP + SSE.
 #
 # Usage: scripts/linux.sh [build|start|stop|restart|status|open]
-#   build    vite build (UI → dist/) + bun build --compile (core+CLI → artifacts/)
+#   build    vite build (UI → dist/) + bun build --compile (core+CLI → artifacts-linux/)
 #   start    build if needed, start core + UI, print the URL (default)
 #   stop     stop both
 #   restart  stop then start
@@ -15,7 +15,7 @@
 #   open     open the URL with xdg-open
 #
 # Env overrides: AGETOR_DATA_DIR (default ~/.agetor), AGETOR_API_PORT (4317).
-# Agents run in tmux and keep running when you stop the core; the next start
+# Each agent runs in its own host process and keeps running when you stop the core; the next start
 # reattaches them.
 set -euo pipefail
 
@@ -36,7 +36,7 @@ case "$(uname -m)" in
   aarch64|arm64) ARCH=arm64 ;;
   *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
-BIN="$REPO_ROOT/artifacts/agetor-linux-$ARCH"
+BIN="$REPO_ROOT/artifacts-linux/agetor-linux-$ARCH"
 
 red() { printf '\033[31m%s\033[0m\n' "$1"; }
 grn() { printf '\033[32m%s\033[0m\n' "$1"; }
@@ -88,7 +88,7 @@ stop_one() {
 do_stop() {
   stop_one "core" "$CORE_PID_FILE"
   stop_one "ui" "$UI_PID_FILE"
-  grn "stopped (agents in tmux keep running; the next start reattaches them)"
+  grn "stopped (agents keep running in their own process; the next start reconnects to them)"
 }
 
 do_status() {

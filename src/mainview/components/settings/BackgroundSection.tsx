@@ -210,7 +210,7 @@ export function BackgroundSection() {
             >
               {status.remoteAccess
                 ? "On. Paired phones are listed under Remote access below."
-                : "Off. Turn it on from Agetor › Remote Access…"}
+                : t("Off. Turn it on from Agetor › Remote Access…")}
             </div>
           </div>
           {status.remoteAccess && (

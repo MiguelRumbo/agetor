@@ -735,7 +735,7 @@ export function PipelineRunView({ taskId, onOpenTask, onBack, onOpenSettingsAgen
     const ok = await confirm({
       title: t("Stop this run?"),
       description: pendingGates.length > 0
-        ? "Live steps will be cancelled and the pending review dismissed. History is kept."
+        ? t("Live steps will be cancelled and the pending review dismissed. History is kept.")
         : "Live steps will be cancelled. History is kept.",
       confirmLabel: t("Stop"),
       variant: "destructive",
@@ -1111,7 +1111,7 @@ export function PipelineRunView({ taskId, onOpenTask, onBack, onOpenSettingsAgen
               }}
               className="flex w-full items-center justify-between gap-2 rounded-md border border-border px-2.5 py-1.5 text-left text-xs font-medium text-muted-foreground hover:bg-accent/40"
             >
-              Goal
+              {t("Goal")}
               <ChevronDown className={`size-3.5 shrink-0 transition-transform ${showGoal ? "rotate-180" : ""}`} aria-hidden />
             </button>
             {showGoal && (

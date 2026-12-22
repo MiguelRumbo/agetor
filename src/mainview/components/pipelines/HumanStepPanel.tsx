@@ -194,7 +194,7 @@ export function HumanStepPanel({
                 onClick={() => setDiffOpen(true)}
               >
                 <GitCompare className="size-3" aria-hidden />
-                View changes
+                {t("View changes")}
               </Button>
             </div>
             {lastArrival ? (

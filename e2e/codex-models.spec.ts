@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, expect, type APIRequestContext, type E2EBackend, type Locator, type Page } from "./fixtures";
 import { gotoApp, putPreference, selectProject } from "./helpers";
@@ -56,7 +57,7 @@ const CATALOG: FakeCodexModel[] = [
 /** One stub per backend configuration. Under /tmp: a short path, and never a
  *  bloated $TMPDIR. */
 function plantCodexStub(withCatalog: boolean): { bin: string; catalogFile: string } {
-  const dir = mkdtempSync(path.join("/tmp", "agetor-e2e-codex-models-"));
+  const dir = mkdtempSync(path.join(tmpdir(), "agetor-e2e-codex-models-"));
   const catalogFile = path.join(dir, "model-list.json");
   if (withCatalog) writeFakeCodexCatalog(catalogFile, CATALOG);
   const bin = plantFakeCodexAppServer({ pages: [], dir, version: CODEX_VERSION, catalogFile });
@@ -233,7 +234,7 @@ test.describe("Codex model catalog from the CLI", () => {
       await expect(card).toBeVisible({ timeout: 15_000 });
       await card.click();
       const panel = runPanel(page);
-      await panel.getByText("Task details", { exact: true }).click();
+      await panel.getByRole("tab", { name: "Details" }).click();
       const panelModel = panel.locator("select").filter({ has: page.locator(`option[value="${CLI_ONLY}"]`) }).first();
       await expect(panelModel).toHaveValue(UNLISTED, { timeout: 15_000 });
       await expect(panelModel.locator(`option[value="${UNLISTED}"]`)).toHaveAttribute("title", /Not in this CLI's model list/);

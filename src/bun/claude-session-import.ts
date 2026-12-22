@@ -22,7 +22,8 @@ import { appendAndEmit } from "./run-emit-queue.ts";
 import { createTask, emitRunEvent } from "./orchestrator.ts";
 import { claudeModelIdFromArg } from "./agents.ts";
 import { coreSpawn } from "./core-spawn.ts";
-import { replayJsonlLines, type JsonlReplayLine } from "./claude-tmux.ts";
+import { replayJsonlLines } from "./claude-session-tailer.ts";
+import { type JsonlReplayLine } from "./claude-transcript.ts";
 import { broadcastAppEvent } from "./quit-guard.ts";
 import {
   discoverAgetorWorktreeRoots,
@@ -88,6 +89,8 @@ export interface ImportClaudeSessionsOptions {
    * Omitted = no gate.
    */
   gateCwd?: (cwd: string) => Promise<string | null>;
+  /** The CLI token asked for the import (`CreateTaskInternal.createdByCli`). */
+  createdByCli?: boolean;
 }
 
 export interface ImportClaudeSessionResult {
@@ -688,7 +691,7 @@ async function bindImportedSession(
     agent: record.harnessId!,
     mode: agetorModeForClaudePermission(record.permissionMode),
     ...(model ? { model } : {}),
-  });
+  }, { createdByCli: opts?.createdByCli === true });
   if ("error" in created) return { id, error: created.error };
 
   const taskId = created.task.id;
