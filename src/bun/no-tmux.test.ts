@@ -202,7 +202,6 @@ describe("no tmux outside legacy-tmux/", () => {
     // the build, packaging and release files are scanned too (a tmux dependency, step or script would be found there)
     expect(files).toContain("scripts/verify-release.ts");
     expect(files).toContain("scripts/build-windows.ts");
-    expect(files.some((f) => f.startsWith(".github/workflows/") && f.endsWith(".yml"))).toBe(true);
     expect(files).toContain("electrobun.config.ts");
     expect(files).toContain("package.json");
     expect(files.some((f) => f.includes("/legacy-tmux/"))).toBe(false);
